@@ -28,6 +28,7 @@ const char* const kTabNames[4] = { "Performance", "PvP", "QoL", "HUD" };
 
 ImFont* g_BodyFont = nullptr;
 ImFont* g_TitleFont = nullptr;
+ImFont* g_ValueFont = nullptr;
 
 // Embedded Aetherium logo texture; 0 until overlay.cpp uploads it.
 ImTextureID g_LogoTexture = 0;
@@ -43,10 +44,17 @@ bool g_CpsEnabled = true;
 float g_CpsAnim = 1.0f;
 bool g_FpsEnabled = true;
 float g_FpsAnim = 1.0f;
+bool g_ArmourEnabled = true;
+float g_ArmourAnim = 1.0f;
 // Normalized HUD widget positions: (0,0) = top-left margin, (1,1) = bottom-right margin.
 ImVec2 g_KeystrokesPosNorm(1.0f, 1.0f);
-ImVec2 g_CpsPosNorm(1.0f, 0.14f);
+ImVec2 g_CpsPosNorm(1.0f, 0.20f);
 ImVec2 g_FpsPosNorm(1.0f, 0.0f);
+ImVec2 g_ArmourPosNorm(1.0f, 0.40f);
+// Armour HUD slot data (helmet, chestplate, leggings, boots). The overlay is
+// game-agnostic, so slots start empty until a game data source fills them in.
+bool g_ArmourPresent[4] = { false, false, false, false };
+float g_ArmourDurability[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 // Live HUD metrics sampled once per rendered frame in DrawFrame().
 int g_DisplayFps = 0;
 int g_CpsLeft = 0;
@@ -66,6 +74,7 @@ ImVec2 Sub(const ImVec2& a, const ImVec2& b) { return ImVec2(a.x - b.x, a.y - b.
 
 ImFont* BodyFont() { return g_BodyFont != nullptr ? g_BodyFont : ImGui::GetFont(); }
 ImFont* TitleFont() { return g_TitleFont != nullptr ? g_TitleFont : BodyFont(); }
+ImFont* ValueFont() { return g_ValueFont != nullptr ? g_ValueFont : TitleFont(); }
 
 ImFont* TryLoadFont(const char* path, float pixelSize) {
     if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
@@ -323,63 +332,152 @@ void DrawGlassWidgetPanel(ImDrawList* dl, const ImVec2& minPos, const ImVec2& ma
 
 void DrawFpsWidget(bool menuOpen) {
     ImGuiIO& io = ImGui::GetIO();
-    if (io.DisplaySize.x < 180.0f || io.DisplaySize.y < 180.0f) {
+    if (io.DisplaySize.x < 220.0f || io.DisplaySize.y < 180.0f) {
         return;
     }
 
-    const ImVec2 size(118.0f, 58.0f);
+    const ImVec2 size(168.0f, 92.0f);
     DragContext ctx = BeginHudWidgetDrag("##FpsDrag", "##fps_drag", g_FpsPosNorm, size, menuOpen);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
-    ImFont* title = TitleFont();
+    ImFont* valueFont = ValueFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
 
     DrawGlassWidgetPanel(dl, minPos, maxPos);
-    dl->AddText(body, 12.5f, Add(minPos, ImVec2(14.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.55f)), "FPS");
+    dl->AddText(body, 14.5f, Add(minPos, ImVec2(16.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "FPS");
 
     char value[16] = {};
     std::snprintf(value, sizeof(value), "%d", g_DisplayFps);
-    dl->AddText(title, title->FontSize, Add(minPos, ImVec2(14.0f, 23.0f)), Col(kSilver), value);
+    dl->AddText(valueFont, valueFont->FontSize, Add(minPos, ImVec2(16.0f, 28.0f)), Col(kSilver), value);
 }
 
 void DrawCpsWidget(bool menuOpen) {
     ImGuiIO& io = ImGui::GetIO();
-    if (io.DisplaySize.x < 180.0f || io.DisplaySize.y < 180.0f) {
+    if (io.DisplaySize.x < 240.0f || io.DisplaySize.y < 180.0f) {
         return;
     }
 
-    const ImVec2 size(136.0f, 58.0f);
+    const ImVec2 size(188.0f, 92.0f);
     DragContext ctx = BeginHudWidgetDrag("##CpsDrag", "##cps_drag", g_CpsPosNorm, size, menuOpen);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
-    ImFont* title = TitleFont();
+    ImFont* valueFont = ValueFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
 
     DrawGlassWidgetPanel(dl, minPos, maxPos);
-    dl->AddText(body, 12.5f, Add(minPos, ImVec2(14.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.55f)), "CPS");
+    dl->AddText(body, 14.5f, Add(minPos, ImVec2(16.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "CPS");
 
     char total[16] = {};
     std::snprintf(total, sizeof(total), "%d", g_CpsTotal);
-    dl->AddText(title, title->FontSize, Add(minPos, ImVec2(14.0f, 23.0f)), Col(kSilver), total);
+    dl->AddText(valueFont, valueFont->FontSize, Add(minPos, ImVec2(16.0f, 28.0f)), Col(kSilver), total);
 
-    const float smallFont = 12.5f;
+    const float smallFont = 14.5f;
     char leftText[24] = {};
     char rightText[24] = {};
     std::snprintf(leftText, sizeof(leftText), "LMB %d", g_CpsLeft);
     std::snprintf(rightText, sizeof(rightText), "RMB %d", g_CpsRight);
     const ImVec2 leftSize = body->CalcTextSizeA(smallFont, FLT_MAX, 0.0f, leftText);
     const ImVec2 rightSize = body->CalcTextSizeA(smallFont, FLT_MAX, 0.0f, rightText);
-    const float rightEdge = maxPos.x - 12.0f;
-    dl->AddText(body, smallFont, ImVec2(rightEdge - leftSize.x, minPos.y + 16.0f),
+    const float rightEdge = maxPos.x - 14.0f;
+    dl->AddText(body, smallFont, ImVec2(rightEdge - leftSize.x, minPos.y + 31.0f),
                 g_CpsLeft > 0 ? Col(kCrimson) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), leftText);
-    dl->AddText(body, smallFont, ImVec2(rightEdge - rightSize.x, minPos.y + 33.0f),
+    dl->AddText(body, smallFont, ImVec2(rightEdge - rightSize.x, minPos.y + 54.0f),
                 g_CpsRight > 0 ? Col(kCrimson) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), rightText);
 }
 
+// ---------------------------------------------------------------------------
+// Armour HUD widget
+// ---------------------------------------------------------------------------
+
+// 8x8 pixel-art silhouettes: helmet, chestplate, leggings, boots.
+const char* const kArmourBitmaps[4][8] = {
+    { "..####..", ".######.", "########", "##....##", "##....##", "##....##", ".######.", "........" },
+    { "##....##", "########", "########", ".######.", ".######.", ".######.", ".######.", "........" },
+    { "########", "########", ".##..##.", ".##..##.", ".##..##.", ".##..##.", ".##..##.", "........" },
+    { ".##..##.", ".##..##.", ".##..##.", ".##..##.", ".##..##.", "###..###", "########", "........" },
+};
+
+void DrawArmourIcon(ImDrawList* dl, int kind, const ImVec2& topLeft, float pixel, ImU32 color) {
+    for (int row = 0; row < 8; ++row) {
+        const char* line = kArmourBitmaps[kind][row];
+        for (int col = 0; col < 8; ++col) {
+            if (line[col] != '#') {
+                continue;
+            }
+            dl->AddRectFilled(ImVec2(topLeft.x + static_cast<float>(col) * pixel,
+                                     topLeft.y + static_cast<float>(row) * pixel),
+                              ImVec2(topLeft.x + static_cast<float>(col + 1) * pixel,
+                                     topLeft.y + static_cast<float>(row + 1) * pixel),
+                              color);
+        }
+    }
+}
+
+void DrawArmourWidget(bool menuOpen) {
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.DisplaySize.x < 280.0f || io.DisplaySize.y < 180.0f) {
+        return;
+    }
+
+    const ImVec2 size(216.0f, 84.0f);
+    DragContext ctx = BeginHudWidgetDrag("##ArmourDrag", "##armour_drag", g_ArmourPosNorm, size, menuOpen);
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    ImFont* body = BodyFont();
+    const ImVec2 minPos = ctx.pos;
+    const ImVec2 maxPos = Add(minPos, size);
+
+    DrawGlassWidgetPanel(dl, minPos, maxPos);
+    dl->AddText(body, 13.0f, Add(minPos, ImVec2(14.0f, 7.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "ARMOUR");
+
+    int presentCount = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (g_ArmourPresent[i]) {
+            ++presentCount;
+        }
+    }
+    char countText[16] = {};
+    std::snprintf(countText, sizeof(countText), "%d / 4", presentCount);
+    const float countFont = 12.5f;
+    const ImVec2 countSize = body->CalcTextSizeA(countFont, FLT_MAX, 0.0f, countText);
+    dl->AddText(body, countFont, ImVec2(maxPos.x - 12.0f - countSize.x, minPos.y + 7.0f),
+                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), countText);
+
+    const float slotW = 46.0f;
+    const float slotH = 48.0f;
+    const float slotGap = 4.0f;
+    const float totalW = slotW * 4.0f + slotGap * 3.0f;
+    const float startX = minPos.x + (size.x - totalW) * 0.5f;
+    const float slotY = minPos.y + 27.0f;
+    const float pixel = 2.75f;
+
+    for (int i = 0; i < 4; ++i) {
+        const ImVec2 slotMin(startX + static_cast<float>(i) * (slotW + slotGap), slotY);
+        const ImVec2 slotMax(slotMin.x + slotW, slotMin.y + slotH);
+        dl->AddRectFilled(slotMin, slotMax, Col(ImVec4(0.02f, 0.02f, 0.03f, 0.62f)), 7.0f);
+        dl->AddRect(slotMin, slotMax, Col(kBorder, g_ArmourPresent[i] ? 0.86f : 0.48f), 7.0f, 0, 1.0f);
+
+        const ImU32 iconColor =
+            g_ArmourPresent[i] ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.32f));
+        DrawArmourIcon(dl, i, ImVec2(slotMin.x + (slotW - pixel * 8.0f) * 0.5f, slotMin.y + 3.0f), pixel, iconColor);
+
+        const ImVec2 barMin(slotMin.x + 6.0f, slotMin.y + 35.0f);
+        const ImVec2 barMax(slotMax.x - 6.0f, slotMin.y + 40.0f);
+        dl->AddRectFilled(barMin, barMax, Col(ImVec4(0.14f, 0.14f, 0.17f, 0.82f)), 2.5f);
+        const float durability = std::clamp(g_ArmourDurability[i], 0.0f, 1.0f);
+        if (g_ArmourPresent[i] && durability > 0.0f) {
+            const float fullW = barMax.x - barMin.x;
+            const float fillW = std::max(3.0f, fullW * durability);
+            const ImU32 barColor =
+                durability > 0.5f ? Col(kCrimson) : Col(ImVec4(0.96f, 0.62f, 0.28f, 1.0f));
+            dl->AddRectFilled(barMin, ImVec2(barMin.x + fillW, barMax.y), barColor, 2.5f);
+        }
+    }
+}
+
 void DrawKeystrokesPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec2& previewMax) {
-    const float key = 17.0f;
+    const float key = 19.0f;
     const float gap = 2.5f;
     const float totalW = key * 3.0f + gap * 2.0f;
     const float totalH = key * 2.0f + gap;
@@ -390,6 +488,19 @@ void DrawKeystrokesPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec
     DrawMiniKey(dl, font, ImVec2(x0, y0 + key + gap), key, "A", input::RawKeyDown('A'));
     DrawMiniKey(dl, font, ImVec2(x0 + key + gap, y0 + key + gap), key, "S", input::RawKeyDown('S'));
     DrawMiniKey(dl, font, ImVec2(x0 + (key + gap) * 2.0f, y0 + key + gap), key, "D", input::RawKeyDown('D'));
+}
+
+void DrawArmourPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec2& previewMax) {
+    const float pixel = 2.5f;
+    const float iconSize = pixel * 8.0f;
+    const float gap = 16.0f;
+    const float totalW = iconSize * 4.0f + gap * 3.0f;
+    const float x0 = previewMin.x + (previewMax.x - previewMin.x - totalW) * 0.5f;
+    const float y0 = previewMin.y + (previewMax.y - previewMin.y - iconSize) * 0.5f;
+    for (int i = 0; i < 4; ++i) {
+        const ImU32 color = g_ArmourPresent[i] ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.38f));
+        DrawArmourIcon(dl, i, ImVec2(x0 + static_cast<float>(i) * (iconSize + gap), y0), pixel, color);
+    }
 }
 
 // Small translucent pill shown for the first 8 seconds after injection.
@@ -651,7 +762,8 @@ void DrawPerformanceTab() {
 
 void DrawHudTab() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImFont* title = TitleFont();
+    ImFont* valueFont = ValueFont();
+    const float previewValueFont = valueFont->FontSize * 0.72f;
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const float width = ImGui::GetContentRegionAvail().x;
     const float x = origin.x;
@@ -662,13 +774,15 @@ void DrawHudTab() {
                           "Only active in a world or server. Open with L and drag widgets anywhere.");
 
     const float gap = 12.0f;
-    const float cardW = (width - gap * 2.0f) / 3.0f;
+    const float cardW = (width - gap) * 0.5f;
     const float cardH = 168.0f;
+    const float rowGap = 12.0f;
     const float cardsY = y + 96.0f;
+    const float secondRowY = cardsY + cardH + rowGap;
     const ImVec4 worldOnlyColor(0.96f, 0.72f, 0.38f, 0.92f);
     const ImVec4 disabledColor(0.95f, 0.96f, 0.98f, 0.42f);
 
-    // ---- Keystrokes box -----------------------------------------------------
+    // ---- Row 1, left: Keystrokes box ---------------------------------------
     {
         const ImVec2 cardMin(x, cardsY);
         const ImVec2 cardSize(cardW, cardH);
@@ -680,31 +794,42 @@ void DrawHudTab() {
                           statusColor);
     }
 
-    // ---- CPS box ------------------------------------------------------------
+    // ---- Row 1, right: CPS box ---------------------------------------------
     {
         const ImVec2 cardMin(x + cardW + gap, cardsY);
         const ImVec2 cardSize(cardW, cardH);
         CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "CPS", "Clicks per second");
         char cpsText[48] = {};
         std::snprintf(cpsText, sizeof(cpsText), "L %d   R %d", g_CpsLeft, g_CpsRight);
-        DrawCenteredText(dl, title, title->FontSize, geo.previewMin, geo.previewMax,
+        DrawCenteredText(dl, valueFont, previewValueFont, geo.previewMin, geo.previewMax,
                          g_CpsTotal > 0 ? Col(kCrimson) : Col(kSilver), cpsText);
         const char* status = !g_CpsEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
         const ImVec4 statusColor = !g_CpsEnabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
         DrawCardToggleRow(cardMin, cardSize, "##cps_toggle", &g_CpsEnabled, &g_CpsAnim, status, statusColor);
     }
 
-    // ---- FPS box ------------------------------------------------------------
+    // ---- Row 2, left: FPS box ----------------------------------------------
     {
-        const ImVec2 cardMin(x + (cardW + gap) * 2.0f, cardsY);
+        const ImVec2 cardMin(x, secondRowY);
         const ImVec2 cardSize(cardW, cardH);
         CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "FPS", "Frames per second");
         char fpsText[32] = {};
         std::snprintf(fpsText, sizeof(fpsText), "%d FPS", g_DisplayFps);
-        DrawCenteredText(dl, title, title->FontSize, geo.previewMin, geo.previewMax, Col(kSilver), fpsText);
+        DrawCenteredText(dl, valueFont, previewValueFont, geo.previewMin, geo.previewMax, Col(kSilver), fpsText);
         const char* status = !g_FpsEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
         const ImVec4 statusColor = !g_FpsEnabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
         DrawCardToggleRow(cardMin, cardSize, "##fps_toggle", &g_FpsEnabled, &g_FpsAnim, status, statusColor);
+    }
+
+    // ---- Row 2, right: Armour box ------------------------------------------
+    {
+        const ImVec2 cardMin(x + cardW + gap, secondRowY);
+        const ImVec2 cardSize(cardW, cardH);
+        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "Armour HUD", "Helmet / Chest / Legs / Boots");
+        DrawArmourPreview(dl, geo.previewMin, geo.previewMax);
+        const char* status = !g_ArmourEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
+        const ImVec4 statusColor = !g_ArmourEnabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
+        DrawCardToggleRow(cardMin, cardSize, "##armour_toggle", &g_ArmourEnabled, &g_ArmourAnim, status, statusColor);
     }
 }
 
@@ -739,7 +864,7 @@ void DrawPlaceholderTab(const char* eyebrow, const char* heading, const char* su
 
 bool DrawClickGui() {
     ImGuiIO& io = ImGui::GetIO();
-    const ImVec2 winSize(640.0f, 470.0f);
+    const ImVec2 winSize(640.0f, 648.0f);
 
     // Apply header dragging at the start of the frame (before Begin) so the
     // window background, clip rect and contents always agree with its position.
@@ -919,8 +1044,16 @@ void LoadFonts() {
     if (title == nullptr) {
         title = atlas->AddFontDefault();
     }
+    ImFont* value = TryLoadFont("C:\\Windows\\Fonts\\seguisb.ttf", 38.0f);
+    if (value == nullptr) {
+        value = TryLoadFont("C:\\Windows\\Fonts\\segoeui.ttf", 38.0f);
+    }
+    if (value == nullptr) {
+        value = title;
+    }
     g_BodyFont = body;
     g_TitleFont = title != nullptr ? title : body;
+    g_ValueFont = value != nullptr ? value : g_TitleFont;
 }
 
 void SetLogoTexture(std::uint64_t textureId, float aspect) {
@@ -1012,6 +1145,9 @@ bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs)
         }
         if (g_FpsEnabled) {
             DrawFpsWidget(menuOpen);
+        }
+        if (g_ArmourEnabled) {
+            DrawArmourWidget(menuOpen);
         }
     }
 
