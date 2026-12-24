@@ -52,9 +52,12 @@ ImVec2 g_CpsPosNorm(1.0f, 0.20f);
 ImVec2 g_FpsPosNorm(1.0f, 0.0f);
 ImVec2 g_ArmourPosNorm(1.0f, 0.40f);
 // Armour HUD slot data (helmet, chestplate, leggings, boots). The overlay is
-// game-agnostic, so slots start empty until a game data source fills them in.
-bool g_ArmourPresent[4] = { false, false, false, false };
-float g_ArmourDurability[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+// game-agnostic; the defaults mirror the classic reference layout (netherite
+// durability points at full durability) until a game data source updates them
+// through ui::SetArmourHudState().
+const int kArmourMaxPoints[4] = { 407, 592, 555, 481 };
+bool g_ArmourPresent[4] = { true, true, true, true };
+float g_ArmourDurability[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 // Live HUD metrics sampled once per rendered frame in DrawFrame().
 int g_DisplayFps = 0;
 int g_CpsLeft = 0;
@@ -391,19 +394,79 @@ void DrawCpsWidget(bool menuOpen) {
 // Armour HUD widget
 // ---------------------------------------------------------------------------
 
-// 8x8 pixel-art silhouettes: helmet, chestplate, leggings, boots.
-const char* const kArmourBitmaps[4][8] = {
-    { "..####..", ".######.", "########", "##....##", "##....##", "##....##", ".######.", "........" },
-    { "##....##", "########", "########", ".######.", ".######.", ".######.", ".######.", "........" },
-    { "########", "########", ".##..##.", ".##..##.", ".##..##.", ".##..##.", ".##..##.", "........" },
-    { ".##..##.", ".##..##.", ".##..##.", ".##..##.", ".##..##.", "###..###", "########", "........" },
+// 10x10 enchanted-armour pixel art: helmet, chestplate, leggings, boots.
+// Palette: P purple base, D dark purple, L lavender highlight, C cyan glow,
+// W bright visor glint.
+const char* const kArmourBitmaps[4][10] = {
+    { "..PPPPPP..",
+      ".PLLLLLLP.",
+      "PLLCCCCLLP",
+      "PLCWWWWCLP",
+      "PLCPPPPCLP",
+      "PLCPPPPCLP",
+      "PLCPPPPCLP",
+      ".PDCCCCDP.",
+      "..DPPPPD..",
+      "...DDDD..." },
+    { ".PP....PP.",
+      "PPPPPPPPPP",
+      "PLLPPPPLLP",
+      "PPDCCCCDPP",
+      ".PPLPPLPP.",
+      "..PDPPDP..",
+      "..PDPPDP..",
+      "..PPPPPP..",
+      "..PD..DP..",
+      "..DD..DD.." },
+    { "PPPPPPPPPP",
+      "PLLPPPPLLP",
+      "PPPPPPPPPP",
+      ".PPDPPDPP.",
+      ".PPDPPDPP.",
+      ".PPPPPPPP.",
+      ".PDP..PDP.",
+      ".PDP..PDP.",
+      ".PD....DP.",
+      ".DD....DD." },
+    { ".PP....PP.",
+      ".PP....PP.",
+      ".PDP..PDP.",
+      ".PDP..PDP.",
+      ".PDP..PDP.",
+      ".PDP..PDP.",
+      "PPDP..PDPP",
+      "PLLP..PLLP",
+      "PCCP..PCCP",
+      "PPPP..PPPP" },
 };
 
-void DrawArmourIcon(ImDrawList* dl, int kind, const ImVec2& topLeft, float pixel, ImU32 color) {
-    for (int row = 0; row < 8; ++row) {
+ImU32 ArmourPalette(char c, bool dim) {
+    if (dim) {
+        switch (c) {
+        case 'P': return Col(ImVec4(0.42f, 0.42f, 0.48f, 0.55f));
+        case 'D': return Col(ImVec4(0.30f, 0.30f, 0.36f, 0.55f));
+        case 'L': return Col(ImVec4(0.56f, 0.56f, 0.62f, 0.55f));
+        case 'C': return Col(ImVec4(0.50f, 0.62f, 0.72f, 0.55f));
+        case 'W': return Col(ImVec4(0.70f, 0.74f, 0.80f, 0.60f));
+        default: return 0;
+        }
+    }
+    switch (c) {
+    case 'P': return IM_COL32(122, 66, 214, 255);
+    case 'D': return IM_COL32(72, 36, 140, 255);
+    case 'L': return IM_COL32(176, 138, 255, 255);
+    case 'C': return IM_COL32(84, 196, 255, 255);
+    case 'W': return IM_COL32(190, 240, 255, 255);
+    default: return 0;
+    }
+}
+
+void DrawArmourIcon(ImDrawList* dl, int kind, const ImVec2& topLeft, float pixel, bool dim) {
+    for (int row = 0; row < 10; ++row) {
         const char* line = kArmourBitmaps[kind][row];
-        for (int col = 0; col < 8; ++col) {
-            if (line[col] != '#') {
+        for (int col = 0; col < 10; ++col) {
+            const ImU32 color = ArmourPalette(line[col], dim);
+            if (color == 0) {
                 continue;
             }
             dl->AddRectFilled(ImVec2(topLeft.x + static_cast<float>(col) * pixel,
@@ -415,64 +478,59 @@ void DrawArmourIcon(ImDrawList* dl, int kind, const ImVec2& topLeft, float pixel
     }
 }
 
+int ArmourPoints(int slot) {
+    if (!g_ArmourPresent[slot]) {
+        return 0;
+    }
+    const float durability = std::clamp(g_ArmourDurability[slot], 0.0f, 1.0f);
+    return static_cast<int>(static_cast<float>(kArmourMaxPoints[slot]) * durability + 0.5f);
+}
+
+// Armour HUD: vertical list matching the classic layout — "ARMOR HUD" title,
+// then helmet / chestplate / leggings / boots rows with the remaining
+// durability points on the left and the armour icon on the right.
 void DrawArmourWidget(bool menuOpen) {
     ImGuiIO& io = ImGui::GetIO();
-    if (io.DisplaySize.x < 280.0f || io.DisplaySize.y < 180.0f) {
+    if (io.DisplaySize.x < 280.0f || io.DisplaySize.y < 240.0f) {
         return;
     }
 
-    const ImVec2 size(216.0f, 84.0f);
+    const ImVec2 size(184.0f, 180.0f);
     DragContext ctx = BeginHudWidgetDrag("##ArmourDrag", "##armour_drag", g_ArmourPosNorm, size, menuOpen);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
+    ImFont* valueFont = ValueFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
 
     DrawGlassWidgetPanel(dl, minPos, maxPos);
-    dl->AddText(body, 13.0f, Add(minPos, ImVec2(14.0f, 7.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "ARMOUR");
+    dl->AddText(body, 14.5f, Add(minPos, ImVec2(16.0f, 8.0f)), Col(kSilver), "ARMOR HUD");
 
-    int presentCount = 0;
+    const float rowH = 34.0f;
+    const float rowsStartY = minPos.y + 32.0f;
+    const float numberFont = valueFont->FontSize * 0.74f;
+    const float numberRight = minPos.x + 116.0f;
+    const float pixel = 2.6f;
+    const float iconSize = pixel * 10.0f;
+
     for (int i = 0; i < 4; ++i) {
+        const float rowY = rowsStartY + static_cast<float>(i) * rowH;
+        char points[16] = {};
         if (g_ArmourPresent[i]) {
-            ++presentCount;
+            std::snprintf(points, sizeof(points), "%d", ArmourPoints(i));
+        } else {
+            std::snprintf(points, sizeof(points), "--");
         }
-    }
-    char countText[16] = {};
-    std::snprintf(countText, sizeof(countText), "%d / 4", presentCount);
-    const float countFont = 12.5f;
-    const ImVec2 countSize = body->CalcTextSizeA(countFont, FLT_MAX, 0.0f, countText);
-    dl->AddText(body, countFont, ImVec2(maxPos.x - 12.0f - countSize.x, minPos.y + 7.0f),
-                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), countText);
+        const ImVec2 pointsSize = valueFont->CalcTextSizeA(numberFont, FLT_MAX, 0.0f, points);
+        const ImU32 numberColor =
+            !g_ArmourPresent[i] ? Col(ImVec4(0.95f, 0.96f, 0.98f, 0.34f))
+            : (g_ArmourDurability[i] < 0.25f ? Col(ImVec4(0.96f, 0.48f, 0.32f, 1.0f)) : Col(kSilver));
+        dl->AddText(valueFont, numberFont,
+                    ImVec2(numberRight - pointsSize.x, rowY + (rowH - pointsSize.y) * 0.5f - 1.0f),
+                    numberColor, points);
 
-    const float slotW = 46.0f;
-    const float slotH = 48.0f;
-    const float slotGap = 4.0f;
-    const float totalW = slotW * 4.0f + slotGap * 3.0f;
-    const float startX = minPos.x + (size.x - totalW) * 0.5f;
-    const float slotY = minPos.y + 27.0f;
-    const float pixel = 2.75f;
-
-    for (int i = 0; i < 4; ++i) {
-        const ImVec2 slotMin(startX + static_cast<float>(i) * (slotW + slotGap), slotY);
-        const ImVec2 slotMax(slotMin.x + slotW, slotMin.y + slotH);
-        dl->AddRectFilled(slotMin, slotMax, Col(ImVec4(0.02f, 0.02f, 0.03f, 0.62f)), 7.0f);
-        dl->AddRect(slotMin, slotMax, Col(kBorder, g_ArmourPresent[i] ? 0.86f : 0.48f), 7.0f, 0, 1.0f);
-
-        const ImU32 iconColor =
-            g_ArmourPresent[i] ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.32f));
-        DrawArmourIcon(dl, i, ImVec2(slotMin.x + (slotW - pixel * 8.0f) * 0.5f, slotMin.y + 3.0f), pixel, iconColor);
-
-        const ImVec2 barMin(slotMin.x + 6.0f, slotMin.y + 35.0f);
-        const ImVec2 barMax(slotMax.x - 6.0f, slotMin.y + 40.0f);
-        dl->AddRectFilled(barMin, barMax, Col(ImVec4(0.14f, 0.14f, 0.17f, 0.82f)), 2.5f);
-        const float durability = std::clamp(g_ArmourDurability[i], 0.0f, 1.0f);
-        if (g_ArmourPresent[i] && durability > 0.0f) {
-            const float fullW = barMax.x - barMin.x;
-            const float fillW = std::max(3.0f, fullW * durability);
-            const ImU32 barColor =
-                durability > 0.5f ? Col(kCrimson) : Col(ImVec4(0.96f, 0.62f, 0.28f, 1.0f));
-            dl->AddRectFilled(barMin, ImVec2(barMin.x + fillW, barMax.y), barColor, 2.5f);
-        }
+        DrawArmourIcon(dl, i, ImVec2(minPos.x + 128.0f, rowY + (rowH - iconSize) * 0.5f), pixel,
+                       !g_ArmourPresent[i]);
     }
 }
 
@@ -491,15 +549,15 @@ void DrawKeystrokesPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec
 }
 
 void DrawArmourPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec2& previewMax) {
-    const float pixel = 2.5f;
-    const float iconSize = pixel * 8.0f;
-    const float gap = 16.0f;
+    const float pixel = 2.4f;
+    const float iconSize = pixel * 10.0f;
+    const float gap = 22.0f;
     const float totalW = iconSize * 4.0f + gap * 3.0f;
     const float x0 = previewMin.x + (previewMax.x - previewMin.x - totalW) * 0.5f;
     const float y0 = previewMin.y + (previewMax.y - previewMin.y - iconSize) * 0.5f;
     for (int i = 0; i < 4; ++i) {
-        const ImU32 color = g_ArmourPresent[i] ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.38f));
-        DrawArmourIcon(dl, i, ImVec2(x0 + static_cast<float>(i) * (iconSize + gap), y0), pixel, color);
+        DrawArmourIcon(dl, i, ImVec2(x0 + static_cast<float>(i) * (iconSize + gap), y0), pixel,
+                       !g_ArmourPresent[i]);
     }
 }
 
@@ -1059,6 +1117,13 @@ void LoadFonts() {
 void SetLogoTexture(std::uint64_t textureId, float aspect) {
     g_LogoTexture = static_cast<ImTextureID>(textureId);
     g_LogoAspect = aspect > 0.0f ? aspect : (4.0f / 3.0f);
+}
+
+void SetArmourHudState(const bool present[4], const float durability[4]) {
+    for (int i = 0; i < 4; ++i) {
+        g_ArmourPresent[i] = present != nullptr && present[i];
+        g_ArmourDurability[i] = durability != nullptr ? std::clamp(durability[i], 0.0f, 1.0f) : 0.0f;
+    }
 }
 
 void ApplyTheme() {
