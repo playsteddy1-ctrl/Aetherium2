@@ -1,0 +1,27 @@
+# Build output
+build/
+out/
+cmake-build-*/
+bin/
+lib/
+*.dll
+*.lib
+*.pdb
+*.exp
+*.ilk
+*.obj
+
+# Visual Studio / editors
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+CMakeUserPresets.json
+
+# Runtime artifacts
+imgui.ini
+Aetherium.log
+
+# macOS
+.DS_Store

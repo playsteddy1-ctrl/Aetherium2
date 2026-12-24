@@ -1,0 +1,606 @@
+#include "overlay.h"
+
+#include "common.h"
+#include "input.h"
+#include "log.h"
+#include "ui.h"
+
+#include "imgui.h"
+#include "imgui_impl_dx12.h"
+#include "imgui_impl_win32.h"
+
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <climits>
+#include <cstdint>
+
+namespace aetherium {
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+constexpr UINT kNumFramesInFlight = 3;
+constexpr UINT kSrvHeapDescriptorCount = 64;
+constexpr ULONGLONG kBadgeDurationMs = 8000;
+constexpr DWORD kGpuWaitTimeoutMs = 2000;
+
+// Two overlay render requests for the same swap chain + same back-buffer index
+// within this window are treated as one logical frame (for example DirectX
+// forwarding Present into Present1). Legitimate frames always advance the
+// back-buffer index, so real frames are never skipped.
+constexpr double kDuplicateFrameWindowSeconds = 0.001; // 1 ms
+
+struct OverlayState {
+    bool initialized = false;
+    bool queueBroken = false;
+
+    bool imguiContext = false;
+    bool imguiWin32 = false;
+    bool imguiDx12 = false;
+
+    IDXGISwapChain3* swapChain = nullptr; // owning reference
+    ID3D12Device* device = nullptr;       // owning reference
+    ID3D12CommandQueue* queue = nullptr;  // borrowed from g_GameQueue (which holds a permanent reference)
+    HWND hwnd = nullptr;
+
+    DXGI_FORMAT rtvFormat = DXGI_FORMAT_UNKNOWN;
+    UINT bufferCount = 0;
+    UINT rtvDescriptorSize = 0;
+    ID3D12DescriptorHeap* rtvHeap = nullptr;
+    ID3D12Resource** backBuffers = nullptr; // [bufferCount], owning references
+
+    ID3D12DescriptorHeap* srvHeap = nullptr; // shader-visible CBV_SRV_UAV heap
+    ID3D12CommandAllocator* cmdAllocator = nullptr;
+    ID3D12GraphicsCommandList* cmdList = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE fenceEvent = nullptr;
+    UINT64 fenceValue = 0;
+    UINT64 pendingFenceValue = 0;
+    uint64_t srvAllocBits = 0; // bit i set => descriptor slot i in use
+
+    LARGE_INTEGER qpcFrequency{};
+    LARGE_INTEGER lastFrameQpc{}; // per-frame dedup stamp
+
+    IDXGISwapChain* lastFrameSwapChain = nullptr;
+    UINT lastFrameBufferIndex = UINT_MAX;
+};
+
+OverlayState g_Ov;
+
+// Non-null only after the overlay fully initialized on the game's swap chain.
+std::atomic<IDXGISwapChain*> g_TrackedSwapChain{nullptr};
+
+template <typename T>
+void SafeRelease(T*& resource) {
+    if (resource != nullptr) {
+        resource->Release();
+        resource = nullptr;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SRV descriptor allocator for ImGui_ImplDX12_InitInfo
+// ---------------------------------------------------------------------------
+
+void SrvDescriptorAlloc(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE* outCpu,
+                        D3D12_GPU_DESCRIPTOR_HANDLE* outGpu) {
+    *outCpu = {};
+    *outGpu = {};
+    if (info == nullptr || info->Device == nullptr || info->SrvDescriptorHeap == nullptr) {
+        return;
+    }
+
+    for (UINT i = 0; i < kSrvHeapDescriptorCount; ++i) {
+        if ((g_Ov.srvAllocBits & (1ULL << i)) == 0) {
+            g_Ov.srvAllocBits |= (1ULL << i);
+            const UINT increment = info->Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            outCpu->ptr = info->SrvDescriptorHeap->GetCPUDescriptorHandleForHeapStart().ptr + static_cast<SIZE_T>(i) * increment;
+            outGpu->ptr = info->SrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart().ptr + static_cast<UINT64>(i) * increment;
+            return;
+        }
+    }
+
+    Log("SRV descriptor heap exhausted while allocating an ImGui texture slot");
+}
+
+void SrvDescriptorFree(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                       D3D12_GPU_DESCRIPTOR_HANDLE /*gpu*/) {
+    if (info == nullptr || info->Device == nullptr || info->SrvDescriptorHeap == nullptr || cpu.ptr == 0) {
+        return;
+    }
+
+    const UINT increment = info->Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const UINT64 base = info->SrvDescriptorHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+    if (cpu.ptr >= base) {
+        const UINT64 index = (cpu.ptr - base) / increment;
+        if (index < kSrvHeapDescriptorCount) {
+            g_Ov.srvAllocBits &= ~(1ULL << index);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Back-buffer render target views
+// ---------------------------------------------------------------------------
+
+void ReleaseBackBufferViews() {
+    if (g_Ov.backBuffers != nullptr) {
+        for (UINT i = 0; i < g_Ov.bufferCount; ++i) {
+            SafeRelease(g_Ov.backBuffers[i]);
+        }
+        delete[] g_Ov.backBuffers;
+        g_Ov.backBuffers = nullptr;
+    }
+    SafeRelease(g_Ov.rtvHeap);
+    g_Ov.rtvDescriptorSize = 0;
+}
+
+bool CreateBackBufferViews() {
+    ReleaseBackBufferViews();
+    if (g_Ov.swapChain == nullptr || g_Ov.device == nullptr) {
+        return false;
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 desc = {};
+    if (FAILED(g_Ov.swapChain->GetDesc1(&desc))) {
+        Log("GetDesc1 failed while creating RTVs");
+        return false;
+    }
+    if (desc.Format == DXGI_FORMAT_UNKNOWN || desc.BufferCount == 0) {
+        Log("Swap chain desc invalid (format=%d, bufferCount=%u)", static_cast<int>(desc.Format), desc.BufferCount);
+        return false;
+    }
+
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    heapDesc.NumDescriptors = desc.BufferCount;
+    heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    HRESULT hr = g_Ov.device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&g_Ov.rtvHeap));
+    if (FAILED(hr) || g_Ov.rtvHeap == nullptr) {
+        Log("CreateDescriptorHeap(RTV) failed: 0x%08lX", hr);
+        return false;
+    }
+
+    g_Ov.rtvFormat = desc.Format;
+    g_Ov.bufferCount = desc.BufferCount;
+    g_Ov.rtvDescriptorSize = g_Ov.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    g_Ov.backBuffers = new ID3D12Resource*[desc.BufferCount]();
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = g_Ov.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    for (UINT i = 0; i < desc.BufferCount; ++i) {
+        hr = g_Ov.swapChain->GetBuffer(i, IID_PPV_ARGS(&g_Ov.backBuffers[i]));
+        if (FAILED(hr) || g_Ov.backBuffers[i] == nullptr) {
+            Log("GetBuffer(%u) failed: 0x%08lX", i, hr);
+            ReleaseBackBufferViews();
+            g_Ov.bufferCount = 0;
+            return false;
+        }
+
+        D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+        rtvDesc.Format = desc.Format;
+        rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        g_Ov.device->CreateRenderTargetView(g_Ov.backBuffers[i], &rtvDesc, rtv);
+        rtv.ptr += g_Ov.rtvDescriptorSize;
+    }
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Fence helpers
+// ---------------------------------------------------------------------------
+
+bool WaitForOverlayGpu(DWORD timeoutMs = kGpuWaitTimeoutMs) {
+    if (g_Ov.fence == nullptr || g_Ov.pendingFenceValue == 0) {
+        return true;
+    }
+
+    if (g_Ov.fence->GetCompletedValue() < g_Ov.pendingFenceValue) {
+        const HRESULT hr = g_Ov.fence->SetEventOnCompletion(g_Ov.pendingFenceValue, g_Ov.fenceEvent);
+        if (SUCCEEDED(hr)) {
+            const DWORD waitResult = WaitForSingleObject(g_Ov.fenceEvent, timeoutMs);
+            if (waitResult != WAIT_OBJECT_0 && g_Ov.fence->GetCompletedValue() < g_Ov.pendingFenceValue) {
+                Log("Overlay GPU fence wait timed out after %lu ms", timeoutMs);
+                return false;
+            }
+        } else {
+            // Event path unavailable: bounded yield loop as a fallback.
+            const ULONGLONG start = GetTickCount64();
+            while (g_Ov.fence->GetCompletedValue() < g_Ov.pendingFenceValue) {
+                if (GetTickCount64() - start > timeoutMs) {
+                    Log("Overlay GPU fence spin timed out after %lu ms", timeoutMs);
+                    return false;
+                }
+                SwitchToThread();
+            }
+        }
+    }
+
+    g_Ov.pendingFenceValue = 0;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Dear ImGui backends and backend-owned GPU objects
+// ---------------------------------------------------------------------------
+
+bool InitDx12Backend() {
+    if (g_Ov.imguiDx12) {
+        return true;
+    }
+    if (g_Ov.device == nullptr || g_Ov.queue == nullptr || g_Ov.srvHeap == nullptr) {
+        return false;
+    }
+
+    ImGui_ImplDX12_InitInfo info = {};
+    info.Device = g_Ov.device;
+    info.CommandQueue = g_Ov.queue;
+    info.NumFramesInFlight = static_cast<int>(kNumFramesInFlight);
+    info.RTVFormat = g_Ov.rtvFormat;
+    info.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    info.SrvDescriptorHeap = g_Ov.srvHeap;
+    info.SrvDescriptorAllocFn = &SrvDescriptorAlloc;
+    info.SrvDescriptorFreeFn = &SrvDescriptorFree;
+
+    if (!ImGui_ImplDX12_Init(&info)) {
+        Log("ImGui_ImplDX12_Init failed");
+        return false;
+    }
+    g_Ov.imguiDx12 = true;
+    return true;
+}
+
+bool InitImGuiBackends() {
+    if (!g_Ov.imguiContext) {
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        g_Ov.imguiContext = true;
+
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr; // never write imgui.ini into the game directory
+        io.LogFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange; // cursor is managed by input.cpp / WM_SETCURSOR
+
+        ui::LoadFonts();
+        ui::ApplyTheme();
+    }
+
+    if (!g_Ov.imguiWin32) {
+        if (!ImGui_ImplWin32_Init(g_Ov.hwnd)) {
+            Log("ImGui_ImplWin32_Init failed");
+            return false;
+        }
+        g_Ov.imguiWin32 = true;
+    }
+
+    return InitDx12Backend();
+}
+
+// ---------------------------------------------------------------------------
+// Overlay initialization (lazy, on the first Present with a captured queue)
+// ---------------------------------------------------------------------------
+
+bool InitializeOverlay(IDXGISwapChain* pSwapChain) {
+    if (g_Ov.swapChain != nullptr) {
+        // Follow only the first (game) swap chain; retries after a partial failure are not attempted.
+        return g_Ov.initialized && static_cast<IDXGISwapChain*>(g_Ov.swapChain) == pSwapChain;
+    }
+
+    ID3D12CommandQueue* queue = g_GameQueue.load(std::memory_order_acquire);
+    if (queue == nullptr) {
+        return false; // direct queue not captured yet; try again on a later Present
+    }
+    ID3D12Device* queueDevice = g_GameDevice.load(std::memory_order_acquire);
+
+    ComPtr<IDXGISwapChain3> swapChain3;
+    if (FAILED(pSwapChain->QueryInterface(IID_PPV_ARGS(&swapChain3))) || !swapChain3) {
+        Log("QueryInterface(IDXGISwapChain3) failed");
+        return false;
+    }
+
+    ComPtr<ID3D12Device> device;
+    if (FAILED(pSwapChain->GetDevice(IID_PPV_ARGS(&device))) || !device) {
+        Log("IDXGISwapChain::GetDevice failed");
+        return false;
+    }
+
+    if (queueDevice != nullptr && queueDevice != device.Get()) {
+        Log("Swap chain device (%p) differs from captured queue device (%p); overlay disabled",
+            static_cast<void*>(device.Get()), static_cast<void*>(queueDevice));
+        g_Ov.swapChain = swapChain3.Detach(); // mark as handled so we never retry/log spam
+        g_Ov.queueBroken = true;
+        return false;
+    }
+
+    HWND hwnd = nullptr;
+    if (FAILED(swapChain3->GetHwnd(&hwnd)) || hwnd == nullptr || !IsWindow(hwnd)) {
+        Log("IDXGISwapChain1::GetHwnd failed");
+        return false;
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 swapDesc = {};
+    if (FAILED(swapChain3->GetDesc1(&swapDesc)) || swapDesc.Format == DXGI_FORMAT_UNKNOWN || swapDesc.BufferCount == 0) {
+        Log("IDXGISwapChain1::GetDesc1 failed");
+        return false;
+    }
+
+    // Commit identities.
+    g_Ov.swapChain = swapChain3.Detach();
+    g_Ov.device = device.Detach();
+    g_Ov.queue = queue; // g_GameQueue owns a permanent reference
+    g_Ov.hwnd = hwnd;
+    g_Ov.rtvFormat = swapDesc.Format;
+    g_GameHwnd = hwnd;
+    QueryPerformanceFrequency(&g_Ov.qpcFrequency);
+
+    // Overlay-owned device objects.
+    HRESULT hr = g_Ov.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_Ov.cmdAllocator));
+    if (FAILED(hr) || g_Ov.cmdAllocator == nullptr) {
+        Log("CreateCommandAllocator(overlay) failed: 0x%08lX", hr);
+        return false;
+    }
+
+    hr = g_Ov.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_Ov.cmdAllocator, nullptr,
+                                        IID_PPV_ARGS(&g_Ov.cmdList));
+    if (FAILED(hr) || g_Ov.cmdList == nullptr) {
+        Log("CreateCommandList(overlay) failed: 0x%08lX", hr);
+        return false;
+    }
+    g_Ov.cmdList->Close(); // stays closed until the first frame resets it
+
+    hr = g_Ov.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_Ov.fence));
+    if (FAILED(hr) || g_Ov.fence == nullptr) {
+        Log("CreateFence(overlay) failed: 0x%08lX", hr);
+        return false;
+    }
+
+    g_Ov.fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (g_Ov.fenceEvent == nullptr) {
+        Log("CreateEventW(overlay) failed: %lu", GetLastError());
+        return false;
+    }
+
+    if (!CreateBackBufferViews()) {
+        Log("Failed to create back-buffer render target views");
+        return false;
+    }
+
+    // Shader-visible heap holding ImGui's font SRV (and future module textures).
+    D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc = {};
+    srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    srvHeapDesc.NumDescriptors = kSrvHeapDescriptorCount;
+    srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    hr = g_Ov.device->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&g_Ov.srvHeap));
+    if (FAILED(hr) || g_Ov.srvHeap == nullptr) {
+        Log("CreateDescriptorHeap(SRV, shader visible) failed: 0x%08lX", hr);
+        return false;
+    }
+    g_Ov.srvAllocBits = 0;
+
+    if (!InitImGuiBackends()) {
+        Log("Dear ImGui backend initialization failed");
+        return false;
+    }
+
+    if (!input::InstallWndProc(hwnd)) {
+        Log("Warning: WndProc subclass failed; mouse input will not be blocked from the game");
+    }
+
+    g_TrackedSwapChain.store(pSwapChain, std::memory_order_release);
+    g_Ov.initialized = true;
+    Log("Overlay ready: swapChain=%p hwnd=%p format=%d buffers=%u queue=%p",
+        static_cast<void*>(pSwapChain), static_cast<void*>(hwnd), static_cast<int>(g_Ov.rtvFormat),
+        g_Ov.bufferCount, static_cast<void*>(queue));
+    return true;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Public overlay API
+// ---------------------------------------------------------------------------
+
+bool IsOverlaySwapChain(IDXGISwapChain* pSwapChain) {
+    return pSwapChain != nullptr && g_TrackedSwapChain.load(std::memory_order_acquire) == pSwapChain;
+}
+
+void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
+    if (pSwapChain3 == nullptr) {
+        return;
+    }
+
+    // Single-threaded access to the ImGui context and rendering resources.
+    std::lock_guard<std::recursive_mutex> lock(g_ImGuiMutex);
+    IDXGISwapChain* pSwapChain = pSwapChain3;
+
+    if (!g_Ov.initialized) {
+        if (!InitializeOverlay(pSwapChain)) {
+            return;
+        }
+    }
+    if (static_cast<IDXGISwapChain*>(g_Ov.swapChain) != pSwapChain || g_Ov.queueBroken) {
+        return;
+    }
+    if (!g_Ov.imguiDx12 || !g_Ov.imguiWin32) {
+        return;
+    }
+
+    const UINT backBufferIndex = g_Ov.swapChain->GetCurrentBackBufferIndex();
+
+    // ---- Per-frame deduplication -------------------------------------------
+    // Present and Present1 both funnel into this function. A second entry for
+    // the same swap chain and same back-buffer index moments after a render is
+    // the same logical frame, so skip the UI work (the real Present still runs).
+    LARGE_INTEGER nowQpc = {};
+    QueryPerformanceCounter(&nowQpc);
+    if (pSwapChain == g_Ov.lastFrameSwapChain && backBufferIndex == g_Ov.lastFrameBufferIndex) {
+        const double elapsed = static_cast<double>(nowQpc.QuadPart - g_Ov.lastFrameQpc.QuadPart) /
+                               static_cast<double>(g_Ov.qpcFrequency.QuadPart);
+        if (elapsed < kDuplicateFrameWindowSeconds) {
+            return;
+        }
+    }
+
+    // ---- L keybind + cursor enforcement (once per real frame) ---------------
+    input::UpdateToggle();
+    input::EnforceOpenState();
+
+    if (g_Ov.backBuffers == nullptr || backBufferIndex >= g_Ov.bufferCount) {
+        return;
+    }
+    ID3D12Resource* backBuffer = g_Ov.backBuffers[backBufferIndex];
+    if (backBuffer == nullptr || g_Ov.cmdAllocator == nullptr || g_Ov.cmdList == nullptr ||
+        g_Ov.rtvHeap == nullptr || g_Ov.srvHeap == nullptr || g_Ov.queue == nullptr) {
+        return;
+    }
+
+    // ---- Build the Dear ImGui frame ------------------------------------------
+    ImGui_ImplDX12_NewFrame();
+    ImGui_ImplWin32_NewFrame();
+    input::PollImGuiMouse(); // authoritative mouse state while the ClickGUI is open
+    ImGui::NewFrame();
+
+    const bool menuOpen = g_MenuOpen.load(std::memory_order_relaxed);
+    const bool closeRequested = ui::DrawFrame(menuOpen, g_InjectTickMs.load(std::memory_order_relaxed), kBadgeDurationMs);
+    if (closeRequested) {
+        input::SetMenuOpen(false);
+    }
+
+    ImGui::Render();
+    ImDrawData* drawData = ImGui::GetDrawData();
+    if (drawData == nullptr || drawData->DisplaySize.x <= 0.0f || drawData->DisplaySize.y <= 0.0f) {
+        return; // minimized or zero-sized client area
+    }
+
+    // Nothing visible this frame (badge expired and ClickGUI closed): skip all
+    // GPU work so the game's back buffer is presented completely untouched.
+    if (drawData->CmdListsCount <= 0 || drawData->TotalVtxCount <= 0) {
+        g_Ov.lastFrameSwapChain = pSwapChain;
+        g_Ov.lastFrameBufferIndex = backBufferIndex;
+        g_Ov.lastFrameQpc = nowQpc;
+        return;
+    }
+
+    // The previous overlay submission must be finished before its allocator is reused.
+    if (!WaitForOverlayGpu()) {
+        return;
+    }
+
+    HRESULT hr = g_Ov.cmdAllocator->Reset();
+    if (FAILED(hr)) {
+        Log("ID3D12CommandAllocator::Reset failed: 0x%08lX", hr);
+        return;
+    }
+    hr = g_Ov.cmdList->Reset(g_Ov.cmdAllocator, nullptr);
+    if (FAILED(hr)) {
+        Log("ID3D12GraphicsCommandList::Reset failed: 0x%08lX", hr);
+        return;
+    }
+
+    // Back buffer: PRESENT -> RENDER_TARGET.
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    barrier.Transition.pResource = backBuffer;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    g_Ov.cmdList->ResourceBarrier(1, &barrier);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = g_Ov.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    rtv.ptr += static_cast<SIZE_T>(backBufferIndex) * g_Ov.rtvDescriptorSize;
+    g_Ov.cmdList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+
+    // Bind the shader-visible CBV/SRV/UAV heap explicitly right before the draw data.
+    ID3D12DescriptorHeap* descriptorHeaps[] = { g_Ov.srvHeap };
+    g_Ov.cmdList->SetDescriptorHeaps(1, descriptorHeaps);
+    ImGui_ImplDX12_RenderDrawData(drawData, g_Ov.cmdList);
+
+    // Back buffer: RENDER_TARGET -> PRESENT.
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+    g_Ov.cmdList->ResourceBarrier(1, &barrier);
+
+    hr = g_Ov.cmdList->Close();
+    if (FAILED(hr)) {
+        Log("ID3D12GraphicsCommandList::Close failed: 0x%08lX", hr);
+        return;
+    }
+
+    // Queue the overlay on the game's DIRECT queue so it executes before the
+    // real Present/Present1 call that follows this function.
+    ID3D12CommandList* commandLists[] = { g_Ov.cmdList };
+    g_Ov.queue->ExecuteCommandLists(1, commandLists);
+
+    const UINT64 signalValue = ++g_Ov.fenceValue;
+    hr = g_Ov.queue->Signal(g_Ov.fence, signalValue);
+    if (FAILED(hr)) {
+        // Without a fence signal the allocator can no longer be proven idle;
+        // suspend rendering permanently instead of risking GPU heap corruption.
+        Log("ID3D12CommandQueue::Signal failed: 0x%08lX; overlay rendering suspended", hr);
+        g_Ov.queueBroken = true;
+        return;
+    }
+    g_Ov.pendingFenceValue = signalValue;
+
+    // Stamp the frame only after its GPU work has been queued and fenced.
+    g_Ov.lastFrameSwapChain = pSwapChain;
+    g_Ov.lastFrameBufferIndex = backBufferIndex;
+    g_Ov.lastFrameQpc = nowQpc;
+}
+
+HRESULT HandleResizeBuffers(IDXGISwapChain* pSwapChain, UINT bufferCount, UINT width, UINT height,
+                            DXGI_FORMAT newFormat, UINT flags, ResizeBuffersFn original) {
+    std::lock_guard<std::recursive_mutex> lock(g_ImGuiMutex);
+
+    if (original == nullptr) {
+        return E_FAIL;
+    }
+    if (g_Ov.swapChain == nullptr || pSwapChain != static_cast<IDXGISwapChain*>(g_Ov.swapChain)) {
+        return original(pSwapChain, bufferCount, width, height, newFormat, flags);
+    }
+
+    Log("ResizeBuffers: %ux%u buffers=%u format=%d", width, height, bufferCount, static_cast<int>(newFormat));
+
+    // 1. Finish overlay GPU work and release every back-buffer reference BEFORE
+    //    handing control to DXGI. ResizeBuffers fails with DXGI_ERROR_INVALID_CALL
+    //    if any reference to a back buffer is still alive.
+    WaitForOverlayGpu();
+    ReleaseBackBufferViews();
+
+    const DXGI_FORMAT oldFormat = g_Ov.rtvFormat;
+
+    // 2. Real resize.
+    const HRESULT hr = original(pSwapChain, bufferCount, width, height, newFormat, flags);
+    if (FAILED(hr)) {
+        Log("ResizeBuffers failed: 0x%08lX; restoring views for the existing buffers", hr);
+        CreateBackBufferViews();
+        return hr;
+    }
+
+    // 3. Recreate RTVs for the new back buffers.
+    if (!CreateBackBufferViews()) {
+        Log("Failed to recreate back-buffer views after resize");
+        return hr;
+    }
+
+    // 4. A format change invalidates the backend's RTV-format-specific pipeline
+    //    state, so rebuild the DX12 backend against the new format.
+    if (g_Ov.initialized && g_Ov.imguiDx12 && g_Ov.rtvFormat != oldFormat) {
+        Log("Back-buffer format changed (%d -> %d); rebuilding ImGui DX12 backend",
+            static_cast<int>(oldFormat), static_cast<int>(g_Ov.rtvFormat));
+        ImGui_ImplDX12_Shutdown();
+        g_Ov.imguiDx12 = false;
+        if (!InitDx12Backend()) {
+            Log("Failed to rebuild ImGui DX12 backend after format change");
+        }
+    }
+
+    // The first frame after a resize must always render.
+    g_Ov.lastFrameSwapChain = nullptr;
+    g_Ov.lastFrameBufferIndex = UINT_MAX;
+    return hr;
+}
+
+} // namespace aetherium

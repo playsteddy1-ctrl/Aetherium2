@@ -1,0 +1,42 @@
+name: Build Aetherium
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-x64:
+    name: Windows x64 Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        shell: pwsh
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Aetherium.dll
+        shell: pwsh
+        run: cmake --build build --config Release --parallel
+
+      - name: Verify output
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "build/bin/Aetherium.dll")) {
+            Write-Error "Aetherium.dll was not produced"
+            exit 1
+          }
+          Get-Item "build/bin/Aetherium.dll" | Format-List Name, Length, FullName
+
+      - name: Upload Aetherium.dll
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aetherium.dll
+          path: build/bin/Aetherium.dll
+          if-no-files-found: error
