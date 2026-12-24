@@ -35,6 +35,8 @@ float g_LogoAspect = 4.0f / 3.0f;
 int g_ActiveTab = 0;
 bool g_TestToggle = true;
 float g_ToggleAnim = 1.0f;
+bool g_KeystrokesEnabled = true;
+float g_KeystrokesAnim = 1.0f;
 float g_GlassOpacity = 0.50f;
 ImVec2 g_WindowPos(0.0f, 0.0f);
 bool g_WindowPosInitialized = false;
@@ -88,6 +90,81 @@ void DrawLogo(ImDrawList* dl, const ImVec2& center, float height, float alpha = 
         return;
     }
     DrawOrigamiMark(dl, center, height * 0.38f, Col(kCrimson, alpha));
+}
+
+// ---------------------------------------------------------------------------
+// Keystrokes HUD widget
+// ---------------------------------------------------------------------------
+
+bool IsKeyDown(int virtualKey) {
+    return (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+}
+
+void DrawKeyBox(ImDrawList* dl, ImFont* font, const ImVec2& minPos, const ImVec2& maxPos, const char* label,
+                bool pressed) {
+    const float rounding = 9.0f;
+    const ImU32 fill = pressed ? Col(ImVec4(kCrimson.x, kCrimson.y, kCrimson.z, 0.76f))
+                               : Col(ImVec4(0.04f, 0.04f, 0.05f, 0.58f));
+    const ImU32 border = pressed ? Col(ImVec4(1.0f, 0.56f, 0.56f, 0.85f)) : Col(kBorder, 0.90f);
+
+    dl->AddRectFilled(minPos, maxPos, fill, rounding);
+    dl->AddRectFilled(Add(minPos, ImVec2(1.0f, 1.0f)),
+                      ImVec2(maxPos.x - 1.0f, minPos.y + (maxPos.y - minPos.y) * 0.45f),
+                      pressed ? IM_COL32(255, 255, 255, 24) : IM_COL32(255, 255, 255, 7), rounding,
+                      ImDrawFlags_RoundCornersTop);
+    dl->AddRect(minPos, maxPos, border, rounding, 0, 1.0f);
+
+    const ImVec2 textSize = font->CalcTextSizeA(font->FontSize, FLT_MAX, 0.0f, label);
+    const ImVec2 textPos(minPos.x + (maxPos.x - minPos.x - textSize.x) * 0.5f,
+                         minPos.y + (maxPos.y - minPos.y - textSize.y) * 0.5f - 0.5f);
+    dl->AddText(font, font->FontSize, textPos,
+                pressed ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.82f)), label);
+}
+
+// Keystrokes module: W on top, A S D in the middle, Shift + Space on the bottom
+// row. Anchored to the bottom-right corner and keyed to the live keyboard state.
+void DrawKeystrokes() {
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.DisplaySize.x < 180.0f || io.DisplaySize.y < 180.0f) {
+        return;
+    }
+
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    ImFont* font = BodyFont();
+
+    const float keySize = 42.0f;
+    const float gap = 6.0f;
+    const float totalW = keySize * 3.0f + gap * 2.0f; // 138
+    const float totalH = keySize * 3.0f + gap * 2.0f; // 138
+    const float margin = 22.0f;
+    const float x0 = std::max(0.0f, io.DisplaySize.x - margin - totalW);
+    const float y0 = std::max(0.0f, io.DisplaySize.y - margin - totalH);
+
+    const bool wDown = IsKeyDown('W');
+    const bool aDown = IsKeyDown('A');
+    const bool sDown = IsKeyDown('S');
+    const bool dDown = IsKeyDown('D');
+    const bool shiftDown = IsKeyDown(VK_LSHIFT) || IsKeyDown(VK_RSHIFT);
+    const bool spaceDown = IsKeyDown(VK_SPACE);
+
+    // Row 1: W centered above S.
+    const float wX = x0 + keySize + gap;
+    DrawKeyBox(dl, font, ImVec2(wX, y0), ImVec2(wX + keySize, y0 + keySize), "W", wDown);
+
+    // Row 2: A S D.
+    const float row1Y = y0 + keySize + gap;
+    DrawKeyBox(dl, font, ImVec2(x0, row1Y), ImVec2(x0 + keySize, row1Y + keySize), "A", aDown);
+    DrawKeyBox(dl, font, ImVec2(x0 + keySize + gap, row1Y), ImVec2(x0 + keySize * 2.0f + gap, row1Y + keySize), "S",
+               sDown);
+    DrawKeyBox(dl, font, ImVec2(x0 + (keySize + gap) * 2.0f, row1Y),
+               ImVec2(x0 + (keySize + gap) * 2.0f + keySize, row1Y + keySize), "D", dDown);
+
+    // Row 3: Shift + Space.
+    const float row2Y = row1Y + keySize + gap;
+    const float shiftW = 58.0f;
+    const float spaceW = totalW - shiftW - gap; // 74
+    DrawKeyBox(dl, font, ImVec2(x0, row2Y), ImVec2(x0 + shiftW, row2Y + keySize), "Shift", shiftDown);
+    DrawKeyBox(dl, font, ImVec2(x0 + shiftW + gap, row2Y), ImVec2(x0 + totalW, row2Y + keySize), "Space", spaceDown);
 }
 
 // Small translucent pill shown for the first 8 seconds after injection.
@@ -296,6 +373,48 @@ void DrawPerformanceTab() {
                 Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), percent);
 }
 
+void DrawHudTab() {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* body = BodyFont();
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float x = origin.x;
+    const float y = origin.y;
+
+    DrawEyebrowAndHeading(origin, "HUD  /  ON-SCREEN DISPLAY", "HUD Modules",
+                          "Toggle widgets that render over the game.");
+
+    // ---- Module row: Keystrokes --------------------------------------------
+    const float rowY = y + 96.0f;
+    const float rowH = 70.0f;
+    DrawRowBackground(dl, ImVec2(x, rowY), width, rowH);
+    dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, rowY + 12.0f), Col(kSilver), "Keystrokes");
+    dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, rowY + 37.0f), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.50f)),
+                "Show WASD, Shift and Space presses on screen.");
+
+    const float switchW = 52.0f;
+    const float switchH = 28.0f;
+    const float switchX = x + width - 16.0f - switchW;
+    const float switchY = rowY + (rowH - switchH) * 0.5f;
+    const char* stateLabel = g_KeystrokesEnabled ? "Active" : "Disabled";
+    const ImVec2 stateSize = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, stateLabel);
+    dl->AddText(body, body->FontSize, ImVec2(switchX - 12.0f - stateSize.x, rowY + (rowH - stateSize.y) * 0.5f),
+                g_KeystrokesEnabled ? Col(kCrimson) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.45f)), stateLabel);
+
+    ImGui::SetCursorScreenPos(ImVec2(switchX, switchY));
+    ToggleSwitch("##keystrokes_toggle", &g_KeystrokesEnabled, &g_KeystrokesAnim);
+
+    // ---- Info card ----------------------------------------------------------
+    const float infoY = rowY + rowH + 12.0f;
+    const float infoH = 96.0f;
+    DrawRowBackground(dl, ImVec2(x, infoY), width, infoH);
+    dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, infoY + 12.0f), Col(kSilver), "Layout");
+    dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, infoY + 37.0f), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.50f)),
+                "W on top, A S D below, Shift + Space on the bottom row.");
+    dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, infoY + 64.0f), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.50f)),
+                "Anchored to the bottom-right corner and follows resolution changes.");
+}
+
 void DrawPlaceholderTab(const char* eyebrow, const char* heading, const char* subtitle) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImFont* body = BodyFont();
@@ -468,7 +587,7 @@ bool DrawClickGui() {
                 DrawPlaceholderTab("QOL  /  QUALITY OF LIFE", "QoL", "Convenience modules will live here.");
                 break;
             case 3:
-                DrawPlaceholderTab("HUD  /  ON-SCREEN DISPLAY", "HUD", "HUD elements will live here.");
+                DrawHudTab();
                 break;
             default:
                 break;
@@ -584,6 +703,9 @@ void ApplyTheme() {
 
 bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs) {
     DrawPillBadge(injectTickMs, badgeDurationMs);
+    if (g_KeystrokesEnabled) {
+        DrawKeystrokes();
+    }
     if (!menuOpen) {
         g_HeaderDrag = false;
         return false;

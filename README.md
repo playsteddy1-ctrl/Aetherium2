@@ -25,6 +25,7 @@ added one by one on top of this base.
 | Keybind | Edge-triggered `GetAsyncKeyState('L')` with previous-state tracking, gated by the tracked game window or any foreground window owned by the game process. |
 | Mouse capture | While the ClickGUI is open: cursor is kept visible via a net-zero `ShowCursor(TRUE)` probe, `ClipCursor(nullptr)`, arrow cursor on `WM_SETCURSOR`, and mouse / raw-input messages are fed to ImGui and swallowed before reaching the game. |
 | UI | Crimson & Silver glass ClickGUI with **Performance / PvP / QoL / HUD** tabs, an animated **Test Toggle**, and a draggable **Glass Opacity** slider. The embedded Aetherium "A" logo (160x120 RGBA8, raw pixels in `src/logo_data.cpp`, no image decoder dependency) is uploaded as a D3D12 texture and shown in the header, placeholder cards and confirmation pill. |
+| HUD modules | **Keystrokes** (HUD tab toggle, enabled by default): bottom-right glass widget showing **W / A / S / D**, **Shift** (left or right) and **Space**, with keys lighting up crimson while held. |
 | Confirmation badge | Translucent top-left pill `Aetherium Client [Press L]` for the first 8 seconds after injection (fades out in the last 0.75 s). |
 | CI | `.github/workflows/build.yml` builds `Aetherium.dll` in Release on `windows-latest` and uploads it as the `Aetherium.dll` artifact on every push. |
 
@@ -64,7 +65,8 @@ The DLL is written to `build/bin/Aetherium.dll` for every generator and configur
 5. In the **Performance** tab:
    - **Test Toggle** switches between `Active` and `Disabled`.
    - **Glass Opacity** drags smoothly from `0.25` to `0.80` and immediately changes the smoked-glass tint.
-   - **PvP**, **QoL** and **HUD** tabs are wired up with placeholder cards, ready for modules.
+   - **HUD** hosts the **Keystrokes** module toggle (enabled by default) and renders the WASD / Shift / Space widget in the bottom-right corner.
+   - **PvP** and **QoL** tabs are wired up with placeholder cards, ready for modules.
 
 ### Diagnostics
 
