@@ -1,6 +1,7 @@
 #include "input.h"
 
 #include "common.h"
+#include "input_hooks.h"
 #include "log.h"
 
 #include "imgui.h"
@@ -24,14 +25,17 @@ std::atomic<HWND> g_SubclassedHwnd{nullptr};
 bool g_CursorWasHiddenBeforeMenu = false;
 bool g_LKeyWasDown = false;
 
-bool IsKeyDown(int virtualKey) {
-    return (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
-}
+// World/server activity tracking. Gameplay hides or clips the OS cursor; main
+// menus leave it visible and free. The state is latched for a grace period so
+// opening an in-game inventory/pause menu does not immediately hide the HUD.
+std::atomic<bool> g_InWorld{false};
+ULONGLONG g_LastWorldSignalMs = 0;
+constexpr ULONGLONG kWorldGraceMs = 4000;
 
 // True when the game owns the foreground window. The primary check is the
 // tracked game HWND; the same-process fallback keeps the L keybind working
 // while the game swaps its top-level window during windowed/fullscreen changes.
-bool IsGameForeground() {
+bool IsGameForegroundInternal() {
     const HWND foreground = GetForegroundWindow();
     if (foreground == nullptr) {
         return false;
@@ -43,6 +47,43 @@ bool IsGameForeground() {
     DWORD foregroundPid = 0;
     GetWindowThreadProcessId(foreground, &foregroundPid);
     return foregroundPid != 0 && foregroundPid == GetCurrentProcessId();
+}
+
+// True when the game appears to have captured the mouse for gameplay: the
+// cursor is hidden, or clipped to a region meaningfully smaller than the
+// window's client area. Both are false on a typical main menu (visible cursor,
+// no clip or clipped only to the full window).
+bool CursorLooksCaptured(HWND foreground) {
+    CURSORINFO cursorInfo = {};
+    cursorInfo.cbSize = sizeof(cursorInfo);
+    if (GetCursorInfo(&cursorInfo) && (cursorInfo.flags & CURSOR_SHOWING) == 0) {
+        return true;
+    }
+
+    RECT clip = {};
+    if (foreground == nullptr || !GetClipCursor(&clip)) {
+        return false;
+    }
+    RECT client = {};
+    if (!GetClientRect(foreground, &client)) {
+        return false;
+    }
+    POINT topLeft = { client.left, client.top };
+    POINT bottomRight = { client.right, client.bottom };
+    if (!ClientToScreen(foreground, &topLeft) || !ClientToScreen(foreground, &bottomRight)) {
+        return false;
+    }
+
+    const LONG clientW = bottomRight.x - topLeft.x;
+    const LONG clientH = bottomRight.y - topLeft.y;
+    const LONG clipW = clip.right - clip.left;
+    const LONG clipH = clip.bottom - clip.top;
+    if (clientW <= 0 || clientH <= 0 || clipW <= 0 || clipH <= 0) {
+        return false;
+    }
+    const bool insideClient = clip.left >= topLeft.x - 2 && clip.top >= topLeft.y - 2 &&
+                              clip.right <= bottomRight.x + 2 && clip.bottom <= bottomRight.y + 2;
+    return insideClient && (clipW < clientW - 16 || clipH < clientH - 16);
 }
 
 // Keeps the OS cursor visible without permanently drifting the ShowCursor
@@ -69,8 +110,9 @@ void HideCursorAgain() {
     }
 }
 
-// Mouse / raw-input messages that must never reach the game while the ClickGUI
-// is open. They are still forwarded to ImGui before being swallowed.
+// Keyboard, mouse, touch, IME and raw-input messages that must never reach the
+// game while the ClickGUI is open. They are still forwarded to ImGui before
+// being swallowed.
 bool IsSwallowedInputMessage(UINT msg) {
     switch (msg) {
     case WM_MOUSEMOVE:
@@ -92,6 +134,26 @@ bool IsSwallowedInputMessage(UINT msg) {
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL:
     case WM_INPUT:
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP:
+    case WM_CHAR:
+    case WM_UNICHAR:
+    case WM_DEADCHAR:
+    case WM_SYSCHAR:
+    case WM_SYSDEADCHAR:
+    case WM_IME_STARTCOMPOSITION:
+    case WM_IME_ENDCOMPOSITION:
+    case WM_IME_COMPOSITION:
+    case WM_IME_CHAR:
+    case WM_IME_KEYDOWN:
+    case WM_IME_KEYUP:
+    case WM_TOUCH:
+    case WM_GESTURE:
+    case WM_POINTERDOWN:
+    case WM_POINTERUPDATE:
+    case WM_POINTERUP:
         return true;
     default:
         return false;
@@ -148,13 +210,15 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
         }
 
-        if (IsSwallowedInputMessage(msg)) {
-            // Mouse clicks, wheel, movement deltas and raw HID reports stop here.
+        const bool allowAltF4 = (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && wParam == VK_F4;
+        if (!allowAltF4 && IsSwallowedInputMessage(msg)) {
+            // Mouse clicks, movement, keyboard, touch, IME and raw HID reports
+            // stop here: the game behind the ClickGUI is non-interactive.
             return 0;
         }
     }
     // Closed menu: every message passes straight through to the game. Open
-    // menu: non-mouse messages (keyboard, focus, sizing, ...) still pass through.
+    // menu: only non-input messages (focus, sizing, close, ...) pass through.
     const WNDPROC original = g_OriginalWndProc.load(std::memory_order_acquire);
     if (original != nullptr) {
         return CallWindowProcW(original, hwnd, msg, wParam, lParam);
@@ -238,15 +302,56 @@ void SetMenuOpen(bool open) {
             HideCursorAgain();
         }
         g_CursorWasHiddenBeforeMenu = false;
+        // Give the game a fresh grace window to recapture the mouse after the
+        // menu releases the cursor, so the HUD does not flicker on close.
+        if (g_InWorld.load(std::memory_order_relaxed)) {
+            g_LastWorldSignalMs = GetTickCount64();
+        }
         Log("ClickGUI closed");
+    }
+}
+
+bool IsGameForeground() {
+    return IsGameForegroundInternal();
+}
+
+bool IsInWorld() {
+    return g_InWorld.load(std::memory_order_relaxed);
+}
+
+bool RawKeyDown(int virtualKey) {
+    return (RawGetAsyncKeyState(virtualKey) & 0x8000) != 0;
+}
+
+void UpdateGameplayState() {
+    if (g_MenuOpen.load(std::memory_order_relaxed)) {
+        // The open ClickGUI forces the cursor visible and unclipped, so keep
+        // the last gameplay state instead of mistaking the menu for a main menu.
+        return;
+    }
+
+    const HWND foreground = GetForegroundWindow();
+    const bool gameForeground = IsGameForegroundInternal();
+    const ULONGLONG now = GetTickCount64();
+    if (gameForeground && CursorLooksCaptured(foreground)) {
+        g_LastWorldSignalMs = now;
+        if (!g_InWorld.exchange(true, std::memory_order_relaxed)) {
+            Log("World state: active (gameplay mouse capture detected)");
+        }
+        return;
+    }
+
+    if (g_InWorld.load(std::memory_order_relaxed) && now - g_LastWorldSignalMs > kWorldGraceMs) {
+        g_InWorld.store(false, std::memory_order_relaxed);
+        Log("World state: idle (waiting for a world or server)");
     }
 }
 
 void UpdateToggle() {
     // Raw state is sampled every rendered frame even while unfocused, so
     // holding L through an alt-tab can never synthesize a press on refocus.
-    const bool rawDown = IsKeyDown('L');
-    const bool foreground = IsGameForeground();
+    const bool rawDown = (RawGetAsyncKeyState('L') & 0x8000) != 0;
+    const bool foreground = IsGameForegroundInternal();
 
     if (foreground && rawDown && !g_LKeyWasDown) {
         SetMenuOpen(!g_MenuOpen.load(std::memory_order_relaxed));
@@ -270,7 +375,7 @@ void PollImGuiMouse() {
 
     ImGuiIO& io = ImGui::GetIO();
     const HWND gameHwnd = g_GameHwnd;
-    if (!IsGameForeground()) {
+    if (!IsGameForegroundInternal()) {
         // Game is not focused: never leave a button "held" in ImGui's view.
         io.AddMouseButtonEvent(0, false);
         io.AddMouseButtonEvent(1, false);
@@ -292,12 +397,12 @@ void PollImGuiMouse() {
         }
     }
     POINT cursor = {};
-    if (coordHwnd != nullptr && GetCursorPos(&cursor) && ScreenToClient(coordHwnd, &cursor)) {
+    if (coordHwnd != nullptr && RawGetCursorPos(&cursor) && ScreenToClient(coordHwnd, &cursor)) {
         io.AddMousePosEvent(static_cast<float>(cursor.x), static_cast<float>(cursor.y));
     }
-    io.AddMouseButtonEvent(0, IsKeyDown(VK_LBUTTON));
-    io.AddMouseButtonEvent(1, IsKeyDown(VK_RBUTTON));
-    io.AddMouseButtonEvent(2, IsKeyDown(VK_MBUTTON));
+    io.AddMouseButtonEvent(0, (RawGetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+    io.AddMouseButtonEvent(1, (RawGetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+    io.AddMouseButtonEvent(2, (RawGetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
 }
 
 } // namespace aetherium::input

@@ -23,9 +23,9 @@ added one by one on top of this base.
 | Fullscreen / swap-chain recreation | Many DX12 titles (Minecraft Bedrock / RenderDragon included) destroy and recreate the window + swap chain when switching to or from fullscreen. The overlay requires the new swap chain to present twice, then migrates RTVs, the HWND subclass, the Win32 backend, the DX12 backend and (if needed) the whole device onto it. The `L` keybind also accepts any foreground window owned by the game process. |
 | Heap safety | Overlay commands execute on the game's DIRECT queue and are fenced; the allocator is only reset after the fence completes. A shader-visible `CBV_SRV_UAV` descriptor heap is bound with `SetDescriptorHeaps` immediately before `ImGui_ImplDX12_RenderDrawData`. |
 | Keybind | Edge-triggered `GetAsyncKeyState('L')` with previous-state tracking, gated by the tracked game window or any foreground window owned by the game process. |
-| Mouse capture | While the ClickGUI is open: cursor is kept visible via a net-zero `ShowCursor(TRUE)` probe, `ClipCursor(nullptr)`, arrow cursor on `WM_SETCURSOR`, and mouse / raw-input messages are fed to ImGui and swallowed before reaching the game. |
-| UI | Crimson & Silver glass ClickGUI with **Performance / PvP / QoL / HUD** tabs, an animated **Test Toggle**, and a draggable **Glass Opacity** slider. The embedded Aetherium "A" logo (160x120 RGBA8, raw pixels in `src/logo_data.cpp`, no image decoder dependency) is uploaded as a D3D12 texture and shown in the header, placeholder cards and confirmation pill. |
-| HUD modules | **Keystrokes** (HUD tab toggle, enabled by default): glass widget showing **W / A / S / D**, **Shift** (left or right) and **Space**, with keys lighting up crimson while held. Defaults to the bottom-right corner; while the ClickGUI is open (cursor free) it can be dragged anywhere on screen (crimson outline on hover/capture) and its normalized position scales with resolution / fullscreen changes. |
+| Input capture | While the ClickGUI is open the game behind it is non-interactive: cursor is kept visible via a net-zero `ShowCursor(TRUE)` probe, `ClipCursor(nullptr)`, arrow cursor on `WM_SETCURSOR`, and **all** keyboard, mouse, wheel, touch, IME and raw-input messages are fed to ImGui and swallowed before reaching the game (`Alt+F4` still closes the game). In addition, MinHook detours on `GetAsyncKeyState`, `GetKeyState`, `GetKeyboardState`, `GetCursorPos`, `GetPhysicalCursorPos`, `GetRawInputData` and `GetRawInputBuffer` report no input to the game while the menu is open, so polling-based games cannot react either. Aetherium's own UI reads the original functions through the trampolines. |
+| UI | Crimson & Silver glass ClickGUI with **Performance / PvP / QoL / HUD** tabs and **boxed module cards** instead of stacked rows. The **Performance** tab keeps the animated **Test Toggle** and draggable **Glass Opacity** slider as two side-by-side boxes. The embedded Aetherium "A" logo (160x120 RGBA8, raw pixels in `src/logo_data.cpp`, no image decoder dependency) is uploaded as a D3D12 texture and shown in the header, placeholder cards and confirmation pill. |
+| HUD modules | **HUD** tab shows three module boxes, all enabled by default: **Keystrokes** (W / A / S / D, Shift, Space), **CPS** (total, left/right clicks in the last second) and **FPS** (live presented frames per second). Their glass widgets default to the right side of the screen (FPS top-right, CPS below it, Keystrokes bottom-right); while the ClickGUI is open each widget can be dragged anywhere (crimson outline on hover/capture) and its normalized position scales with resolution / fullscreen changes. **Modules only activate while the game is in a world or server** — on the main menu/loading screens they stay hidden and their boxes show `World only`. World activity is inferred from gameplay mouse capture (hidden/clipped cursor) with a 4-second grace period so opening an in-game inventory/pause menu does not hide the HUD immediately. |
 | Confirmation badge | Translucent top-left pill `Aetherium Client [Press L]` for the first 8 seconds after injection (fades out in the last 0.75 s). |
 | CI | `.github/workflows/build.yml` builds `Aetherium.dll` in Release on `windows-latest` and uploads it as the `Aetherium.dll` artifact on every push. |
 
@@ -60,12 +60,15 @@ The DLL is written to `build/bin/Aetherium.dll` for every generator and configur
 3. Within the first 8 seconds a small translucent pill appears in the top-left corner:
    `Aetherium Client [Press L]`. This confirms the Present hook and overlay renderer are live.
 4. Press **L** (while the game window is in the foreground) to open or close the ClickGUI.
-   - With the ClickGUI open the OS cursor is visible and unlocked.
-   - Mouse clicks, wheel and raw mouse input are consumed by the UI and do not reach the game.
-5. In the **Performance** tab:
+   - With the ClickGUI open the OS cursor is visible and unlocked, and the game behind it is non-interactive (keyboard, mouse, raw input and polling APIs are blocked).
+   - Press **L** again to close the menu and return input to the game.
+5. In the **Performance** tab (two boxes):
    - **Test Toggle** switches between `Active` and `Disabled`.
    - **Glass Opacity** drags smoothly from `0.25` to `0.80` and immediately changes the smoked-glass tint.
-   - **HUD** hosts the **Keystrokes** module toggle (enabled by default) and renders the WASD / Shift / Space widget (bottom-right by default; drag it while the ClickGUI is open to move it).
+6. In the **HUD** tab (three module boxes):
+   - **Keystrokes**, **CPS** and **FPS** can each be toggled on or off.
+   - The boxes show `Active` when the game is in a world/server, `World only` while you are on a main menu/loading screen, or `Disabled`.
+   - In a world/server the widgets render on screen and can be dragged while the ClickGUI is open.
    - **PvP** and **QoL** tabs are wired up with placeholder cards, ready for modules.
 
 ### Diagnostics
@@ -79,6 +82,7 @@ Hook and overlay milestones are written to both `OutputDebugStringA` and `%TEMP%
 [Aetherium 12:00:02.001] Captured DIRECT graphics queue 00007FF6... (device 00007FF6...)
 [Aetherium 12:00:02.050] Overlay ready: swapChain=... hwnd=... format=28 buffers=2 queue=...
 [Aetherium 12:00:02.051] Logo texture ready (160x120, SRV gpu=...)
+[Aetherium 12:00:05.120] World state: active (gameplay mouse capture detected)
 ```
 
 When the game switches to fullscreen and recreates its swap chain, the log shows
@@ -98,8 +102,9 @@ src/
   dllmain.cpp                  DllMain, injection timestamp, bootstrap thread
   hooks.cpp / hooks.h          Dummy device + vtable bootstrap, MinHook detours, queue capture
   overlay.cpp / overlay.h      DX12 renderer, ImGui backends, RTV/heap/fence management, resize handling
-  input.cpp / input.h          WndProc subclass, L keybind, cursor state, input swallowing
-  ui.cpp / ui.h                Crimson & Silver theme, ClickGUI, badge
+  input.cpp / input.h          WndProc subclass, L keybind, cursor state, input swallowing, world tracking
+  input_hooks.cpp / .h         MinHook detours for Win32 input polling APIs (+ raw reads for our UI)
+  ui.cpp / ui.h                Crimson & Silver theme, boxed ClickGUI modules, HUD widgets, badge
   common.h                     Shared globals and vtable indices
   log.cpp / log.h              Diagnostic log (%TEMP%\Aetherium.log)
 ```

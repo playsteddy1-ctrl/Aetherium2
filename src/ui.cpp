@@ -1,6 +1,7 @@
 #include "ui.h"
 
 #include "common.h"
+#include "input.h"
 
 #include "imgui.h"
 
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cstdio>
+#include <deque>
 
 namespace aetherium::ui {
 namespace {
@@ -37,8 +39,19 @@ bool g_TestToggle = true;
 float g_ToggleAnim = 1.0f;
 bool g_KeystrokesEnabled = true;
 float g_KeystrokesAnim = 1.0f;
-// Normalized keystrokes position: (0,0) = top-left margin, (1,1) = bottom-right margin.
+bool g_CpsEnabled = true;
+float g_CpsAnim = 1.0f;
+bool g_FpsEnabled = true;
+float g_FpsAnim = 1.0f;
+// Normalized HUD widget positions: (0,0) = top-left margin, (1,1) = bottom-right margin.
 ImVec2 g_KeystrokesPosNorm(1.0f, 1.0f);
+ImVec2 g_CpsPosNorm(1.0f, 0.14f);
+ImVec2 g_FpsPosNorm(1.0f, 0.0f);
+// Live HUD metrics sampled once per rendered frame in DrawFrame().
+int g_DisplayFps = 0;
+int g_CpsLeft = 0;
+int g_CpsRight = 0;
+int g_CpsTotal = 0;
 float g_GlassOpacity = 0.50f;
 ImVec2 g_WindowPos(0.0f, 0.0f);
 bool g_WindowPosInitialized = false;
@@ -95,12 +108,120 @@ void DrawLogo(ImDrawList* dl, const ImVec2& center, float height, float alpha = 
 }
 
 // ---------------------------------------------------------------------------
-// Keystrokes HUD widget
+// HUD metrics (FPS + CPS)
 // ---------------------------------------------------------------------------
 
-bool IsKeyDown(int virtualKey) {
-    return (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+void UpdateHudMetrics(bool menuOpen, bool inWorld) {
+    static bool prevLeft = false;
+    static bool prevRight = false;
+    static std::deque<ULONGLONG> leftClicks;
+    static std::deque<ULONGLONG> rightClicks;
+
+    const ULONGLONG now = GetTickCount64();
+    const bool rawLeft = input::RawKeyDown(VK_LBUTTON);
+    const bool rawRight = input::RawKeyDown(VK_RBUTTON);
+    const bool countClicks = inWorld && !menuOpen && input::IsGameForeground();
+
+    if (countClicks && rawLeft && !prevLeft) {
+        leftClicks.push_back(now);
+    }
+    if (countClicks && rawRight && !prevRight) {
+        rightClicks.push_back(now);
+    }
+    prevLeft = rawLeft;
+    prevRight = rawRight;
+
+    while (!leftClicks.empty() && now - leftClicks.front() >= 1000) {
+        leftClicks.pop_front();
+    }
+    while (!rightClicks.empty() && now - rightClicks.front() >= 1000) {
+        rightClicks.pop_front();
+    }
+    g_CpsLeft = static_cast<int>(leftClicks.size());
+    g_CpsRight = static_cast<int>(rightClicks.size());
+    g_CpsTotal = g_CpsLeft + g_CpsRight;
+
+    const float framerate = ImGui::GetIO().Framerate;
+    g_DisplayFps = std::clamp(static_cast<int>(framerate + 0.5f), 0, 9999);
 }
+
+// ---------------------------------------------------------------------------
+// Shared draggable HUD widget support
+// ---------------------------------------------------------------------------
+
+struct DragContext {
+    ImVec2 pos;
+    float margin = 22.0f;
+    float rangeX = 0.0f;
+    float rangeY = 0.0f;
+};
+
+// Computes the widget position from its normalized stored position and, while
+// the ClickGUI is open, creates a transparent drag handle over it. The drag
+// window is created before the ClickGUI so the ClickGUI stays on top when they
+// overlap. The normalized position scales with resolution / fullscreen changes.
+DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec2& normPos, const ImVec2& size,
+                               bool menuOpen) {
+    ImGuiIO& io = ImGui::GetIO();
+    DragContext ctx;
+    ctx.rangeX = std::max(0.0f, io.DisplaySize.x - ctx.margin * 2.0f - size.x);
+    ctx.rangeY = std::max(0.0f, io.DisplaySize.y - ctx.margin * 2.0f - size.y);
+    ctx.pos = ImVec2(ctx.margin + std::clamp(normPos.x, 0.0f, 1.0f) * ctx.rangeX,
+                     ctx.margin + std::clamp(normPos.y, 0.0f, 1.0f) * ctx.rangeY);
+    if (ctx.rangeX <= 0.0f) {
+        ctx.pos.x = 0.0f;
+    }
+    if (ctx.rangeY <= 0.0f) {
+        ctx.pos.y = 0.0f;
+    }
+
+    if (!menuOpen) {
+        return ctx;
+    }
+
+    ImGui::SetNextWindowPos(ctx.pos);
+    ImGui::SetNextWindowSize(size);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    const ImGuiWindowFlags dragFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                       ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+                                       ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse |
+                                       ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
+                                       ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus;
+    if (ImGui::Begin(windowId, nullptr, dragFlags)) {
+        ImGui::SetCursorScreenPos(ctx.pos);
+        ImGui::InvisibleButton(buttonId, size);
+        const bool hovered = ImGui::IsItemHovered();
+        const bool active = ImGui::IsItemActive();
+        if (hovered || active) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+        }
+        if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            const float newX = ctx.pos.x + io.MouseDelta.x;
+            const float newY = ctx.pos.y + io.MouseDelta.y;
+            if (ctx.rangeX > 0.0f) {
+                normPos.x = std::clamp((newX - ctx.margin) / ctx.rangeX, 0.0f, 1.0f);
+                ctx.pos.x = ctx.margin + normPos.x * ctx.rangeX;
+            }
+            if (ctx.rangeY > 0.0f) {
+                normPos.y = std::clamp((newY - ctx.margin) / ctx.rangeY, 0.0f, 1.0f);
+                ctx.pos.y = ctx.margin + normPos.y * ctx.rangeY;
+            }
+        }
+        if (hovered || active) {
+            ImDrawList* dragDl = ImGui::GetWindowDrawList();
+            dragDl->AddRect(ctx.pos, ImVec2(ctx.pos.x + size.x, ctx.pos.y + size.y), Col(kCrimson, 0.90f), 12.0f, 0,
+                            1.5f);
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+    return ctx;
+}
+
+// ---------------------------------------------------------------------------
+// Keystrokes HUD widget
+// ---------------------------------------------------------------------------
 
 void DrawKeyBox(ImDrawList* dl, ImFont* font, const ImVec2& minPos, const ImVec2& maxPos, const char* label,
                 bool pressed) {
@@ -123,87 +244,49 @@ void DrawKeyBox(ImDrawList* dl, ImFont* font, const ImVec2& minPos, const ImVec2
                 pressed ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.82f)), label);
 }
 
+void DrawMiniKey(ImDrawList* dl, ImFont* font, const ImVec2& minPos, float size, const char* label, bool pressed) {
+    const float rounding = 4.0f;
+    const ImVec2 maxPos(minPos.x + size, minPos.y + size);
+    dl->AddRectFilled(minPos, maxPos,
+                      pressed ? Col(ImVec4(kCrimson.x, kCrimson.y, kCrimson.z, 0.84f))
+                              : Col(ImVec4(0.14f, 0.14f, 0.17f, 0.72f)),
+                      rounding);
+    dl->AddRect(minPos, maxPos, pressed ? Col(ImVec4(1.0f, 0.56f, 0.56f, 0.90f)) : Col(kBorder, 0.80f), rounding, 0,
+                1.0f);
+    const float fontSize = 11.0f;
+    const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label);
+    dl->AddText(font, fontSize,
+                ImVec2(minPos.x + (size - textSize.x) * 0.5f, minPos.y + (size - textSize.y) * 0.5f - 0.5f),
+                pressed ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.80f)), label);
+}
+
 // Keystrokes module: W on top, A S D in the middle, Shift + Space on the bottom
-// row. Defaults to the bottom-right corner; while the ClickGUI is open the
-// widget can be dragged anywhere on screen. The position is stored normalized
-// so it scales with resolution / fullscreen changes.
+// row. Defaults to the bottom-right corner; drag while the ClickGUI is open.
 void DrawKeystrokes(bool menuOpen) {
     ImGuiIO& io = ImGui::GetIO();
     if (io.DisplaySize.x < 180.0f || io.DisplaySize.y < 180.0f) {
         return;
     }
 
-    ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    ImFont* font = BodyFont();
-
     const float keySize = 42.0f;
     const float gap = 6.0f;
     const float totalW = keySize * 3.0f + gap * 2.0f; // 138
     const float totalH = keySize * 3.0f + gap * 2.0f; // 138
-    const float margin = 22.0f;
 
-    const float rangeX = std::max(0.0f, io.DisplaySize.x - margin * 2.0f - totalW);
-    const float rangeY = std::max(0.0f, io.DisplaySize.y - margin * 2.0f - totalH);
-    ImVec2 pos(margin + std::clamp(g_KeystrokesPosNorm.x, 0.0f, 1.0f) * rangeX,
-               margin + std::clamp(g_KeystrokesPosNorm.y, 0.0f, 1.0f) * rangeY);
-    if (rangeX <= 0.0f) {
-        pos.x = 0.0f;
-    }
-    if (rangeY <= 0.0f) {
-        pos.y = 0.0f;
-    }
+    DragContext ctx = BeginHudWidgetDrag("##KeystrokesDrag", "##keystrokes_drag", g_KeystrokesPosNorm,
+                                         ImVec2(totalW, totalH), menuOpen);
+    const float x0 = ctx.pos.x;
+    const float y0 = ctx.pos.y;
 
-    if (menuOpen) {
-        // Cursor is free while the ClickGUI is open, so the widget becomes a
-        // draggable window. Created before the ClickGUI so the ClickGUI stays on
-        // top when they overlap.
-        ImGui::SetNextWindowPos(pos);
-        ImGui::SetNextWindowSize(ImVec2(totalW, totalH));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-        const ImGuiWindowFlags dragFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                                           ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
-                                           ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse |
-                                           ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
-                                           ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus;
-        if (ImGui::Begin("##KeystrokesDrag", nullptr, dragFlags)) {
-            ImGui::SetCursorScreenPos(pos);
-            ImGui::InvisibleButton("##keystrokes_drag", ImVec2(totalW, totalH));
-            const bool hovered = ImGui::IsItemHovered();
-            const bool active = ImGui::IsItemActive();
-            if (hovered || active) {
-                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
-            }
-            if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                const float newX = pos.x + io.MouseDelta.x;
-                const float newY = pos.y + io.MouseDelta.y;
-                if (rangeX > 0.0f) {
-                    g_KeystrokesPosNorm.x = std::clamp((newX - margin) / rangeX, 0.0f, 1.0f);
-                    pos.x = margin + g_KeystrokesPosNorm.x * rangeX;
-                }
-                if (rangeY > 0.0f) {
-                    g_KeystrokesPosNorm.y = std::clamp((newY - margin) / rangeY, 0.0f, 1.0f);
-                    pos.y = margin + g_KeystrokesPosNorm.y * rangeY;
-                }
-            }
-            if (hovered || active) {
-                ImDrawList* dragDl = ImGui::GetWindowDrawList();
-                dragDl->AddRect(pos, ImVec2(pos.x + totalW, pos.y + totalH), Col(kCrimson, 0.90f), 12.0f, 0, 1.5f);
-            }
-        }
-        ImGui::End();
-        ImGui::PopStyleVar(2);
-    }
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    ImFont* font = BodyFont();
 
-    const float x0 = pos.x;
-    const float y0 = pos.y;
-
-    const bool wDown = IsKeyDown('W');
-    const bool aDown = IsKeyDown('A');
-    const bool sDown = IsKeyDown('S');
-    const bool dDown = IsKeyDown('D');
-    const bool shiftDown = IsKeyDown(VK_LSHIFT) || IsKeyDown(VK_RSHIFT);
-    const bool spaceDown = IsKeyDown(VK_SPACE);
+    const bool wDown = input::RawKeyDown('W');
+    const bool aDown = input::RawKeyDown('A');
+    const bool sDown = input::RawKeyDown('S');
+    const bool dDown = input::RawKeyDown('D');
+    const bool shiftDown = input::RawKeyDown(VK_LSHIFT) || input::RawKeyDown(VK_RSHIFT);
+    const bool spaceDown = input::RawKeyDown(VK_SPACE);
 
     // Row 1: W centered above S.
     const float wX = x0 + keySize + gap;
@@ -220,9 +303,93 @@ void DrawKeystrokes(bool menuOpen) {
     // Row 3: Shift + Space.
     const float row2Y = row1Y + keySize + gap;
     const float shiftW = 58.0f;
-    const float spaceW = totalW - shiftW - gap; // 74
     DrawKeyBox(dl, font, ImVec2(x0, row2Y), ImVec2(x0 + shiftW, row2Y + keySize), "Shift", shiftDown);
     DrawKeyBox(dl, font, ImVec2(x0 + shiftW + gap, row2Y), ImVec2(x0 + totalW, row2Y + keySize), "Space", spaceDown);
+}
+
+// ---------------------------------------------------------------------------
+// CPS and FPS HUD widgets
+// ---------------------------------------------------------------------------
+
+void DrawGlassWidgetPanel(ImDrawList* dl, const ImVec2& minPos, const ImVec2& maxPos) {
+    dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.04f, 0.04f, 0.05f, 0.64f)), 11.0f);
+    dl->AddRectFilled(Add(minPos, ImVec2(1.0f, 1.0f)), ImVec2(maxPos.x - 1.0f, minPos.y + 24.0f),
+                      IM_COL32(255, 255, 255, 6), 10.0f, ImDrawFlags_RoundCornersTop);
+    dl->AddRect(minPos, maxPos, Col(kBorder, 0.86f), 11.0f, 0, 1.0f);
+    // Small crimson accent bar on the left edge.
+    dl->AddRectFilled(ImVec2(minPos.x + 1.0f, minPos.y + 12.0f), ImVec2(minPos.x + 3.5f, maxPos.y - 12.0f),
+                      Col(kCrimson, 0.90f), 2.0f);
+}
+
+void DrawFpsWidget(bool menuOpen) {
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.DisplaySize.x < 180.0f || io.DisplaySize.y < 180.0f) {
+        return;
+    }
+
+    const ImVec2 size(118.0f, 58.0f);
+    DragContext ctx = BeginHudWidgetDrag("##FpsDrag", "##fps_drag", g_FpsPosNorm, size, menuOpen);
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    ImFont* body = BodyFont();
+    ImFont* title = TitleFont();
+    const ImVec2 minPos = ctx.pos;
+    const ImVec2 maxPos = Add(minPos, size);
+
+    DrawGlassWidgetPanel(dl, minPos, maxPos);
+    dl->AddText(body, 12.5f, Add(minPos, ImVec2(14.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.55f)), "FPS");
+
+    char value[16] = {};
+    std::snprintf(value, sizeof(value), "%d", g_DisplayFps);
+    dl->AddText(title, title->FontSize, Add(minPos, ImVec2(14.0f, 23.0f)), Col(kSilver), value);
+}
+
+void DrawCpsWidget(bool menuOpen) {
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.DisplaySize.x < 180.0f || io.DisplaySize.y < 180.0f) {
+        return;
+    }
+
+    const ImVec2 size(136.0f, 58.0f);
+    DragContext ctx = BeginHudWidgetDrag("##CpsDrag", "##cps_drag", g_CpsPosNorm, size, menuOpen);
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    ImFont* body = BodyFont();
+    ImFont* title = TitleFont();
+    const ImVec2 minPos = ctx.pos;
+    const ImVec2 maxPos = Add(minPos, size);
+
+    DrawGlassWidgetPanel(dl, minPos, maxPos);
+    dl->AddText(body, 12.5f, Add(minPos, ImVec2(14.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.55f)), "CPS");
+
+    char total[16] = {};
+    std::snprintf(total, sizeof(total), "%d", g_CpsTotal);
+    dl->AddText(title, title->FontSize, Add(minPos, ImVec2(14.0f, 23.0f)), Col(kSilver), total);
+
+    const float smallFont = 12.5f;
+    char leftText[24] = {};
+    char rightText[24] = {};
+    std::snprintf(leftText, sizeof(leftText), "LMB %d", g_CpsLeft);
+    std::snprintf(rightText, sizeof(rightText), "RMB %d", g_CpsRight);
+    const ImVec2 leftSize = body->CalcTextSizeA(smallFont, FLT_MAX, 0.0f, leftText);
+    const ImVec2 rightSize = body->CalcTextSizeA(smallFont, FLT_MAX, 0.0f, rightText);
+    const float rightEdge = maxPos.x - 12.0f;
+    dl->AddText(body, smallFont, ImVec2(rightEdge - leftSize.x, minPos.y + 16.0f),
+                g_CpsLeft > 0 ? Col(kCrimson) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), leftText);
+    dl->AddText(body, smallFont, ImVec2(rightEdge - rightSize.x, minPos.y + 33.0f),
+                g_CpsRight > 0 ? Col(kCrimson) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), rightText);
+}
+
+void DrawKeystrokesPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec2& previewMax) {
+    const float key = 17.0f;
+    const float gap = 2.5f;
+    const float totalW = key * 3.0f + gap * 2.0f;
+    const float totalH = key * 2.0f + gap;
+    const float x0 = previewMin.x + (previewMax.x - previewMin.x - totalW) * 0.5f;
+    const float y0 = previewMin.y + (previewMax.y - previewMin.y - totalH) * 0.5f;
+    ImFont* font = BodyFont();
+    DrawMiniKey(dl, font, ImVec2(x0 + key + gap, y0), key, "W", input::RawKeyDown('W'));
+    DrawMiniKey(dl, font, ImVec2(x0, y0 + key + gap), key, "A", input::RawKeyDown('A'));
+    DrawMiniKey(dl, font, ImVec2(x0 + key + gap, y0 + key + gap), key, "S", input::RawKeyDown('S'));
+    DrawMiniKey(dl, font, ImVec2(x0 + (key + gap) * 2.0f, y0 + key + gap), key, "D", input::RawKeyDown('D'));
 }
 
 // Small translucent pill shown for the first 8 seconds after injection.
@@ -351,9 +518,69 @@ bool TabButton(const char* label, bool active, const ImVec2& size) {
     return pressed;
 }
 
-void DrawRowBackground(ImDrawList* dl, const ImVec2& p, float width, float height) {
-    dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), Col(ImVec4(0.04f, 0.04f, 0.05f, 0.42f)), 10.0f);
-    dl->AddRect(p, ImVec2(p.x + width, p.y + height), Col(kBorder, 0.80f), 10.0f, 0, 1.0f);
+// ---------------------------------------------------------------------------
+// Module cards (box grid)
+// ---------------------------------------------------------------------------
+
+struct CardGeometry {
+    ImVec2 min;
+    ImVec2 max;
+    ImVec2 previewMin;
+    ImVec2 previewMax;
+};
+
+CardGeometry DrawModuleCardShell(ImDrawList* dl, const ImVec2& minPos, const ImVec2& size, const char* title,
+                                 const char* subtitle) {
+    const ImVec2 maxPos = Add(minPos, size);
+    const bool hovered = ImGui::IsMouseHoveringRect(minPos, maxPos);
+    const ImU32 bg = hovered ? Col(ImVec4(0.10f, 0.10f, 0.13f, 0.62f)) : Col(ImVec4(0.04f, 0.04f, 0.05f, 0.50f));
+    const ImU32 border = hovered ? Col(kCrimson, 0.62f) : Col(kBorder, 0.84f);
+
+    dl->AddRectFilled(minPos, maxPos, bg, 12.0f);
+    dl->AddRectFilled(Add(minPos, ImVec2(1.0f, 1.0f)), ImVec2(maxPos.x - 1.0f, minPos.y + 30.0f),
+                      IM_COL32(255, 255, 255, 6), 11.0f, ImDrawFlags_RoundCornersTop);
+    dl->AddRect(minPos, maxPos, border, 12.0f, 0, 1.0f);
+
+    ImFont* body = BodyFont();
+    ImFont* titleFont = TitleFont();
+    dl->AddText(titleFont, titleFont->FontSize, Add(minPos, ImVec2(14.0f, 9.0f)), Col(kSilver), title);
+    dl->AddText(body, 14.0f, Add(minPos, ImVec2(14.0f, 38.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.52f)), subtitle);
+
+    CardGeometry geo;
+    geo.min = minPos;
+    geo.max = maxPos;
+    geo.previewMin = Add(minPos, ImVec2(14.0f, 62.0f));
+    geo.previewMax = ImVec2(maxPos.x - 14.0f, minPos.y + 108.0f);
+    dl->AddRectFilled(geo.previewMin, geo.previewMax, Col(ImVec4(0.02f, 0.02f, 0.03f, 0.54f)), 8.0f);
+    dl->AddRect(geo.previewMin, geo.previewMax, Col(kBorder, 0.55f), 8.0f, 0, 1.0f);
+    return geo;
+}
+
+void DrawCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, const char* id, bool* value, float* animation,
+                       const char* status, const ImVec4& statusColor) {
+    const float switchH = 28.0f;
+    const ImVec2 switchPos(cardMin.x + 14.0f, cardMin.y + cardSize.y - 14.0f - switchH);
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* body = BodyFont();
+    const float statusFont = 13.0f;
+    const ImVec2 statusSize = body->CalcTextSizeA(statusFont, FLT_MAX, 0.0f, status);
+    dl->AddText(body, statusFont,
+                ImVec2(cardMin.x + cardSize.x - 14.0f - statusSize.x,
+                       switchPos.y + (switchH - statusSize.y) * 0.5f),
+                Col(statusColor), status);
+
+    ImGui::SetCursorScreenPos(switchPos);
+    ToggleSwitch(id, value, animation);
+}
+
+void DrawCenteredText(ImDrawList* dl, ImFont* font, float fontSize, const ImVec2& previewMin,
+                      const ImVec2& previewMax, ImU32 color, const char* text) {
+    const ImVec2 size = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
+    dl->AddText(font, fontSize,
+                ImVec2(previewMin.x + (previewMax.x - previewMin.x - size.x) * 0.5f,
+                       previewMin.y + (previewMax.y - previewMin.y - size.y) * 0.5f - 0.5f),
+                color, text);
 }
 
 // ---------------------------------------------------------------------------
@@ -372,7 +599,7 @@ void DrawEyebrowAndHeading(const ImVec2& origin, const char* eyebrow, const char
 
 void DrawPerformanceTab() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImFont* body = BodyFont();
+    ImFont* title = TitleFont();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const float width = ImGui::GetContentRegionAvail().x;
     const float x = origin.x;
@@ -381,36 +608,32 @@ void DrawPerformanceTab() {
     DrawEyebrowAndHeading(origin, "PERFORMANCE  /  INPUT VALIDATION", "Test Controls",
                           "Toggle the switch and drag the slider to confirm the ClickGUI receives input.");
 
-    // ---- Row 1: interactive toggle -----------------------------------------
-    const float row1Y = y + 96.0f;
-    const float row1H = 70.0f;
-    DrawRowBackground(dl, ImVec2(x, row1Y), width, row1H);
-    dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, row1Y + 12.0f), Col(kSilver), "Test Toggle");
-    dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, row1Y + 37.0f), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.50f)),
-                "Flip the switch to confirm clicks register.");
+    const float gap = 12.0f;
+    const float cardW = (width - gap) * 0.5f;
+    const float cardH = 168.0f;
+    const float cardsY = y + 96.0f;
 
-    const float switchW = 52.0f;
-    const float switchH = 28.0f;
-    const float switchX = x + width - 16.0f - switchW;
-    const float switchY = row1Y + (row1H - switchH) * 0.5f;
-    const char* stateLabel = g_TestToggle ? "Active" : "Disabled";
-    const ImVec2 stateSize = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, stateLabel);
-    dl->AddText(body, body->FontSize, ImVec2(switchX - 12.0f - stateSize.x, row1Y + (row1H - stateSize.y) * 0.5f),
-                g_TestToggle ? Col(kCrimson) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.45f)), stateLabel);
+    // ---- Test Toggle card ---------------------------------------------------
+    const ImVec2 toggleMin(x, cardsY);
+    const ImVec2 toggleSize(cardW, cardH);
+    CardGeometry toggleGeo =
+        DrawModuleCardShell(dl, toggleMin, toggleSize, "Test Toggle", "Confirm clicks register.");
+    const char* toggleState = g_TestToggle ? "Active" : "Disabled";
+    DrawCenteredText(dl, title, title->FontSize, toggleGeo.previewMin, toggleGeo.previewMax,
+                     g_TestToggle ? Col(kCrimson) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.42f)), toggleState);
+    DrawCardToggleRow(toggleMin, toggleSize, "##test_toggle", &g_TestToggle, &g_ToggleAnim, toggleState,
+                      g_TestToggle ? kCrimson : ImVec4(0.95f, 0.96f, 0.98f, 0.42f));
 
-    ImGui::SetCursorScreenPos(ImVec2(switchX, switchY));
-    ToggleSwitch("##test_toggle", &g_TestToggle, &g_ToggleAnim);
+    // ---- Glass Opacity card -------------------------------------------------
+    const ImVec2 opacityMin(x + cardW + gap, cardsY);
+    const ImVec2 opacitySize(cardW, cardH);
+    CardGeometry opacityGeo =
+        DrawModuleCardShell(dl, opacityMin, opacitySize, "Glass Opacity", "Smoked-glass tint in real time.");
 
-    // ---- Row 2: interactive slider (drives the smoked-glass opacity) --------
-    const float row2Y = row1Y + row1H + 12.0f;
-    const float row2H = 96.0f;
-    DrawRowBackground(dl, ImVec2(x, row2Y), width, row2H);
-    dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, row2Y + 12.0f), Col(kSilver), "Glass Opacity");
-    dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, row2Y + 37.0f), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.50f)),
-                "Drag to tune the smoked-glass tint in real time.");
+    char percent[16] = {};
+    std::snprintf(percent, sizeof(percent), "%d%%", static_cast<int>(g_GlassOpacity * 100.0f + 0.5f));
+    DrawCenteredText(dl, title, title->FontSize, opacityGeo.previewMin, opacityGeo.previewMax, Col(kSilver), percent);
 
-    ImGui::SetCursorScreenPos(ImVec2(x + 16.0f, row2Y + 60.0f));
-    ImGui::SetNextItemWidth(width - 32.0f);
     ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.04f, 0.04f, 0.05f, 0.62f));
     ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.10f, 0.10f, 0.13f, 0.70f));
     ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.13f, 0.13f, 0.16f, 0.78f));
@@ -418,59 +641,71 @@ void DrawPerformanceTab() {
     ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(1.00f, 0.40f, 0.40f, 1.00f));
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
+    const float sliderH = ImGui::GetFrameHeight();
+    ImGui::SetCursorScreenPos(ImVec2(opacityMin.x + 14.0f, opacityMin.y + cardH - 14.0f - sliderH));
+    ImGui::SetNextItemWidth(cardW - 28.0f);
     ImGui::SliderFloat("##glass_opacity", &g_GlassOpacity, 0.25f, 0.80f, "%.2f");
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(5);
-
-    // Live percentage readout, right-aligned in the row header (drawn after the
-    // slider so it reflects the value from this very frame).
-    char percent[16] = {};
-    std::snprintf(percent, sizeof(percent), "%d%%", static_cast<int>(g_GlassOpacity * 100.0f + 0.5f));
-    const ImVec2 percentSize = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, percent);
-    dl->AddText(body, body->FontSize, ImVec2(x + width - 16.0f - percentSize.x, row2Y + 12.0f),
-                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), percent);
 }
 
 void DrawHudTab() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImFont* body = BodyFont();
+    ImFont* title = TitleFont();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const float width = ImGui::GetContentRegionAvail().x;
     const float x = origin.x;
     const float y = origin.y;
+    const bool inWorld = input::IsInWorld();
 
     DrawEyebrowAndHeading(origin, "HUD  /  ON-SCREEN DISPLAY", "HUD Modules",
-                          "Toggle widgets that render over the game.");
+                          "Only active in a world or server. Open with L and drag widgets anywhere.");
 
-    // ---- Module row: Keystrokes --------------------------------------------
-    const float rowY = y + 96.0f;
-    const float rowH = 70.0f;
-    DrawRowBackground(dl, ImVec2(x, rowY), width, rowH);
-    dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, rowY + 12.0f), Col(kSilver), "Keystrokes");
-    dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, rowY + 37.0f), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.50f)),
-                "Show WASD, Shift and Space presses on screen.");
+    const float gap = 12.0f;
+    const float cardW = (width - gap * 2.0f) / 3.0f;
+    const float cardH = 168.0f;
+    const float cardsY = y + 96.0f;
+    const ImVec4 worldOnlyColor(0.96f, 0.72f, 0.38f, 0.92f);
+    const ImVec4 disabledColor(0.95f, 0.96f, 0.98f, 0.42f);
 
-    const float switchW = 52.0f;
-    const float switchH = 28.0f;
-    const float switchX = x + width - 16.0f - switchW;
-    const float switchY = rowY + (rowH - switchH) * 0.5f;
-    const char* stateLabel = g_KeystrokesEnabled ? "Active" : "Disabled";
-    const ImVec2 stateSize = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, stateLabel);
-    dl->AddText(body, body->FontSize, ImVec2(switchX - 12.0f - stateSize.x, rowY + (rowH - stateSize.y) * 0.5f),
-                g_KeystrokesEnabled ? Col(kCrimson) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.45f)), stateLabel);
+    // ---- Keystrokes box -----------------------------------------------------
+    {
+        const ImVec2 cardMin(x, cardsY);
+        const ImVec2 cardSize(cardW, cardH);
+        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "Keystrokes", "WASD / Shift / Space");
+        DrawKeystrokesPreview(dl, geo.previewMin, geo.previewMax);
+        const char* status = !g_KeystrokesEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
+        const ImVec4 statusColor = !g_KeystrokesEnabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
+        DrawCardToggleRow(cardMin, cardSize, "##keystrokes_toggle", &g_KeystrokesEnabled, &g_KeystrokesAnim, status,
+                          statusColor);
+    }
 
-    ImGui::SetCursorScreenPos(ImVec2(switchX, switchY));
-    ToggleSwitch("##keystrokes_toggle", &g_KeystrokesEnabled, &g_KeystrokesAnim);
+    // ---- CPS box ------------------------------------------------------------
+    {
+        const ImVec2 cardMin(x + cardW + gap, cardsY);
+        const ImVec2 cardSize(cardW, cardH);
+        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "CPS", "Clicks per second");
+        char cpsText[48] = {};
+        std::snprintf(cpsText, sizeof(cpsText), "L %d   R %d", g_CpsLeft, g_CpsRight);
+        DrawCenteredText(dl, title, title->FontSize, geo.previewMin, geo.previewMax,
+                         g_CpsTotal > 0 ? Col(kCrimson) : Col(kSilver), cpsText);
+        const char* status = !g_CpsEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
+        const ImVec4 statusColor = !g_CpsEnabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
+        DrawCardToggleRow(cardMin, cardSize, "##cps_toggle", &g_CpsEnabled, &g_CpsAnim, status, statusColor);
+    }
 
-    // ---- Info card ----------------------------------------------------------
-    const float infoY = rowY + rowH + 12.0f;
-    const float infoH = 96.0f;
-    DrawRowBackground(dl, ImVec2(x, infoY), width, infoH);
-    dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, infoY + 12.0f), Col(kSilver), "Layout");
-    dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, infoY + 37.0f), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.50f)),
-                "W on top, A S D below, Shift + Space on the bottom row.");
-    dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, infoY + 64.0f), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.50f)),
-                "Open with L and drag the widget anywhere on screen.");
+    // ---- FPS box ------------------------------------------------------------
+    {
+        const ImVec2 cardMin(x + (cardW + gap) * 2.0f, cardsY);
+        const ImVec2 cardSize(cardW, cardH);
+        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "FPS", "Frames per second");
+        char fpsText[32] = {};
+        std::snprintf(fpsText, sizeof(fpsText), "%d FPS", g_DisplayFps);
+        DrawCenteredText(dl, title, title->FontSize, geo.previewMin, geo.previewMax, Col(kSilver), fpsText);
+        const char* status = !g_FpsEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
+        const ImVec4 statusColor = !g_FpsEnabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
+        DrawCardToggleRow(cardMin, cardSize, "##fps_toggle", &g_FpsEnabled, &g_FpsAnim, status, statusColor);
+    }
 }
 
 void DrawPlaceholderTab(const char* eyebrow, const char* heading, const char* subtitle) {
@@ -760,10 +995,26 @@ void ApplyTheme() {
 }
 
 bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs) {
+    const bool inWorld = input::IsInWorld();
+    UpdateHudMetrics(menuOpen, inWorld);
+
     DrawPillBadge(injectTickMs, badgeDurationMs);
-    if (g_KeystrokesEnabled) {
-        DrawKeystrokes(menuOpen);
+
+    // HUD modules only render while the game is in an active world/server.
+    // Their positions stay frozen while the ClickGUI is open so they can still
+    // be dragged when the player is in a world.
+    if (inWorld) {
+        if (g_KeystrokesEnabled) {
+            DrawKeystrokes(menuOpen);
+        }
+        if (g_CpsEnabled) {
+            DrawCpsWidget(menuOpen);
+        }
+        if (g_FpsEnabled) {
+            DrawFpsWidget(menuOpen);
+        }
     }
+
     if (!menuOpen) {
         g_HeaderDrag = false;
         return false;

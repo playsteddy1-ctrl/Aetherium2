@@ -1,6 +1,7 @@
 #include "hooks.h"
 
 #include "common.h"
+#include "input_hooks.h"
 #include "log.h"
 #include "overlay.h"
 
@@ -303,6 +304,11 @@ bool Install() {
             break;
         }
 
+        // Queue the Win32 input polling hooks before enabling everything.
+        // Failure to hook one of these is non-fatal: message swallowing in
+        // input.cpp still blocks input delivered through the window procedure.
+        input::InstallInputHooks();
+
         status = MH_EnableHook(MH_ALL_HOOKS);
         if (status != MH_OK) {
             Log("MH_EnableHook(MH_ALL_HOOKS) failed: %d", static_cast<int>(status));
@@ -324,7 +330,7 @@ bool Install() {
     }
 
     if (installed) {
-        Log("Present, Present1, ResizeBuffers, ResizeBuffers1 and ExecuteCommandLists hooks are active");
+        Log("Present, Present1, ResizeBuffers, ResizeBuffers1, ExecuteCommandLists and input-blocking hooks are active");
     }
     return installed;
 }

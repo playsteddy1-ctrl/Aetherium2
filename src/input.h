@@ -12,9 +12,24 @@ bool InstallWndProc(HWND hwnd);
 void RebindWindow(HWND newHwnd);
 void RemoveWndProc();
 
-// Edge-triggered L key toggle using GetAsyncKeyState('L'), gated by
-// GetForegroundWindow() == g_GameHwnd. Call once per rendered frame.
+// Edge-triggered L key toggle using the raw GetAsyncKeyState('L') state, gated
+// by the game owning the foreground window. Call once per rendered frame.
 void UpdateToggle();
+
+// Tracks whether the game is in an active world/server by watching for
+// gameplay mouse capture (hidden or clipped cursor). Keeps the last state for a
+// short grace period so inventories/pause menus do not flicker, and is frozen
+// while the ClickGUI is open (the menu forces the cursor visible/unclipped).
+// Call once per rendered frame before UpdateToggle().
+void UpdateGameplayState();
+bool IsInWorld();
+
+// True when the tracked game window, or any window owned by the game process,
+// is the foreground window.
+bool IsGameForeground();
+
+// Unfiltered keyboard read for Aetherium's own UI (Keystrokes, CPS).
+bool RawKeyDown(int virtualKey);
 
 // While the ClickGUI is open: neutral ShowCursor probe that keeps the OS cursor
 // visible and unclips it. No-op while closed.

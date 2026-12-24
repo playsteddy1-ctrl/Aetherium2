@@ -884,7 +884,10 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
         }
     }
 
-    // ---- L keybind + cursor enforcement (once per real frame) ---------------
+    // ---- World tracking, L keybind, cursor enforcement (once per real frame) -
+    // Sample the gameplay state before the toggle so opening the menu freezes
+    // the in-world state observed on this frame.
+    input::UpdateGameplayState();
     input::UpdateToggle();
     input::EnforceOpenState();
 
