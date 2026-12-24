@@ -19,7 +19,9 @@ jobs:
 
       - name: Configure CMake
         shell: pwsh
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
+        # Use the default (latest installed) Visual Studio generator so the
+        # workflow keeps working as windows-latest images move to newer VS versions.
+        run: cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release
 
       - name: Build Aetherium.dll
         shell: pwsh
