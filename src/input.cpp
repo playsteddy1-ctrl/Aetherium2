@@ -6,6 +6,11 @@
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 
+// imgui_impl_win32.h intentionally leaves this declaration inside an `#if 0`
+// block (to avoid pulling <windows.h> into the header). Forward declare it here
+// exactly as the Dear ImGui examples do.
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
 namespace aetherium::input {
 namespace {
 
