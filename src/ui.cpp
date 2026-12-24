@@ -37,6 +37,8 @@ bool g_TestToggle = true;
 float g_ToggleAnim = 1.0f;
 bool g_KeystrokesEnabled = true;
 float g_KeystrokesAnim = 1.0f;
+// Normalized keystrokes position: (0,0) = top-left margin, (1,1) = bottom-right margin.
+ImVec2 g_KeystrokesPosNorm(1.0f, 1.0f);
 float g_GlassOpacity = 0.50f;
 ImVec2 g_WindowPos(0.0f, 0.0f);
 bool g_WindowPosInitialized = false;
@@ -122,8 +124,10 @@ void DrawKeyBox(ImDrawList* dl, ImFont* font, const ImVec2& minPos, const ImVec2
 }
 
 // Keystrokes module: W on top, A S D in the middle, Shift + Space on the bottom
-// row. Anchored to the bottom-right corner and keyed to the live keyboard state.
-void DrawKeystrokes() {
+// row. Defaults to the bottom-right corner; while the ClickGUI is open the
+// widget can be dragged anywhere on screen. The position is stored normalized
+// so it scales with resolution / fullscreen changes.
+void DrawKeystrokes(bool menuOpen) {
     ImGuiIO& io = ImGui::GetIO();
     if (io.DisplaySize.x < 180.0f || io.DisplaySize.y < 180.0f) {
         return;
@@ -137,8 +141,62 @@ void DrawKeystrokes() {
     const float totalW = keySize * 3.0f + gap * 2.0f; // 138
     const float totalH = keySize * 3.0f + gap * 2.0f; // 138
     const float margin = 22.0f;
-    const float x0 = std::max(0.0f, io.DisplaySize.x - margin - totalW);
-    const float y0 = std::max(0.0f, io.DisplaySize.y - margin - totalH);
+
+    const float rangeX = std::max(0.0f, io.DisplaySize.x - margin * 2.0f - totalW);
+    const float rangeY = std::max(0.0f, io.DisplaySize.y - margin * 2.0f - totalH);
+    ImVec2 pos(margin + std::clamp(g_KeystrokesPosNorm.x, 0.0f, 1.0f) * rangeX,
+               margin + std::clamp(g_KeystrokesPosNorm.y, 0.0f, 1.0f) * rangeY);
+    if (rangeX <= 0.0f) {
+        pos.x = 0.0f;
+    }
+    if (rangeY <= 0.0f) {
+        pos.y = 0.0f;
+    }
+
+    if (menuOpen) {
+        // Cursor is free while the ClickGUI is open, so the widget becomes a
+        // draggable window. Created before the ClickGUI so the ClickGUI stays on
+        // top when they overlap.
+        ImGui::SetNextWindowPos(pos);
+        ImGui::SetNextWindowSize(ImVec2(totalW, totalH));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        const ImGuiWindowFlags dragFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                           ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+                                           ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse |
+                                           ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
+                                           ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus;
+        if (ImGui::Begin("##KeystrokesDrag", nullptr, dragFlags)) {
+            ImGui::SetCursorScreenPos(pos);
+            ImGui::InvisibleButton("##keystrokes_drag", ImVec2(totalW, totalH));
+            const bool hovered = ImGui::IsItemHovered();
+            const bool active = ImGui::IsItemActive();
+            if (hovered || active) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+            }
+            if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                const float newX = pos.x + io.MouseDelta.x;
+                const float newY = pos.y + io.MouseDelta.y;
+                if (rangeX > 0.0f) {
+                    g_KeystrokesPosNorm.x = std::clamp((newX - margin) / rangeX, 0.0f, 1.0f);
+                    pos.x = margin + g_KeystrokesPosNorm.x * rangeX;
+                }
+                if (rangeY > 0.0f) {
+                    g_KeystrokesPosNorm.y = std::clamp((newY - margin) / rangeY, 0.0f, 1.0f);
+                    pos.y = margin + g_KeystrokesPosNorm.y * rangeY;
+                }
+            }
+            if (hovered || active) {
+                ImDrawList* dragDl = ImGui::GetWindowDrawList();
+                dragDl->AddRect(pos, ImVec2(pos.x + totalW, pos.y + totalH), Col(kCrimson, 0.90f), 12.0f, 0, 1.5f);
+            }
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+    }
+
+    const float x0 = pos.x;
+    const float y0 = pos.y;
 
     const bool wDown = IsKeyDown('W');
     const bool aDown = IsKeyDown('A');
@@ -412,7 +470,7 @@ void DrawHudTab() {
     dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, infoY + 37.0f), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.50f)),
                 "W on top, A S D below, Shift + Space on the bottom row.");
     dl->AddText(body, body->FontSize, ImVec2(x + 16.0f, infoY + 64.0f), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.50f)),
-                "Anchored to the bottom-right corner and follows resolution changes.");
+                "Open with L and drag the widget anywhere on screen.");
 }
 
 void DrawPlaceholderTab(const char* eyebrow, const char* heading, const char* subtitle) {
@@ -704,7 +762,7 @@ void ApplyTheme() {
 bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs) {
     DrawPillBadge(injectTickMs, badgeDurationMs);
     if (g_KeystrokesEnabled) {
-        DrawKeystrokes();
+        DrawKeystrokes(menuOpen);
     }
     if (!menuOpen) {
         g_HeaderDrag = false;
