@@ -27,6 +27,10 @@ const char* const kTabNames[4] = { "Performance", "PvP", "QoL", "HUD" };
 ImFont* g_BodyFont = nullptr;
 ImFont* g_TitleFont = nullptr;
 
+// Embedded Aetherium logo texture; 0 until overlay.cpp uploads it.
+ImTextureID g_LogoTexture = 0;
+float g_LogoAspect = 4.0f / 3.0f;
+
 // Render-thread UI state (always touched under g_ImGuiMutex).
 int g_ActiveTab = 0;
 bool g_TestToggle = true;
@@ -58,6 +62,7 @@ ImFont* TryLoadFont(const char* path, float pixelSize) {
 }
 
 // Origami mark: a diamond split into a light left facet and a shaded right facet.
+// Used only as a fallback if the logo texture is unavailable.
 void DrawOrigamiMark(ImDrawList* dl, const ImVec2& center, float radius, ImU32 accent) {
     const ImVec2 top(center.x, center.y - radius);
     const ImVec2 right(center.x + radius * 0.82f, center.y);
@@ -68,6 +73,21 @@ void DrawOrigamiMark(ImDrawList* dl, const ImVec2& center, float radius, ImU32 a
     dl->AddTriangleFilled(top, left, bottom, IM_COL32(255, 255, 255, 34)); // lit facet
     dl->AddTriangleFilled(top, right, bottom, IM_COL32(0, 0, 0, 48));     // shaded facet
     dl->AddLine(top, bottom, IM_COL32(255, 255, 255, 64), 1.0f);          // crease
+}
+
+// Embedded Aetherium "A" logo, centered at `center` and scaled to `height`
+// (width follows the texture aspect). Falls back to the vector mark while the
+// texture is not available (e.g. before the first GPU upload).
+void DrawLogo(ImDrawList* dl, const ImVec2& center, float height, float alpha = 1.0f) {
+    if (g_LogoTexture != 0 && height > 0.0f) {
+        const float width = height * g_LogoAspect;
+        const ImVec2 minPos(center.x - width * 0.5f, center.y - height * 0.5f);
+        const float a = std::clamp(alpha, 0.0f, 1.0f);
+        dl->AddImage(g_LogoTexture, minPos, ImVec2(minPos.x + width, minPos.y + height), ImVec2(0.0f, 0.0f),
+                     ImVec2(1.0f, 1.0f), IM_COL32(255, 255, 255, static_cast<int>(a * 255.0f + 0.5f)));
+        return;
+    }
+    DrawOrigamiMark(dl, center, height * 0.38f, Col(kCrimson, alpha));
 }
 
 // Small translucent pill shown for the first 8 seconds after injection.
@@ -95,9 +115,10 @@ void DrawPillBadge(ULONGLONG injectTickMs, ULONGLONG durationMs) {
 
     const float padX = 14.0f;
     const float padY = 8.0f;
-    const float mark = 12.0f;
-    const float gap = 9.0f;
-    const float width = padX + mark + gap + textSize.x + padX;
+    const float markH = 20.0f;
+    const float markW = markH * g_LogoAspect;
+    const float gap = 8.0f;
+    const float width = padX + markW + gap + textSize.x + padX;
     const float height = textSize.y + padY * 2.0f;
     const ImVec2 minPos(16.0f, 16.0f);
     const ImVec2 maxPos(minPos.x + width, minPos.y + height);
@@ -106,20 +127,15 @@ void DrawPillBadge(ULONGLONG injectTickMs, ULONGLONG durationMs) {
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     const ImU32 bg = IM_COL32(10, 10, 13, static_cast<int>(0.64f * 255.0f * alpha + 0.5f));
     const ImU32 border = IM_COL32(242, 245, 250, static_cast<int>(kBorder.w * 255.0f * alpha + 0.5f));
-    const ImU32 accent = IM_COL32(240, 69, 69, static_cast<int>(255.0f * alpha + 0.5f));
     const ImU32 textCol = IM_COL32(242, 245, 250, static_cast<int>(255.0f * alpha + 0.5f));
 
     dl->AddRectFilled(minPos, maxPos, bg, rounding);
     dl->AddRect(minPos, maxPos, border, rounding, 0, 1.0f);
 
-    const ImVec2 markCenter(minPos.x + padX + mark * 0.5f, minPos.y + height * 0.5f);
-    const float r = 5.6f;
-    dl->AddQuadFilled(ImVec2(markCenter.x, markCenter.y - r),
-                      ImVec2(markCenter.x + r * 0.82f, markCenter.y),
-                      ImVec2(markCenter.x, markCenter.y + r),
-                      ImVec2(markCenter.x - r * 0.82f, markCenter.y), accent);
+    const ImVec2 markCenter(minPos.x + padX + markW * 0.5f, minPos.y + height * 0.5f);
+    DrawLogo(dl, markCenter, markH, alpha);
 
-    dl->AddText(font, fontSize, ImVec2(minPos.x + padX + mark + gap, minPos.y + padY), textCol, label);
+    dl->AddText(font, fontSize, ImVec2(minPos.x + padX + markW + gap, minPos.y + padY), textCol, label);
 }
 
 // ---------------------------------------------------------------------------
@@ -294,7 +310,7 @@ void DrawPlaceholderTab(const char* eyebrow, const char* heading, const char* su
     dl->AddRect(panelMin, panelMax, Col(kBorder, 0.85f), 10.0f, 0, 1.0f);
 
     const float centerX = (panelMin.x + panelMax.x) * 0.5f;
-    DrawOrigamiMark(dl, ImVec2(centerX, panelMin.y + 42.0f), 12.0f, Col(kCrimson));
+    DrawLogo(dl, ImVec2(centerX, panelMin.y + 34.0f), 32.0f);
 
     const char* line1 = "Module slot reserved";
     const char* line2 = "This tab is live - modules will be added here one by one.";
@@ -366,9 +382,11 @@ bool DrawClickGui() {
         // ---- Header ----------------------------------------------------------
         const ImVec2 titleSize = title->CalcTextSizeA(title->FontSize, FLT_MAX, 0.0f, "AETHERIUM");
         const ImVec2 clientSize = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, "CLIENT");
-        DrawOrigamiMark(dl, ImVec2(wp.x + pad + 10.0f, wp.y + headerH * 0.5f), 10.0f, Col(kCrimson));
+        const float headerLogoH = 30.0f;
+        const float headerLogoW = headerLogoH * g_LogoAspect;
+        DrawLogo(dl, ImVec2(wp.x + pad + headerLogoW * 0.5f, wp.y + headerH * 0.5f), headerLogoH);
 
-        const float titleX = wp.x + pad + 28.0f;
+        const float titleX = wp.x + pad + headerLogoW + 10.0f;
         dl->AddText(title, title->FontSize, ImVec2(titleX, wp.y + (headerH - titleSize.y) * 0.5f - 1.0f), Col(kSilver), "AETHERIUM");
         dl->AddText(body, body->FontSize, ImVec2(titleX + titleSize.x + 9.0f, wp.y + (headerH - clientSize.y) * 0.5f + 1.5f),
                     Col(ImVec4(0.95f, 0.96f, 0.98f, 0.50f)), "CLIENT");
@@ -491,6 +509,11 @@ void LoadFonts() {
     }
     g_BodyFont = body;
     g_TitleFont = title != nullptr ? title : body;
+}
+
+void SetLogoTexture(std::uint64_t textureId, float aspect) {
+    g_LogoTexture = static_cast<ImTextureID>(textureId);
+    g_LogoAspect = aspect > 0.0f ? aspect : (4.0f / 3.0f);
 }
 
 void ApplyTheme() {

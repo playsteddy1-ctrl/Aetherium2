@@ -80,6 +80,7 @@ add_library(Aetherium SHARED
     src/overlay.cpp
     src/input.cpp
     src/ui.cpp
+    src/logo_data.cpp
 )
 
 target_compile_definitions(Aetherium PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)

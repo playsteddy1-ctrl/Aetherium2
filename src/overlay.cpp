@@ -3,6 +3,7 @@
 #include "common.h"
 #include "input.h"
 #include "log.h"
+#include "logo_data.h"
 #include "ui.h"
 
 #include "imgui.h"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <cstring>
 
 namespace aetherium {
 namespace {
@@ -64,6 +66,12 @@ struct OverlayState {
     UINT64 pendingFenceValue = 0;
     uint64_t srvAllocBits = 0; // bit i set => descriptor slot i in use
 
+    // Embedded Aetherium logo texture (ImGui user texture).
+    ID3D12Resource* logoTexture = nullptr; // owning reference
+    D3D12_CPU_DESCRIPTOR_HANDLE logoSrvCpu{};
+    D3D12_GPU_DESCRIPTOR_HANDLE logoSrvGpu{};
+    bool logoTextureReady = false;
+
     LARGE_INTEGER qpcFrequency{};
     LARGE_INTEGER lastFrameQpc{}; // per-frame dedup stamp
 
@@ -96,6 +104,42 @@ void SafeRelease(T*& resource) {
 // SRV descriptor allocator for ImGui_ImplDX12_InitInfo
 // ---------------------------------------------------------------------------
 
+bool AllocSrvSlot(D3D12_CPU_DESCRIPTOR_HANDLE* outCpu, D3D12_GPU_DESCRIPTOR_HANDLE* outGpu) {
+    *outCpu = {};
+    *outGpu = {};
+    if (g_Ov.device == nullptr || g_Ov.srvHeap == nullptr) {
+        return false;
+    }
+
+    for (UINT i = 0; i < kSrvHeapDescriptorCount; ++i) {
+        if ((g_Ov.srvAllocBits & (1ULL << i)) == 0) {
+            g_Ov.srvAllocBits |= (1ULL << i);
+            const UINT increment = g_Ov.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            outCpu->ptr = g_Ov.srvHeap->GetCPUDescriptorHandleForHeapStart().ptr + static_cast<SIZE_T>(i) * increment;
+            outGpu->ptr = g_Ov.srvHeap->GetGPUDescriptorHandleForHeapStart().ptr + static_cast<UINT64>(i) * increment;
+            return true;
+        }
+    }
+
+    Log("SRV descriptor heap exhausted while allocating a texture slot");
+    return false;
+}
+
+void FreeSrvSlot(D3D12_CPU_DESCRIPTOR_HANDLE cpu) {
+    if (g_Ov.device == nullptr || g_Ov.srvHeap == nullptr || cpu.ptr == 0) {
+        return;
+    }
+
+    const UINT increment = g_Ov.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const UINT64 base = g_Ov.srvHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+    if (cpu.ptr >= base) {
+        const UINT64 index = (cpu.ptr - base) / increment;
+        if (index < kSrvHeapDescriptorCount) {
+            g_Ov.srvAllocBits &= ~(1ULL << index);
+        }
+    }
+}
+
 void SrvDescriptorAlloc(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE* outCpu,
                         D3D12_GPU_DESCRIPTOR_HANDLE* outGpu) {
     *outCpu = {};
@@ -103,18 +147,7 @@ void SrvDescriptorAlloc(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HAND
     if (info == nullptr || info->Device == nullptr || info->SrvDescriptorHeap == nullptr) {
         return;
     }
-
-    for (UINT i = 0; i < kSrvHeapDescriptorCount; ++i) {
-        if ((g_Ov.srvAllocBits & (1ULL << i)) == 0) {
-            g_Ov.srvAllocBits |= (1ULL << i);
-            const UINT increment = info->Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            outCpu->ptr = info->SrvDescriptorHeap->GetCPUDescriptorHandleForHeapStart().ptr + static_cast<SIZE_T>(i) * increment;
-            outGpu->ptr = info->SrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart().ptr + static_cast<UINT64>(i) * increment;
-            return;
-        }
-    }
-
-    Log("SRV descriptor heap exhausted while allocating an ImGui texture slot");
+    AllocSrvSlot(outCpu, outGpu);
 }
 
 void SrvDescriptorFree(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
@@ -122,15 +155,7 @@ void SrvDescriptorFree(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDL
     if (info == nullptr || info->Device == nullptr || info->SrvDescriptorHeap == nullptr || cpu.ptr == 0) {
         return;
     }
-
-    const UINT increment = info->Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    const UINT64 base = info->SrvDescriptorHeap->GetCPUDescriptorHandleForHeapStart().ptr;
-    if (cpu.ptr >= base) {
-        const UINT64 index = (cpu.ptr - base) / increment;
-        if (index < kSrvHeapDescriptorCount) {
-            g_Ov.srvAllocBits &= ~(1ULL << index);
-        }
-    }
+    FreeSrvSlot(cpu);
 }
 
 // ---------------------------------------------------------------------------
@@ -300,6 +325,183 @@ bool CreateDeviceBoundObjects() {
 }
 
 // ---------------------------------------------------------------------------
+// Embedded Aetherium logo texture
+// ---------------------------------------------------------------------------
+
+void ReleaseLogoTexture() {
+    ui::SetLogoTexture(0, 0.0f);
+    if (g_Ov.logoTextureReady) {
+        FreeSrvSlot(g_Ov.logoSrvCpu);
+    }
+    SafeRelease(g_Ov.logoTexture);
+    g_Ov.logoSrvCpu = {};
+    g_Ov.logoSrvGpu = {};
+    g_Ov.logoTextureReady = false;
+}
+
+bool CreateLogoTexture() {
+    if (g_Ov.logoTextureReady && g_Ov.logoTexture != nullptr) {
+        ui::SetLogoTexture(static_cast<std::uint64_t>(g_Ov.logoSrvGpu.ptr),
+                           static_cast<float>(logo::kWidth) / static_cast<float>(logo::kHeight));
+        return true;
+    }
+    if (g_Ov.device == nullptr || g_Ov.queue == nullptr || g_Ov.srvHeap == nullptr || g_Ov.cmdAllocator == nullptr ||
+        g_Ov.cmdList == nullptr || g_Ov.fence == nullptr) {
+        return false;
+    }
+
+    const UINT width = logo::kWidth;
+    const UINT height = logo::kHeight;
+    const UINT rowPitch =
+        ((width * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) / D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) *
+        D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+    const UINT64 uploadSize = static_cast<UINT64>(rowPitch) * height;
+
+    D3D12_HEAP_PROPERTIES defaultHeap = {};
+    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC textureDesc = {};
+    textureDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    textureDesc.Width = width;
+    textureDesc.Height = height;
+    textureDesc.DepthOrArraySize = 1;
+    textureDesc.MipLevels = 1;
+    textureDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    textureDesc.SampleDesc.Count = 1;
+    textureDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    textureDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+    HRESULT hr = g_Ov.device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &textureDesc,
+                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                       IID_PPV_ARGS(&g_Ov.logoTexture));
+    if (FAILED(hr) || g_Ov.logoTexture == nullptr) {
+        Log("Logo: CreateCommittedResource(texture) failed: 0x%08lX", hr);
+        g_Ov.logoTexture = nullptr;
+        return false;
+    }
+
+    D3D12_HEAP_PROPERTIES uploadHeap = {};
+    uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC uploadDesc = {};
+    uploadDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    uploadDesc.Width = uploadSize;
+    uploadDesc.Height = 1;
+    uploadDesc.DepthOrArraySize = 1;
+    uploadDesc.MipLevels = 1;
+    uploadDesc.Format = DXGI_FORMAT_UNKNOWN;
+    uploadDesc.SampleDesc.Count = 1;
+    uploadDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    ID3D12Resource* upload = nullptr;
+    hr = g_Ov.device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc,
+                                               D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload));
+    if (FAILED(hr) || upload == nullptr) {
+        Log("Logo: CreateCommittedResource(upload) failed: 0x%08lX", hr);
+        SafeRelease(g_Ov.logoTexture);
+        return false;
+    }
+
+    void* mapped = nullptr;
+    hr = upload->Map(0, nullptr, &mapped);
+    if (FAILED(hr) || mapped == nullptr) {
+        Log("Logo: Map(upload) failed: 0x%08lX", hr);
+        upload->Release();
+        SafeRelease(g_Ov.logoTexture);
+        return false;
+    }
+    for (UINT y = 0; y < height; ++y) {
+        std::memcpy(static_cast<unsigned char*>(mapped) + static_cast<SIZE_T>(y) * rowPitch,
+                    logo::kRgbaPixels + static_cast<SIZE_T>(y) * width * 4, static_cast<SIZE_T>(width) * 4);
+    }
+    upload->Unmap(0, nullptr);
+
+    if (!WaitForOverlayGpu()) {
+        upload->Release();
+        SafeRelease(g_Ov.logoTexture);
+        return false;
+    }
+
+    // Upload through the overlay's own command list on the game's DIRECT queue.
+    hr = g_Ov.cmdAllocator->Reset();
+    if (SUCCEEDED(hr)) {
+        hr = g_Ov.cmdList->Reset(g_Ov.cmdAllocator, nullptr);
+    }
+    if (FAILED(hr)) {
+        Log("Logo: command list reset failed: 0x%08lX", hr);
+        upload->Release();
+        SafeRelease(g_Ov.logoTexture);
+        return false;
+    }
+
+    D3D12_TEXTURE_COPY_LOCATION dst = {};
+    dst.pResource = g_Ov.logoTexture;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.SubresourceIndex = 0;
+    D3D12_TEXTURE_COPY_LOCATION src = {};
+    src.pResource = upload;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    src.PlacedFootprint.Footprint.Width = width;
+    src.PlacedFootprint.Footprint.Height = height;
+    src.PlacedFootprint.Footprint.Depth = 1;
+    src.PlacedFootprint.Footprint.RowPitch = rowPitch;
+    g_Ov.cmdList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = g_Ov.logoTexture;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    g_Ov.cmdList->ResourceBarrier(1, &barrier);
+
+    hr = g_Ov.cmdList->Close();
+    if (FAILED(hr)) {
+        Log("Logo: command list close failed: 0x%08lX", hr);
+        upload->Release();
+        SafeRelease(g_Ov.logoTexture);
+        return false;
+    }
+
+    ID3D12CommandList* lists[] = { g_Ov.cmdList };
+    g_Ov.queue->ExecuteCommandLists(1, lists);
+    const UINT64 signalValue = ++g_Ov.fenceValue;
+    hr = g_Ov.queue->Signal(g_Ov.fence, signalValue);
+    bool uploadDone = false;
+    if (SUCCEEDED(hr)) {
+        g_Ov.pendingFenceValue = signalValue;
+        uploadDone = WaitForOverlayGpu();
+    } else {
+        Log("Logo: queue Signal failed: 0x%08lX", hr);
+    }
+    if (uploadDone) {
+        upload->Release();
+    } // otherwise keep the upload buffer alive for the in-flight copy
+
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = {};
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = {};
+    if (!AllocSrvSlot(&cpu, &gpu)) {
+        Log("Logo: failed to allocate an SRV descriptor slot");
+        SafeRelease(g_Ov.logoTexture);
+        return false;
+    }
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+    srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvDesc.Texture2D.MipLevels = 1;
+    g_Ov.device->CreateShaderResourceView(g_Ov.logoTexture, &srvDesc, cpu);
+
+    g_Ov.logoSrvCpu = cpu;
+    g_Ov.logoSrvGpu = gpu;
+    g_Ov.logoTextureReady = true;
+    ui::SetLogoTexture(static_cast<std::uint64_t>(gpu.ptr),
+                       static_cast<float>(width) / static_cast<float>(height));
+    Log("Logo texture ready (%ux%u, SRV gpu=%llu)", width, height, static_cast<unsigned long long>(gpu.ptr));
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Dear ImGui backends and backend-owned GPU objects
 // ---------------------------------------------------------------------------
 
@@ -352,7 +554,14 @@ bool InitImGuiBackends() {
         g_Ov.imguiWin32 = true;
     }
 
-    return InitDx12Backend();
+    if (!InitDx12Backend()) {
+        return false;
+    }
+
+    if (!CreateLogoTexture()) {
+        Log("Warning: Aetherium logo texture failed; using vector mark fallback");
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -506,8 +715,9 @@ bool RebindSwapChain(IDXGISwapChain3* newSwapChain3) {
     ReleaseBackBufferViews();
 
     if (!sameDevice) {
-        // Tear down everything bound to the old device, backend first because
-        // its shutdown frees its SRV descriptor in the old device's heap.
+        // Tear down everything bound to the old device, texture and backend
+        // first because they free their SRV descriptors in the old heap.
+        ReleaseLogoTexture();
         if (g_Ov.imguiDx12) {
             ImGui_ImplDX12_Shutdown();
             g_Ov.imguiDx12 = false;
@@ -577,6 +787,12 @@ bool RebindSwapChain(IDXGISwapChain3* newSwapChain3) {
         if (ok && !g_Ov.imguiDx12 && !InitDx12Backend()) {
             Log("Rebind: ImGui_ImplDX12_Init failed on the new swap chain");
             ok = false;
+        }
+    }
+
+    if (ok && g_Ov.imguiDx12 && !g_Ov.logoTextureReady) {
+        if (!CreateLogoTexture()) {
+            Log("Rebind: warning: Aetherium logo texture could not be recreated; using vector mark fallback");
         }
     }
 

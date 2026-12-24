@@ -22,9 +22,9 @@ added one by one on top of this base.
 | Resize safety | `ResizeBuffers` (vtable 13) and `ResizeBuffers1` (vtable 39) wait for overlay GPU work, release every back-buffer reference, forward the resize, then recreate RTVs (and rebuild format-dependent backend state if the format changed). |
 | Fullscreen / swap-chain recreation | Many DX12 titles (Minecraft Bedrock / RenderDragon included) destroy and recreate the window + swap chain when switching to or from fullscreen. The overlay requires the new swap chain to present twice, then migrates RTVs, the HWND subclass, the Win32 backend, the DX12 backend and (if needed) the whole device onto it. The `L` keybind also accepts any foreground window owned by the game process. |
 | Heap safety | Overlay commands execute on the game's DIRECT queue and are fenced; the allocator is only reset after the fence completes. A shader-visible `CBV_SRV_UAV` descriptor heap is bound with `SetDescriptorHeaps` immediately before `ImGui_ImplDX12_RenderDrawData`. |
-| Keybind | Edge-triggered `GetAsyncKeyState('L')` with previous-state tracking, gated by `GetForegroundWindow() == g_GameHwnd`. |
+| Keybind | Edge-triggered `GetAsyncKeyState('L')` with previous-state tracking, gated by the tracked game window or any foreground window owned by the game process. |
 | Mouse capture | While the ClickGUI is open: cursor is kept visible via a net-zero `ShowCursor(TRUE)` probe, `ClipCursor(nullptr)`, arrow cursor on `WM_SETCURSOR`, and mouse / raw-input messages are fed to ImGui and swallowed before reaching the game. |
-| UI | Crimson & Silver glass ClickGUI with **Performance / PvP / QoL / HUD** tabs, an animated **Test Toggle**, and a draggable **Glass Opacity** slider. |
+| UI | Crimson & Silver glass ClickGUI with **Performance / PvP / QoL / HUD** tabs, an animated **Test Toggle**, and a draggable **Glass Opacity** slider. The embedded Aetherium "A" logo (160x120 RGBA8, raw pixels in `src/logo_data.cpp`, no image decoder dependency) is uploaded as a D3D12 texture and shown in the header, placeholder cards and confirmation pill. |
 | Confirmation badge | Translucent top-left pill `Aetherium Client [Press L]` for the first 8 seconds after injection (fades out in the last 0.75 s). |
 | CI | `.github/workflows/build.yml` builds `Aetherium.dll` in Release on `windows-latest` and uploads it as the `Aetherium.dll` artifact on every push. |
 
@@ -73,9 +73,10 @@ Hook and overlay milestones are written to both `OutputDebugStringA` and `%TEMP%
 ```
 [Aetherium 12:00:01.123] Hook queued: IDXGISwapChain::Present (...)
 ...
-[Aetherium 12:00:01.200] Present, Present1, ResizeBuffers and ExecuteCommandLists hooks are active
+[Aetherium 12:00:01.200] Present, Present1, ResizeBuffers, ResizeBuffers1 and ExecuteCommandLists hooks are active
 [Aetherium 12:00:02.001] Captured DIRECT graphics queue 00007FF6... (device 00007FF6...)
 [Aetherium 12:00:02.050] Overlay ready: swapChain=... hwnd=... format=28 buffers=2 queue=...
+[Aetherium 12:00:02.051] Logo texture ready (160x120, SRV gpu=...)
 ```
 
 When the game switches to fullscreen and recreates its swap chain, the log shows
