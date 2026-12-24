@@ -17,6 +17,10 @@ inline constexpr UINT kResizeBuffersVTableIndex = 13;
 // IDXGISwapChain1 adds GetDesc1(18), GetFullscreenDesc(19), GetHwnd(20),
 // GetCoreWindow(21), Present1(22).
 inline constexpr UINT kPresent1VTableIndex = 22;
+// IDXGISwapChain2 adds 7 methods (29-35); IDXGISwapChain3 adds
+// GetCurrentBackBufferIndex(36), CheckColorSpaceSupport(37), SetColorSpace1(38),
+// ResizeBuffers1(39).
+inline constexpr UINT kResizeBuffers1VTableIndex = 39;
 // ID3D12CommandQueue : IUnknown(0-2) -> ID3D12Object(3-6) ->
 // ID3D12DeviceChild(GetDevice = 7) -> ID3D12Pageable -> UpdateTileMappings(8),
 // CopyTileMappings(9), ExecuteCommandLists(10).

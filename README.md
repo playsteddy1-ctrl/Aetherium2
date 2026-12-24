@@ -19,7 +19,8 @@ added one by one on top of this base.
 | Present hooks | MinHook on `IDXGISwapChain::Present` (vtable 8) **and** `IDXGISwapChain1::Present1` (vtable 22), both routed into one `RenderOverlay(IDXGISwapChain3*)`. |
 | Frame dedup | Nested-forwarding guard in the detours plus a per-frame `(swapchain, back-buffer index, time window)` guard in `RenderOverlay`. |
 | Queue capture | `ID3D12CommandQueue::ExecuteCommandLists` (vtable 10) captures only queues whose `GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT`. |
-| Resize safety | `ResizeBuffers` (vtable 13) waits for overlay GPU work, releases every back-buffer reference, forwards the resize, then recreates RTVs (and rebuilds format-dependent backend state if the format changed). |
+| Resize safety | `ResizeBuffers` (vtable 13) and `ResizeBuffers1` (vtable 39) wait for overlay GPU work, release every back-buffer reference, forward the resize, then recreate RTVs (and rebuild format-dependent backend state if the format changed). |
+| Fullscreen / swap-chain recreation | Many DX12 titles (Minecraft Bedrock / RenderDragon included) destroy and recreate the window + swap chain when switching to or from fullscreen. The overlay requires the new swap chain to present twice, then migrates RTVs, the HWND subclass, the Win32 backend, the DX12 backend and (if needed) the whole device onto it. The `L` keybind also accepts any foreground window owned by the game process. |
 | Heap safety | Overlay commands execute on the game's DIRECT queue and are fenced; the allocator is only reset after the fence completes. A shader-visible `CBV_SRV_UAV` descriptor heap is bound with `SetDescriptorHeaps` immediately before `ImGui_ImplDX12_RenderDrawData`. |
 | Keybind | Edge-triggered `GetAsyncKeyState('L')` with previous-state tracking, gated by `GetForegroundWindow() == g_GameHwnd`. |
 | Mouse capture | While the ClickGUI is open: cursor is kept visible via a net-zero `ShowCursor(TRUE)` probe, `ClipCursor(nullptr)`, arrow cursor on `WM_SETCURSOR`, and mouse / raw-input messages are fed to ImGui and swallowed before reaching the game. |
@@ -77,6 +78,9 @@ Hook and overlay milestones are written to both `OutputDebugStringA` and `%TEMP%
 [Aetherium 12:00:02.050] Overlay ready: swapChain=... hwnd=... format=28 buffers=2 queue=...
 ```
 
+When the game switches to fullscreen and recreates its swap chain, the log shows
+`Rebind: migrating overlay ...` followed by `Rebind complete: overlay active on new swap chain`. If the game creates a
+new D3D12 device, a DIRECT queue for that device is captured first (`Captured newer DIRECT graphics queue ...`).
 If the game presents a swap chain on a different device than the captured DIRECT queue, the overlay logs it and
 stays inactive rather than rendering unsafely.
 
@@ -104,6 +108,7 @@ src/
 | `IDXGISwapChain` | `Present` | 8 |
 | `IDXGISwapChain` | `ResizeBuffers` | 13 |
 | `IDXGISwapChain1` | `Present1` | 22 |
+| `IDXGISwapChain3` | `ResizeBuffers1` | 39 |
 | `ID3D12CommandQueue` | `ExecuteCommandLists` | 10 |
 
 ### Notes for Blockintosh / GPTK 4 (D3DMetal)

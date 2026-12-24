@@ -14,8 +14,10 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 namespace aetherium::input {
 namespace {
 
-WNDPROC g_OriginalWndProc = nullptr;
-HWND g_SubclassedHwnd = nullptr;
+// Written by the render thread when (re)subclassing, read by OverlayWndProc on
+// the game's window thread, so both are atomic.
+std::atomic<WNDPROC> g_OriginalWndProc{nullptr};
+std::atomic<HWND> g_SubclassedHwnd{nullptr};
 
 // True when the game had hidden the cursor before we opened the ClickGUI, so
 // closing it can restore the hidden state instead of leaving a stray cursor.
@@ -24,6 +26,23 @@ bool g_LKeyWasDown = false;
 
 bool IsKeyDown(int virtualKey) {
     return (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+}
+
+// True when the game owns the foreground window. The primary check is the
+// tracked game HWND; the same-process fallback keeps the L keybind working
+// while the game swaps its top-level window during windowed/fullscreen changes.
+bool IsGameForeground() {
+    const HWND foreground = GetForegroundWindow();
+    if (foreground == nullptr) {
+        return false;
+    }
+    const HWND gameHwnd = g_GameHwnd;
+    if (gameHwnd != nullptr && foreground == gameHwnd) {
+        return true;
+    }
+    DWORD foregroundPid = 0;
+    GetWindowThreadProcessId(foreground, &foregroundPid);
+    return foregroundPid != 0 && foregroundPid == GetCurrentProcessId();
 }
 
 // Keeps the OS cursor visible without permanently drifting the ShowCursor
@@ -79,6 +98,34 @@ bool IsSwallowedInputMessage(UINT msg) {
     }
 }
 
+// Installs OverlayWndProc on hwnd. The original procedure is published before
+// the subclass is installed so OverlayWndProc never observes a stale pointer.
+bool SubclassWindow(HWND hwnd) {
+    const LONG_PTR existing = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    if (existing == 0) {
+        Log("GetWindowLongPtrW(GWLP_WNDPROC) failed on hwnd=%p", static_cast<void*>(hwnd));
+        return false;
+    }
+
+    g_OriginalWndProc.store(reinterpret_cast<WNDPROC>(existing), std::memory_order_release);
+    g_SubclassedHwnd.store(hwnd, std::memory_order_release);
+
+    SetLastError(0);
+    const LONG_PTR previous = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&OverlayWndProc));
+    if (previous == 0 && GetLastError() != 0) {
+        Log("SetWindowLongPtrW(GWLP_WNDPROC) failed on hwnd=%p: %lu", static_cast<void*>(hwnd), GetLastError());
+        g_OriginalWndProc.store(nullptr, std::memory_order_release);
+        g_SubclassedHwnd.store(nullptr, std::memory_order_release);
+        return false;
+    }
+    if (previous != existing) {
+        // Another subclass changed the window procedure in between: trust the
+        // value actually returned by SetWindowLongPtrW.
+        g_OriginalWndProc.store(reinterpret_cast<WNDPROC>(previous), std::memory_order_release);
+    }
+    return true;
+}
+
 } // namespace
 
 LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -108,8 +155,9 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     // Closed menu: every message passes straight through to the game. Open
     // menu: non-mouse messages (keyboard, focus, sizing, ...) still pass through.
-    if (g_OriginalWndProc != nullptr) {
-        return CallWindowProcW(g_OriginalWndProc, hwnd, msg, wParam, lParam);
+    const WNDPROC original = g_OriginalWndProc.load(std::memory_order_acquire);
+    if (original != nullptr) {
+        return CallWindowProcW(original, hwnd, msg, wParam, lParam);
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -118,36 +166,60 @@ bool InstallWndProc(HWND hwnd) {
     if (hwnd == nullptr || !IsWindow(hwnd)) {
         return false;
     }
-    if (g_SubclassedHwnd == hwnd) {
+    const HWND current = g_SubclassedHwnd.load(std::memory_order_acquire);
+    if (current == hwnd) {
         return true;
     }
-    if (g_SubclassedHwnd != nullptr) {
+    if (current != nullptr) {
         return false;
     }
-
-    SetLastError(0);
-    const LONG_PTR previous = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&OverlayWndProc));
-    if (previous == 0 && GetLastError() != 0) {
-        Log("SetWindowLongPtrW(GWLP_WNDPROC) failed: %lu", GetLastError());
+    if (!SubclassWindow(hwnd)) {
         return false;
     }
-
-    g_OriginalWndProc = reinterpret_cast<WNDPROC>(previous);
-    g_SubclassedHwnd = hwnd;
-    Log("WndProc subclass installed on hwnd=%p (previous=%p)", static_cast<void*>(hwnd), reinterpret_cast<void*>(previous));
+    Log("WndProc subclass installed on hwnd=%p", static_cast<void*>(hwnd));
     return true;
 }
 
-void RemoveWndProc() {
-    if (g_SubclassedHwnd == nullptr) {
+void RebindWindow(HWND newHwnd) {
+    if (newHwnd == nullptr || !IsWindow(newHwnd)) {
         return;
     }
-    if (IsWindow(g_SubclassedHwnd) &&
-        GetWindowLongPtrW(g_SubclassedHwnd, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(&OverlayWndProc)) {
-        SetWindowLongPtrW(g_SubclassedHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_OriginalWndProc));
+
+    const HWND oldHwnd = g_SubclassedHwnd.load(std::memory_order_acquire);
+    if (oldHwnd == newHwnd) {
+        return;
     }
-    g_SubclassedHwnd = nullptr;
-    g_OriginalWndProc = nullptr;
+
+    // Restore the old window's procedure first; it may still be alive while the
+    // game tears it down.
+    const WNDPROC oldProc = g_OriginalWndProc.load(std::memory_order_acquire);
+    if (oldHwnd != nullptr && oldProc != nullptr && IsWindow(oldHwnd) &&
+        GetWindowLongPtrW(oldHwnd, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(&OverlayWndProc)) {
+        SetWindowLongPtrW(oldHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(oldProc));
+    }
+    if (oldHwnd != nullptr && GetCapture() == oldHwnd) {
+        ReleaseCapture();
+    }
+
+    if (!SubclassWindow(newHwnd)) {
+        Log("RebindWindow: failed to subclass new hwnd=%p", static_cast<void*>(newHwnd));
+        return;
+    }
+    Log("WndProc subclass moved to hwnd=%p (was %p)", static_cast<void*>(newHwnd), static_cast<void*>(oldHwnd));
+}
+
+void RemoveWndProc() {
+    const HWND hwnd = g_SubclassedHwnd.load(std::memory_order_acquire);
+    const WNDPROC original = g_OriginalWndProc.load(std::memory_order_acquire);
+    if (hwnd == nullptr) {
+        return;
+    }
+    if (original != nullptr && IsWindow(hwnd) &&
+        GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(&OverlayWndProc)) {
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(original));
+    }
+    g_SubclassedHwnd.store(nullptr, std::memory_order_release);
+    g_OriginalWndProc.store(nullptr, std::memory_order_release);
 }
 
 void SetMenuOpen(bool open) {
@@ -174,8 +246,7 @@ void UpdateToggle() {
     // Raw state is sampled every rendered frame even while unfocused, so
     // holding L through an alt-tab can never synthesize a press on refocus.
     const bool rawDown = IsKeyDown('L');
-    const HWND gameHwnd = g_GameHwnd;
-    const bool foreground = gameHwnd != nullptr && GetForegroundWindow() == gameHwnd;
+    const bool foreground = IsGameForeground();
 
     if (foreground && rawDown && !g_LKeyWasDown) {
         SetMenuOpen(!g_MenuOpen.load(std::memory_order_relaxed));
@@ -199,8 +270,7 @@ void PollImGuiMouse() {
 
     ImGuiIO& io = ImGui::GetIO();
     const HWND gameHwnd = g_GameHwnd;
-    const bool foreground = gameHwnd != nullptr && GetForegroundWindow() == gameHwnd;
-    if (!foreground) {
+    if (!IsGameForeground()) {
         // Game is not focused: never leave a button "held" in ImGui's view.
         io.AddMouseButtonEvent(0, false);
         io.AddMouseButtonEvent(1, false);
@@ -210,8 +280,19 @@ void PollImGuiMouse() {
 
     // These events are appended right before ImGui::NewFrame(), after the Win32
     // backend's NewFrame(), so they are the authoritative mouse state each frame.
+    // Convert against the foreground window of this process (normally g_GameHwnd)
+    // so coordinates stay correct even if the game swapped its window.
+    HWND coordHwnd = gameHwnd;
+    const HWND foreground = GetForegroundWindow();
+    if (foreground != nullptr && foreground != gameHwnd) {
+        DWORD foregroundPid = 0;
+        GetWindowThreadProcessId(foreground, &foregroundPid);
+        if (foregroundPid == GetCurrentProcessId()) {
+            coordHwnd = foreground;
+        }
+    }
     POINT cursor = {};
-    if (GetCursorPos(&cursor) && ScreenToClient(gameHwnd, &cursor)) {
+    if (coordHwnd != nullptr && GetCursorPos(&cursor) && ScreenToClient(coordHwnd, &cursor)) {
         io.AddMousePosEvent(static_cast<float>(cursor.x), static_cast<float>(cursor.y));
     }
     io.AddMouseButtonEvent(0, IsKeyDown(VK_LBUTTON));

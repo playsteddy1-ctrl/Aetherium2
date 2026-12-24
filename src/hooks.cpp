@@ -19,11 +19,14 @@ using Microsoft::WRL::ComPtr;
 using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
 using Present1Fn = HRESULT(WINAPI*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 using ResizeBuffersFnLocal = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using ResizeBuffers1FnLocal = HRESULT(WINAPI*)(IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*,
+                                               IUnknown* const*);
 using ExecuteCommandListsFn = void(WINAPI*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 
 PresentFn oPresent = nullptr;
 Present1Fn oPresent1 = nullptr;
 ResizeBuffersFnLocal oResizeBuffers = nullptr;
+ResizeBuffers1FnLocal oResizeBuffers1 = nullptr;
 ExecuteCommandListsFn oExecuteCommandLists = nullptr;
 
 std::mutex g_CaptureMutex;
@@ -35,28 +38,44 @@ std::mutex g_CaptureMutex;
 thread_local bool t_InPresentChain = false;
 
 // Caller must hold g_CaptureMutex and have verified the queue is DIRECT.
+// Keeps the first DIRECT queue per device. If a DIRECT queue belonging to a
+// different device shows up (the game recreated its D3D12 device, e.g. during a
+// display-mode change), the capture target switches to that newer device so the
+// overlay can migrate to it. Old references are intentionally kept alive.
 void CaptureDirectQueueLocked(ID3D12CommandQueue* queue) {
-    if (g_GameQueue.load(std::memory_order_relaxed) != nullptr) {
+    if (g_GameQueue.load(std::memory_order_relaxed) == queue) {
         return;
     }
+    const bool hadQueue = g_GameQueue.load(std::memory_order_relaxed) != nullptr;
 
-    ID3D12Device* device = nullptr;
+    ComPtr<ID3D12Device> device;
     const HRESULT hr = queue->GetDevice(IID_PPV_ARGS(&device));
-    if (FAILED(hr) || device == nullptr) {
+    if (FAILED(hr) || !device) {
         Log("ExecuteCommandLists: queue->GetDevice failed: 0x%08lX", hr);
         return;
     }
 
+    if (hadQueue && g_GameDevice.load(std::memory_order_relaxed) == device.Get()) {
+        // Another DIRECT queue on the device we already track: keep the first.
+        return;
+    }
+
+    ID3D12Device* devicePtr = device.Detach(); // owns the reference from GetDevice
     queue->AddRef();
-    g_GameDevice.store(device, std::memory_order_release); // owns the reference from GetDevice
-    g_GameQueue.store(queue, std::memory_order_release);   // owns the AddRef above
-    Log("Captured DIRECT graphics queue %p (device %p)",
-        static_cast<void*>(queue), static_cast<void*>(device));
+    g_GameDevice.store(devicePtr, std::memory_order_release);
+    g_GameQueue.store(queue, std::memory_order_release); // owns the AddRef above
+    if (hadQueue) {
+        Log("Captured newer DIRECT graphics queue %p (new device %p)",
+            static_cast<void*>(queue), static_cast<void*>(devicePtr));
+    } else {
+        Log("Captured DIRECT graphics queue %p (device %p)",
+            static_cast<void*>(queue), static_cast<void*>(devicePtr));
+    }
 }
 
 void WINAPI Hook_ExecuteCommandLists(ID3D12CommandQueue* pCommandQueue, UINT numCommandLists,
                                      ID3D12CommandList* const* ppCommandLists) {
-    if (pCommandQueue != nullptr && g_GameQueue.load(std::memory_order_relaxed) == nullptr) {
+    if (pCommandQueue != nullptr && g_GameQueue.load(std::memory_order_relaxed) != pCommandQueue) {
         // STRICT capture rule: inspect the queue type every time before capture
         // and accept D3D12_COMMAND_LIST_TYPE_DIRECT only. Copy, Compute, Video
         // and other queues are never captured.
@@ -111,6 +130,17 @@ HRESULT WINAPI Hook_ResizeBuffers(IDXGISwapChain* pSwapChain, UINT bufferCount, 
         return HandleResizeBuffers(pSwapChain, bufferCount, width, height, newFormat, swapChainFlags, oResizeBuffers);
     }
     return oResizeBuffers(pSwapChain, bufferCount, width, height, newFormat, swapChainFlags);
+}
+
+HRESULT WINAPI Hook_ResizeBuffers1(IDXGISwapChain3* pSwapChain, UINT bufferCount, UINT width, UINT height,
+                                   DXGI_FORMAT newFormat, UINT swapChainFlags, const UINT* creationNodeMask,
+                                   IUnknown* const* presentQueue) {
+    if (pSwapChain != nullptr && IsOverlaySwapChain(pSwapChain)) {
+        return HandleResizeBuffers1(pSwapChain, bufferCount, width, height, newFormat, swapChainFlags, creationNodeMask,
+                                    presentQueue, oResizeBuffers1);
+    }
+    return oResizeBuffers1(pSwapChain, bufferCount, width, height, newFormat, swapChainFlags, creationNodeMask,
+                           presentQueue);
 }
 
 // ---------------------------------------------------------------------------
@@ -262,6 +292,10 @@ bool Install() {
                         reinterpret_cast<void**>(&oResizeBuffers), "IDXGISwapChain::ResizeBuffers")) {
             break;
         }
+        if (!createHook(swapChainVTable[kResizeBuffers1VTableIndex], reinterpret_cast<void*>(&Hook_ResizeBuffers1),
+                        reinterpret_cast<void**>(&oResizeBuffers1), "IDXGISwapChain3::ResizeBuffers1")) {
+            break;
+        }
         if (!createHook(queueVTable[kExecuteCommandListsVTableIndex],
                         reinterpret_cast<void*>(&Hook_ExecuteCommandLists),
                         reinterpret_cast<void**>(&oExecuteCommandLists),
@@ -290,7 +324,7 @@ bool Install() {
     }
 
     if (installed) {
-        Log("Present, Present1, ResizeBuffers and ExecuteCommandLists hooks are active");
+        Log("Present, Present1, ResizeBuffers, ResizeBuffers1 and ExecuteCommandLists hooks are active");
     }
     return installed;
 }

@@ -31,6 +31,11 @@ constexpr DWORD kGpuWaitTimeoutMs = 2000;
 // back-buffer index, so real frames are never skipped.
 constexpr double kDuplicateFrameWindowSeconds = 0.001; // 1 ms
 
+// A different swap chain must present twice in a row within this window before
+// the overlay migrates to it (guards against occasional secondary swap chains).
+constexpr ULONGLONG kRebindCandidateWindowMs = 3000;
+constexpr ULONGLONG kRebindLogThrottleMs = 5000;
+
 struct OverlayState {
     bool initialized = false;
     bool queueBroken = false;
@@ -64,6 +69,14 @@ struct OverlayState {
 
     IDXGISwapChain* lastFrameSwapChain = nullptr;
     UINT lastFrameBufferIndex = UINT_MAX;
+
+    // Fullscreen / display-mode transitions can make the game destroy its swap
+    // chain and present a new one. The candidate fields require two consecutive
+    // presents on the new swap chain before migrating.
+    IDXGISwapChain* rebindCandidate = nullptr;
+    ULONGLONG rebindCandidateSinceMs = 0;
+    ULONGLONG lastMismatchLogMs = 0;
+    ULONGLONG lastRebindNoQueueLogMs = 0;
 };
 
 OverlayState g_Ov;
@@ -222,6 +235,71 @@ bool WaitForOverlayGpu(DWORD timeoutMs = kGpuWaitTimeoutMs) {
 }
 
 // ---------------------------------------------------------------------------
+// Device-bound overlay objects (allocator, command list, fence, SRV heap)
+// ---------------------------------------------------------------------------
+
+void ReleaseDeviceBoundObjects() {
+    SafeRelease(g_Ov.cmdList);
+    SafeRelease(g_Ov.cmdAllocator);
+    SafeRelease(g_Ov.fence);
+    if (g_Ov.fenceEvent != nullptr) {
+        CloseHandle(g_Ov.fenceEvent);
+        g_Ov.fenceEvent = nullptr;
+    }
+    SafeRelease(g_Ov.srvHeap);
+    g_Ov.srvAllocBits = 0;
+    g_Ov.fenceValue = 0;
+    g_Ov.pendingFenceValue = 0;
+}
+
+bool CreateDeviceBoundObjects() {
+    if (g_Ov.device == nullptr) {
+        return false;
+    }
+
+    HRESULT hr = g_Ov.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_Ov.cmdAllocator));
+    if (FAILED(hr) || g_Ov.cmdAllocator == nullptr) {
+        Log("CreateCommandAllocator(overlay) failed: 0x%08lX", hr);
+        return false;
+    }
+
+    hr = g_Ov.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_Ov.cmdAllocator, nullptr,
+                                        IID_PPV_ARGS(&g_Ov.cmdList));
+    if (FAILED(hr) || g_Ov.cmdList == nullptr) {
+        Log("CreateCommandList(overlay) failed: 0x%08lX", hr);
+        return false;
+    }
+    g_Ov.cmdList->Close(); // stays closed until the first frame resets it
+
+    hr = g_Ov.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_Ov.fence));
+    if (FAILED(hr) || g_Ov.fence == nullptr) {
+        Log("CreateFence(overlay) failed: 0x%08lX", hr);
+        return false;
+    }
+
+    g_Ov.fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (g_Ov.fenceEvent == nullptr) {
+        Log("CreateEventW(overlay) failed: %lu", GetLastError());
+        return false;
+    }
+
+    // Shader-visible heap holding ImGui's font SRV (and future module textures).
+    D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc = {};
+    srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    srvHeapDesc.NumDescriptors = kSrvHeapDescriptorCount;
+    srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    hr = g_Ov.device->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&g_Ov.srvHeap));
+    if (FAILED(hr) || g_Ov.srvHeap == nullptr) {
+        Log("CreateDescriptorHeap(SRV, shader visible) failed: 0x%08lX", hr);
+        return false;
+    }
+    g_Ov.srvAllocBits = 0;
+    g_Ov.fenceValue = 0;
+    g_Ov.pendingFenceValue = 0;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Dear ImGui backends and backend-owned GPU objects
 // ---------------------------------------------------------------------------
 
@@ -305,11 +383,16 @@ bool InitializeOverlay(IDXGISwapChain* pSwapChain) {
         return false;
     }
 
-    if (queueDevice != nullptr && queueDevice != device.Get()) {
-        Log("Swap chain device (%p) differs from captured queue device (%p); overlay disabled",
-            static_cast<void*>(device.Get()), static_cast<void*>(queueDevice));
-        g_Ov.swapChain = swapChain3.Detach(); // mark as handled so we never retry/log spam
-        g_Ov.queueBroken = true;
+    if (queueDevice != device.Get()) {
+        // The captured DIRECT queue belongs to another device (the game may have
+        // recreated its device). Do not commit anything: if a DIRECT queue for
+        // this device shows up later, the next Present initializes normally.
+        const ULONGLONG nowMs = GetTickCount64();
+        if (nowMs - g_Ov.lastMismatchLogMs >= kRebindLogThrottleMs) {
+            g_Ov.lastMismatchLogMs = nowMs;
+            Log("Swap chain device (%p) differs from captured queue device (%p); waiting for a matching DIRECT queue",
+                static_cast<void*>(device.Get()), static_cast<void*>(queueDevice));
+        }
         return false;
     }
 
@@ -328,36 +411,15 @@ bool InitializeOverlay(IDXGISwapChain* pSwapChain) {
     // Commit identities.
     g_Ov.swapChain = swapChain3.Detach();
     g_Ov.device = device.Detach();
-    g_Ov.queue = queue; // g_GameQueue owns a permanent reference
+    queue->AddRef();
+    g_Ov.queue = queue; // owning reference
     g_Ov.hwnd = hwnd;
     g_Ov.rtvFormat = swapDesc.Format;
     g_GameHwnd = hwnd;
     QueryPerformanceFrequency(&g_Ov.qpcFrequency);
 
-    // Overlay-owned device objects.
-    HRESULT hr = g_Ov.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_Ov.cmdAllocator));
-    if (FAILED(hr) || g_Ov.cmdAllocator == nullptr) {
-        Log("CreateCommandAllocator(overlay) failed: 0x%08lX", hr);
-        return false;
-    }
-
-    hr = g_Ov.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_Ov.cmdAllocator, nullptr,
-                                        IID_PPV_ARGS(&g_Ov.cmdList));
-    if (FAILED(hr) || g_Ov.cmdList == nullptr) {
-        Log("CreateCommandList(overlay) failed: 0x%08lX", hr);
-        return false;
-    }
-    g_Ov.cmdList->Close(); // stays closed until the first frame resets it
-
-    hr = g_Ov.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_Ov.fence));
-    if (FAILED(hr) || g_Ov.fence == nullptr) {
-        Log("CreateFence(overlay) failed: 0x%08lX", hr);
-        return false;
-    }
-
-    g_Ov.fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (g_Ov.fenceEvent == nullptr) {
-        Log("CreateEventW(overlay) failed: %lu", GetLastError());
+    // Overlay-owned device objects (allocator, command list, fence, SRV heap).
+    if (!CreateDeviceBoundObjects()) {
         return false;
     }
 
@@ -365,18 +427,6 @@ bool InitializeOverlay(IDXGISwapChain* pSwapChain) {
         Log("Failed to create back-buffer render target views");
         return false;
     }
-
-    // Shader-visible heap holding ImGui's font SRV (and future module textures).
-    D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc = {};
-    srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    srvHeapDesc.NumDescriptors = kSrvHeapDescriptorCount;
-    srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    hr = g_Ov.device->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&g_Ov.srvHeap));
-    if (FAILED(hr) || g_Ov.srvHeap == nullptr) {
-        Log("CreateDescriptorHeap(SRV, shader visible) failed: 0x%08lX", hr);
-        return false;
-    }
-    g_Ov.srvAllocBits = 0;
 
     if (!InitImGuiBackends()) {
         Log("Dear ImGui backend initialization failed");
@@ -392,6 +442,161 @@ bool InitializeOverlay(IDXGISwapChain* pSwapChain) {
     Log("Overlay ready: swapChain=%p hwnd=%p format=%d buffers=%u queue=%p",
         static_cast<void*>(pSwapChain), static_cast<void*>(hwnd), static_cast<int>(g_Ov.rtvFormat),
         g_Ov.bufferCount, static_cast<void*>(queue));
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Migration to a replacement swap chain (fullscreen / display-mode changes)
+// ---------------------------------------------------------------------------
+// Many DX12 titles - Minecraft Bedrock's RenderDragon included - destroy their
+// window + swap chain and create a new one when switching between windowed and
+// fullscreen. This moves the overlay (RTVs, HWND subclass, Win32 backend and,
+// when needed, the DX12 backend or the whole device) onto the new swap chain.
+// Caller must hold g_ImGuiMutex.
+bool RebindSwapChain(IDXGISwapChain3* newSwapChain3) {
+    IDXGISwapChain* newSwapChain = newSwapChain3;
+
+    ComPtr<ID3D12Device> newDevice;
+    if (FAILED(newSwapChain->GetDevice(IID_PPV_ARGS(&newDevice))) || !newDevice) {
+        Log("Rebind: IDXGISwapChain::GetDevice failed");
+        return false;
+    }
+
+    HWND newHwnd = nullptr;
+    if (FAILED(newSwapChain3->GetHwnd(&newHwnd)) || newHwnd == nullptr || !IsWindow(newHwnd)) {
+        Log("Rebind: IDXGISwapChain1::GetHwnd failed");
+        return false;
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 desc = {};
+    if (FAILED(newSwapChain3->GetDesc1(&desc)) || desc.Format == DXGI_FORMAT_UNKNOWN || desc.BufferCount == 0) {
+        Log("Rebind: IDXGISwapChain1::GetDesc1 failed");
+        return false;
+    }
+
+    const bool sameDevice = g_Ov.device == newDevice.Get();
+    ID3D12CommandQueue* newQueue = nullptr;
+    if (!sameDevice) {
+        ID3D12CommandQueue* capturedQueue = g_GameQueue.load(std::memory_order_acquire);
+        ID3D12Device* capturedDevice = g_GameDevice.load(std::memory_order_acquire);
+        if (capturedQueue == nullptr || capturedDevice != newDevice.Get()) {
+            const ULONGLONG nowMs = GetTickCount64();
+            if (nowMs - g_Ov.lastRebindNoQueueLogMs >= kRebindLogThrottleMs) {
+                g_Ov.lastRebindNoQueueLogMs = nowMs;
+                Log("Rebind: new swap chain device %p has no captured DIRECT queue yet (queue=%p, queueDevice=%p); not migrating",
+                    static_cast<void*>(newDevice.Get()), static_cast<void*>(capturedQueue),
+                    static_cast<void*>(capturedDevice));
+            }
+            return false;
+        }
+        newQueue = capturedQueue;
+        newQueue->AddRef(); // g_Ov.queue takes ownership below
+    }
+
+    const HWND oldHwnd = g_Ov.hwnd;
+    const DXGI_FORMAT oldFormat = g_Ov.rtvFormat;
+    Log("Rebind: migrating overlay oldSwapChain=%p -> newSwapChain=%p (hwnd %p -> %p, format %d -> %d, buffers=%u, sameDevice=%s)",
+        static_cast<void*>(g_Ov.swapChain), static_cast<void*>(newSwapChain),
+        static_cast<void*>(oldHwnd), static_cast<void*>(newHwnd),
+        static_cast<int>(oldFormat), static_cast<int>(desc.Format), desc.BufferCount,
+        sameDevice ? "yes" : "no");
+
+    // Finish all GPU work that references the old back buffers / device.
+    WaitForOverlayGpu();
+    ReleaseBackBufferViews();
+
+    if (!sameDevice) {
+        // Tear down everything bound to the old device, backend first because
+        // its shutdown frees its SRV descriptor in the old device's heap.
+        if (g_Ov.imguiDx12) {
+            ImGui_ImplDX12_Shutdown();
+            g_Ov.imguiDx12 = false;
+        }
+        ReleaseDeviceBoundObjects();
+    }
+
+    // Adopt the new swap chain.
+    newSwapChain->AddRef();
+    if (g_Ov.swapChain != nullptr) {
+        g_Ov.swapChain->Release();
+    }
+    g_Ov.swapChain = newSwapChain3;
+
+    if (!sameDevice) {
+        SafeRelease(g_Ov.device);
+        g_Ov.device = newDevice.Detach();
+        SafeRelease(g_Ov.queue);
+        g_Ov.queue = newQueue; // owns the AddRef taken above
+    }
+
+    g_Ov.hwnd = newHwnd;
+    g_GameHwnd = newHwnd;
+
+    // The Win32 backend caches the HWND for display-size / DPI queries and the
+    // WndProc subclass must move to the new window as well.
+    if (newHwnd != oldHwnd) {
+        if (g_Ov.imguiWin32) {
+            ImGui_ImplWin32_Shutdown();
+            g_Ov.imguiWin32 = false;
+        }
+        input::RebindWindow(newHwnd);
+    }
+
+    bool ok = true;
+
+    if (!sameDevice) {
+        if (!CreateDeviceBoundObjects()) {
+            Log("Rebind: failed to create overlay device objects on the new device");
+            ok = false;
+        }
+    }
+
+    if (ok && !CreateBackBufferViews()) {
+        Log("Rebind: failed to create back-buffer views for the new swap chain");
+        ok = false;
+    }
+
+    if (ok && !g_Ov.imguiContext) {
+        if (!InitImGuiBackends()) {
+            Log("Rebind: ImGui backend initialization failed on the new swap chain");
+            ok = false;
+        }
+    } else if (ok) {
+        if (!g_Ov.imguiWin32) {
+            if (!ImGui_ImplWin32_Init(g_Ov.hwnd)) {
+                Log("Rebind: ImGui_ImplWin32_Init failed for new hwnd");
+                ok = false;
+            } else {
+                g_Ov.imguiWin32 = true;
+            }
+        }
+        if (ok && g_Ov.imguiDx12 && (g_Ov.rtvFormat != oldFormat || !sameDevice)) {
+            ImGui_ImplDX12_Shutdown();
+            g_Ov.imguiDx12 = false;
+        }
+        if (ok && !g_Ov.imguiDx12 && !InitDx12Backend()) {
+            Log("Rebind: ImGui_ImplDX12_Init failed on the new swap chain");
+            ok = false;
+        }
+    }
+
+    // Never dedup across the migration.
+    g_Ov.lastFrameSwapChain = nullptr;
+    g_Ov.lastFrameBufferIndex = UINT_MAX;
+    g_Ov.rebindCandidate = nullptr;
+
+    if (!ok) {
+        g_Ov.initialized = false;
+        g_Ov.queueBroken = true;
+        g_TrackedSwapChain.store(nullptr, std::memory_order_release);
+        return false;
+    }
+
+    g_Ov.queueBroken = false;
+    g_Ov.initialized = true;
+    g_TrackedSwapChain.store(newSwapChain, std::memory_order_release);
+    Log("Rebind complete: overlay active on new swap chain (format=%d buffers=%u)",
+        static_cast<int>(g_Ov.rtvFormat), g_Ov.bufferCount);
     return true;
 }
 
@@ -413,6 +618,27 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
     // Single-threaded access to the ImGui context and rendering resources.
     std::lock_guard<std::recursive_mutex> lock(g_ImGuiMutex);
     IDXGISwapChain* pSwapChain = pSwapChain3;
+
+    if (g_Ov.swapChain != nullptr && static_cast<IDXGISwapChain*>(g_Ov.swapChain) != pSwapChain) {
+        // The game is presenting a different swap chain than the one the
+        // overlay is bound to (typical when Minecraft or another DX12 title
+        // switches to/from fullscreen). Require the new swap chain to present
+        // twice in a row before migrating so an occasional secondary swap chain
+        // never steals the overlay.
+        const ULONGLONG nowMs = GetTickCount64();
+        const bool confirmed = g_Ov.rebindCandidate == pSwapChain &&
+                               (nowMs - g_Ov.rebindCandidateSinceMs) <= kRebindCandidateWindowMs;
+        if (!confirmed) {
+            g_Ov.rebindCandidate = pSwapChain;
+            g_Ov.rebindCandidateSinceMs = nowMs;
+            return;
+        }
+        if (!RebindSwapChain(pSwapChain3)) {
+            return;
+        }
+    } else {
+        g_Ov.rebindCandidate = nullptr;
+    }
 
     if (!g_Ov.initialized) {
         if (!InitializeOverlay(pSwapChain)) {
@@ -550,18 +776,19 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
     g_Ov.lastFrameQpc = nowQpc;
 }
 
-HRESULT HandleResizeBuffers(IDXGISwapChain* pSwapChain, UINT bufferCount, UINT width, UINT height,
-                            DXGI_FORMAT newFormat, UINT flags, ResizeBuffersFn original) {
+namespace {
+
+// Shared implementation for ResizeBuffers / ResizeBuffers1 on the tracked swap chain.
+template <typename Fn>
+HRESULT ResizeTrackedSwapChain(const char* apiName, IDXGISwapChain* pSwapChain, UINT bufferCount, UINT width,
+                               UINT height, DXGI_FORMAT newFormat, UINT flags, Fn&& callOriginal) {
     std::lock_guard<std::recursive_mutex> lock(g_ImGuiMutex);
 
-    if (original == nullptr) {
-        return E_FAIL;
-    }
     if (g_Ov.swapChain == nullptr || pSwapChain != static_cast<IDXGISwapChain*>(g_Ov.swapChain)) {
-        return original(pSwapChain, bufferCount, width, height, newFormat, flags);
+        return callOriginal();
     }
 
-    Log("ResizeBuffers: %ux%u buffers=%u format=%d", width, height, bufferCount, static_cast<int>(newFormat));
+    Log("%s: %ux%u buffers=%u format=%d", apiName, width, height, bufferCount, static_cast<int>(newFormat));
 
     // 1. Finish overlay GPU work and release every back-buffer reference BEFORE
     //    handing control to DXGI. ResizeBuffers fails with DXGI_ERROR_INVALID_CALL
@@ -572,16 +799,16 @@ HRESULT HandleResizeBuffers(IDXGISwapChain* pSwapChain, UINT bufferCount, UINT w
     const DXGI_FORMAT oldFormat = g_Ov.rtvFormat;
 
     // 2. Real resize.
-    const HRESULT hr = original(pSwapChain, bufferCount, width, height, newFormat, flags);
+    const HRESULT hr = callOriginal();
     if (FAILED(hr)) {
-        Log("ResizeBuffers failed: 0x%08lX; restoring views for the existing buffers", hr);
+        Log("%s failed: 0x%08lX; restoring views for the existing buffers", apiName, hr);
         CreateBackBufferViews();
         return hr;
     }
 
     // 3. Recreate RTVs for the new back buffers.
     if (!CreateBackBufferViews()) {
-        Log("Failed to recreate back-buffer views after resize");
+        Log("%s: failed to recreate back-buffer views after resize", apiName);
         return hr;
     }
 
@@ -601,6 +828,29 @@ HRESULT HandleResizeBuffers(IDXGISwapChain* pSwapChain, UINT bufferCount, UINT w
     g_Ov.lastFrameSwapChain = nullptr;
     g_Ov.lastFrameBufferIndex = UINT_MAX;
     return hr;
+}
+
+} // namespace
+
+HRESULT HandleResizeBuffers(IDXGISwapChain* pSwapChain, UINT bufferCount, UINT width, UINT height,
+                            DXGI_FORMAT newFormat, UINT flags, ResizeBuffersFn original) {
+    if (original == nullptr) {
+        return E_FAIL;
+    }
+    return ResizeTrackedSwapChain("ResizeBuffers", pSwapChain, bufferCount, width, height, newFormat, flags,
+                                  [&]() { return original(pSwapChain, bufferCount, width, height, newFormat, flags); });
+}
+
+HRESULT HandleResizeBuffers1(IDXGISwapChain3* pSwapChain, UINT bufferCount, UINT width, UINT height,
+                             DXGI_FORMAT newFormat, UINT flags, const UINT* creationNodeMask,
+                             IUnknown* const* presentQueue, ResizeBuffers1Fn original) {
+    if (original == nullptr) {
+        return E_FAIL;
+    }
+    return ResizeTrackedSwapChain(
+        "ResizeBuffers1", pSwapChain, bufferCount, width, height, newFormat, flags, [&]() {
+            return original(pSwapChain, bufferCount, width, height, newFormat, flags, creationNodeMask, presentQueue);
+        });
 }
 
 } // namespace aetherium

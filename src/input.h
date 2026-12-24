@@ -7,6 +7,9 @@ namespace aetherium::input {
 // Subclasses the game window (GWLP_WNDPROC) so mouse input can be routed to
 // Dear ImGui and kept away from the game while the ClickGUI is open.
 bool InstallWndProc(HWND hwnd);
+// Moves the WndProc subclass to a replacement game window (fullscreen / swap
+// chain recreation can create a new HWND). Releases any old capture.
+void RebindWindow(HWND newHwnd);
 void RemoveWndProc();
 
 // Edge-triggered L key toggle using GetAsyncKeyState('L'), gated by
