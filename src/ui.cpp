@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <deque>
 
@@ -25,6 +26,11 @@ const ImVec4 kCrimson(0.94f, 0.27f, 0.27f, 1.00f);  // Origami Crimson accent
 const ImVec4 kSilver(0.95f, 0.96f, 0.98f, 1.00f);   // Silver-White text
 
 const char* const kTabNames[4] = { "Performance", "PvP", "QoL", "HUD" };
+
+float g_UiScale = 1.0f;
+
+float Px(float value) { return value * g_UiScale; }
+ImVec2 Px2(float x, float y) { return ImVec2(x * g_UiScale, y * g_UiScale); }
 
 ImFont* g_BodyFont = nullptr;
 ImFont* g_TitleFont = nullptr;
@@ -51,13 +57,10 @@ ImVec2 g_KeystrokesPosNorm(1.0f, 1.0f);
 ImVec2 g_CpsPosNorm(1.0f, 0.20f);
 ImVec2 g_FpsPosNorm(1.0f, 0.0f);
 ImVec2 g_ArmourPosNorm(1.0f, 0.40f);
-// Armour HUD slot data (helmet, chestplate, leggings, boots). The overlay is
-// game-agnostic; the defaults mirror the classic reference layout (netherite
-// durability points at full durability) until a game data source updates them
-// through ui::SetArmourHudState().
-const int kArmourMaxPoints[4] = { 407, 592, 555, 481 };
-bool g_ArmourPresent[4] = { true, true, true, true };
-float g_ArmourDurability[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+// Armour HUD slot data (helmet, chestplate, leggings, boots). Filled every
+// frame from real Bedrock memory by overlay.cpp via ui::SetArmourHudState().
+// Absent slots render as a dim "--" row; there are no fake defaults.
+ArmourHudSlot g_ArmourSlots[4];
 // Live HUD metrics sampled once per rendered frame in DrawFrame().
 int g_DisplayFps = 0;
 int g_CpsLeft = 0;
@@ -79,7 +82,7 @@ ImFont* BodyFont() { return g_BodyFont != nullptr ? g_BodyFont : ImGui::GetFont(
 ImFont* TitleFont() { return g_TitleFont != nullptr ? g_TitleFont : BodyFont(); }
 ImFont* ValueFont() { return g_ValueFont != nullptr ? g_ValueFont : TitleFont(); }
 
-ImFont* TryLoadFont(const char* path, float pixelSize) {
+ImFont* TryLoadFont(const char* path, float basePixelSize) {
     if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
         return nullptr;
     }
@@ -87,7 +90,15 @@ ImFont* TryLoadFont(const char* path, float pixelSize) {
     config.OversampleH = 2;
     config.OversampleV = 1;
     config.PixelSnapH = true;
-    return ImGui::GetIO().Fonts->AddFontFromFileTTF(path, pixelSize, &config);
+    config.RasterizerDensity = 1.0f;
+    return ImGui::GetIO().Fonts->AddFontFromFileTTF(path, Px(basePixelSize), &config);
+}
+
+ImFont* AddScaledDefaultFont(ImFontAtlas* atlas) {
+    ImFontConfig config;
+    config.SizePixels = Px(13.0f);
+    config.RasterizerDensity = 1.0f;
+    return atlas->AddFontDefault(&config);
 }
 
 // Origami mark: a diamond split into a light left facet and a shaded right facet.
@@ -101,7 +112,7 @@ void DrawOrigamiMark(ImDrawList* dl, const ImVec2& center, float radius, ImU32 a
     dl->AddQuadFilled(top, right, bottom, left, accent);
     dl->AddTriangleFilled(top, left, bottom, IM_COL32(255, 255, 255, 34)); // lit facet
     dl->AddTriangleFilled(top, right, bottom, IM_COL32(0, 0, 0, 48));     // shaded facet
-    dl->AddLine(top, bottom, IM_COL32(255, 255, 255, 64), 1.0f);          // crease
+    dl->AddLine(top, bottom, IM_COL32(255, 255, 255, 64), Px(1.0f));      // crease
 }
 
 // Embedded Aetherium "A" logo, centered at `center` and scaled to `height`
@@ -176,6 +187,7 @@ DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec
                                bool menuOpen) {
     ImGuiIO& io = ImGui::GetIO();
     DragContext ctx;
+    ctx.margin = Px(22.0f);
     ctx.rangeX = std::max(0.0f, io.DisplaySize.x - ctx.margin * 2.0f - size.x);
     ctx.rangeY = std::max(0.0f, io.DisplaySize.y - ctx.margin * 2.0f - size.y);
     ctx.pos = ImVec2(ctx.margin + std::clamp(normPos.x, 0.0f, 1.0f) * ctx.rangeX,
@@ -222,8 +234,8 @@ DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec
         }
         if (hovered || active) {
             ImDrawList* dragDl = ImGui::GetWindowDrawList();
-            dragDl->AddRect(ctx.pos, ImVec2(ctx.pos.x + size.x, ctx.pos.y + size.y), Col(kCrimson, 0.90f), 12.0f, 0,
-                            1.5f);
+            dragDl->AddRect(ctx.pos, ImVec2(ctx.pos.x + size.x, ctx.pos.y + size.y), Col(kCrimson, 0.90f), Px(12.0f), 0,
+                            Px(1.5f));
         }
     }
     ImGui::End();
@@ -237,38 +249,38 @@ DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec
 
 void DrawKeyBox(ImDrawList* dl, ImFont* font, const ImVec2& minPos, const ImVec2& maxPos, const char* label,
                 bool pressed) {
-    const float rounding = 9.0f;
+    const float rounding = Px(9.0f);
     const ImU32 fill = pressed ? Col(ImVec4(kCrimson.x, kCrimson.y, kCrimson.z, 0.76f))
                                : Col(ImVec4(0.04f, 0.04f, 0.05f, 0.58f));
     const ImU32 border = pressed ? Col(ImVec4(1.0f, 0.56f, 0.56f, 0.85f)) : Col(kBorder, 0.90f);
 
     dl->AddRectFilled(minPos, maxPos, fill, rounding);
-    dl->AddRectFilled(Add(minPos, ImVec2(1.0f, 1.0f)),
-                      ImVec2(maxPos.x - 1.0f, minPos.y + (maxPos.y - minPos.y) * 0.45f),
+    dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)),
+                      ImVec2(maxPos.x - Px(1.0f), minPos.y + (maxPos.y - minPos.y) * 0.45f),
                       pressed ? IM_COL32(255, 255, 255, 24) : IM_COL32(255, 255, 255, 7), rounding,
                       ImDrawFlags_RoundCornersTop);
-    dl->AddRect(minPos, maxPos, border, rounding, 0, 1.0f);
+    dl->AddRect(minPos, maxPos, border, rounding, 0, Px(1.0f));
 
     const ImVec2 textSize = font->CalcTextSizeA(font->FontSize, FLT_MAX, 0.0f, label);
     const ImVec2 textPos(minPos.x + (maxPos.x - minPos.x - textSize.x) * 0.5f,
-                         minPos.y + (maxPos.y - minPos.y - textSize.y) * 0.5f - 0.5f);
+                         minPos.y + (maxPos.y - minPos.y - textSize.y) * 0.5f - Px(0.5f));
     dl->AddText(font, font->FontSize, textPos,
                 pressed ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.82f)), label);
 }
 
 void DrawMiniKey(ImDrawList* dl, ImFont* font, const ImVec2& minPos, float size, const char* label, bool pressed) {
-    const float rounding = 4.0f;
+    const float rounding = Px(4.0f);
     const ImVec2 maxPos(minPos.x + size, minPos.y + size);
     dl->AddRectFilled(minPos, maxPos,
                       pressed ? Col(ImVec4(kCrimson.x, kCrimson.y, kCrimson.z, 0.84f))
                               : Col(ImVec4(0.14f, 0.14f, 0.17f, 0.72f)),
                       rounding);
     dl->AddRect(minPos, maxPos, pressed ? Col(ImVec4(1.0f, 0.56f, 0.56f, 0.90f)) : Col(kBorder, 0.80f), rounding, 0,
-                1.0f);
-    const float fontSize = 11.0f;
+                Px(1.0f));
+    const float fontSize = Px(11.0f);
     const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label);
     dl->AddText(font, fontSize,
-                ImVec2(minPos.x + (size - textSize.x) * 0.5f, minPos.y + (size - textSize.y) * 0.5f - 0.5f),
+                ImVec2(minPos.x + (size - textSize.x) * 0.5f, minPos.y + (size - textSize.y) * 0.5f - Px(0.5f)),
                 pressed ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.80f)), label);
 }
 
@@ -276,14 +288,14 @@ void DrawMiniKey(ImDrawList* dl, ImFont* font, const ImVec2& minPos, float size,
 // row. Defaults to the bottom-right corner; drag while the ClickGUI is open.
 void DrawKeystrokes(bool menuOpen) {
     ImGuiIO& io = ImGui::GetIO();
-    if (io.DisplaySize.x < 180.0f || io.DisplaySize.y < 180.0f) {
+    if (io.DisplaySize.x < Px(180.0f) || io.DisplaySize.y < Px(180.0f)) {
         return;
     }
 
-    const float keySize = 42.0f;
-    const float gap = 6.0f;
-    const float totalW = keySize * 3.0f + gap * 2.0f; // 138
-    const float totalH = keySize * 3.0f + gap * 2.0f; // 138
+    const float keySize = Px(42.0f);
+    const float gap = Px(6.0f);
+    const float totalW = keySize * 3.0f + gap * 2.0f; // 138 * scale
+    const float totalH = keySize * 3.0f + gap * 2.0f; // 138 * scale
 
     DragContext ctx = BeginHudWidgetDrag("##KeystrokesDrag", "##keystrokes_drag", g_KeystrokesPosNorm,
                                          ImVec2(totalW, totalH), menuOpen);
@@ -314,7 +326,7 @@ void DrawKeystrokes(bool menuOpen) {
 
     // Row 3: Shift + Space.
     const float row2Y = row1Y + keySize + gap;
-    const float shiftW = 58.0f;
+    const float shiftW = Px(58.0f);
     DrawKeyBox(dl, font, ImVec2(x0, row2Y), ImVec2(x0 + shiftW, row2Y + keySize), "Shift", shiftDown);
     DrawKeyBox(dl, font, ImVec2(x0 + shiftW + gap, row2Y), ImVec2(x0 + totalW, row2Y + keySize), "Space", spaceDown);
 }
@@ -324,22 +336,22 @@ void DrawKeystrokes(bool menuOpen) {
 // ---------------------------------------------------------------------------
 
 void DrawGlassWidgetPanel(ImDrawList* dl, const ImVec2& minPos, const ImVec2& maxPos) {
-    dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.04f, 0.04f, 0.05f, 0.64f)), 11.0f);
-    dl->AddRectFilled(Add(minPos, ImVec2(1.0f, 1.0f)), ImVec2(maxPos.x - 1.0f, minPos.y + 24.0f),
-                      IM_COL32(255, 255, 255, 6), 10.0f, ImDrawFlags_RoundCornersTop);
-    dl->AddRect(minPos, maxPos, Col(kBorder, 0.86f), 11.0f, 0, 1.0f);
+    dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.04f, 0.04f, 0.05f, 0.64f)), Px(11.0f));
+    dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)), ImVec2(maxPos.x - Px(1.0f), minPos.y + Px(24.0f)),
+                      IM_COL32(255, 255, 255, 6), Px(10.0f), ImDrawFlags_RoundCornersTop);
+    dl->AddRect(minPos, maxPos, Col(kBorder, 0.86f), Px(11.0f), 0, Px(1.0f));
     // Small crimson accent bar on the left edge.
-    dl->AddRectFilled(ImVec2(minPos.x + 1.0f, minPos.y + 12.0f), ImVec2(minPos.x + 3.5f, maxPos.y - 12.0f),
-                      Col(kCrimson, 0.90f), 2.0f);
+    dl->AddRectFilled(ImVec2(minPos.x + Px(1.0f), minPos.y + Px(12.0f)),
+                      ImVec2(minPos.x + Px(3.5f), maxPos.y - Px(12.0f)), Col(kCrimson, 0.90f), Px(2.0f));
 }
 
 void DrawFpsWidget(bool menuOpen) {
     ImGuiIO& io = ImGui::GetIO();
-    if (io.DisplaySize.x < 220.0f || io.DisplaySize.y < 180.0f) {
+    if (io.DisplaySize.x < Px(220.0f) || io.DisplaySize.y < Px(180.0f)) {
         return;
     }
 
-    const ImVec2 size(168.0f, 92.0f);
+    const ImVec2 size = Px2(168.0f, 92.0f);
     DragContext ctx = BeginHudWidgetDrag("##FpsDrag", "##fps_drag", g_FpsPosNorm, size, menuOpen);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
@@ -348,20 +360,20 @@ void DrawFpsWidget(bool menuOpen) {
     const ImVec2 maxPos = Add(minPos, size);
 
     DrawGlassWidgetPanel(dl, minPos, maxPos);
-    dl->AddText(body, 14.5f, Add(minPos, ImVec2(16.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "FPS");
+    dl->AddText(body, Px(14.5f), Add(minPos, Px2(16.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "FPS");
 
     char value[16] = {};
     std::snprintf(value, sizeof(value), "%d", g_DisplayFps);
-    dl->AddText(valueFont, valueFont->FontSize, Add(minPos, ImVec2(16.0f, 28.0f)), Col(kSilver), value);
+    dl->AddText(valueFont, valueFont->FontSize, Add(minPos, Px2(16.0f, 28.0f)), Col(kSilver), value);
 }
 
 void DrawCpsWidget(bool menuOpen) {
     ImGuiIO& io = ImGui::GetIO();
-    if (io.DisplaySize.x < 240.0f || io.DisplaySize.y < 180.0f) {
+    if (io.DisplaySize.x < Px(240.0f) || io.DisplaySize.y < Px(180.0f)) {
         return;
     }
 
-    const ImVec2 size(188.0f, 92.0f);
+    const ImVec2 size = Px2(188.0f, 92.0f);
     DragContext ctx = BeginHudWidgetDrag("##CpsDrag", "##cps_drag", g_CpsPosNorm, size, menuOpen);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
@@ -370,23 +382,23 @@ void DrawCpsWidget(bool menuOpen) {
     const ImVec2 maxPos = Add(minPos, size);
 
     DrawGlassWidgetPanel(dl, minPos, maxPos);
-    dl->AddText(body, 14.5f, Add(minPos, ImVec2(16.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "CPS");
+    dl->AddText(body, Px(14.5f), Add(minPos, Px2(16.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "CPS");
 
     char total[16] = {};
     std::snprintf(total, sizeof(total), "%d", g_CpsTotal);
-    dl->AddText(valueFont, valueFont->FontSize, Add(minPos, ImVec2(16.0f, 28.0f)), Col(kSilver), total);
+    dl->AddText(valueFont, valueFont->FontSize, Add(minPos, Px2(16.0f, 28.0f)), Col(kSilver), total);
 
-    const float smallFont = 14.5f;
+    const float smallFont = Px(14.5f);
     char leftText[24] = {};
     char rightText[24] = {};
     std::snprintf(leftText, sizeof(leftText), "LMB %d", g_CpsLeft);
     std::snprintf(rightText, sizeof(rightText), "RMB %d", g_CpsRight);
     const ImVec2 leftSize = body->CalcTextSizeA(smallFont, FLT_MAX, 0.0f, leftText);
     const ImVec2 rightSize = body->CalcTextSizeA(smallFont, FLT_MAX, 0.0f, rightText);
-    const float rightEdge = maxPos.x - 14.0f;
-    dl->AddText(body, smallFont, ImVec2(rightEdge - leftSize.x, minPos.y + 31.0f),
+    const float rightEdge = maxPos.x - Px(14.0f);
+    dl->AddText(body, smallFont, ImVec2(rightEdge - leftSize.x, minPos.y + Px(31.0f)),
                 g_CpsLeft > 0 ? Col(kCrimson) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), leftText);
-    dl->AddText(body, smallFont, ImVec2(rightEdge - rightSize.x, minPos.y + 54.0f),
+    dl->AddText(body, smallFont, ImVec2(rightEdge - rightSize.x, minPos.y + Px(54.0f)),
                 g_CpsRight > 0 ? Col(kCrimson) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), rightText);
 }
 
@@ -440,7 +452,7 @@ const char* const kArmourBitmaps[4][10] = {
       "PPPP..PPPP" },
 };
 
-ImU32 ArmourPalette(char c, bool dim) {
+ImU32 ArmourPalette(char c, bool dim, bool enchanted) {
     if (dim) {
         switch (c) {
         case 'P': return Col(ImVec4(0.42f, 0.42f, 0.48f, 0.55f));
@@ -448,6 +460,16 @@ ImU32 ArmourPalette(char c, bool dim) {
         case 'L': return Col(ImVec4(0.56f, 0.56f, 0.62f, 0.55f));
         case 'C': return Col(ImVec4(0.50f, 0.62f, 0.72f, 0.55f));
         case 'W': return Col(ImVec4(0.70f, 0.74f, 0.80f, 0.60f));
+        default: return 0;
+        }
+    }
+    if (!enchanted) {
+        switch (c) {
+        case 'P': return IM_COL32(154, 162, 176, 255);
+        case 'D': return IM_COL32(96, 104, 118, 255);
+        case 'L': return IM_COL32(218, 224, 234, 255);
+        case 'C': return IM_COL32(178, 188, 202, 255);
+        case 'W': return IM_COL32(244, 246, 250, 255);
         default: return 0;
         }
     }
@@ -461,11 +483,11 @@ ImU32 ArmourPalette(char c, bool dim) {
     }
 }
 
-void DrawArmourIcon(ImDrawList* dl, int kind, const ImVec2& topLeft, float pixel, bool dim) {
+void DrawArmourIcon(ImDrawList* dl, int kind, const ImVec2& topLeft, float pixel, bool dim, bool enchanted) {
     for (int row = 0; row < 10; ++row) {
         const char* line = kArmourBitmaps[kind][row];
         for (int col = 0; col < 10; ++col) {
-            const ImU32 color = ArmourPalette(line[col], dim);
+            const ImU32 color = ArmourPalette(line[col], dim, enchanted);
             if (color == 0) {
                 continue;
             }
@@ -478,24 +500,17 @@ void DrawArmourIcon(ImDrawList* dl, int kind, const ImVec2& topLeft, float pixel
     }
 }
 
-int ArmourPoints(int slot) {
-    if (!g_ArmourPresent[slot]) {
-        return 0;
-    }
-    const float durability = std::clamp(g_ArmourDurability[slot], 0.0f, 1.0f);
-    return static_cast<int>(static_cast<float>(kArmourMaxPoints[slot]) * durability + 0.5f);
-}
-
 // Armour HUD: vertical list matching the classic layout — "ARMOR HUD" title,
 // then helmet / chestplate / leggings / boots rows with the remaining
-// durability points on the left and the armour icon on the right.
+// durability points on the left and the armour icon on the right. Values come
+// from live Bedrock memory; empty slots render a dim "--" row.
 void DrawArmourWidget(bool menuOpen) {
     ImGuiIO& io = ImGui::GetIO();
-    if (io.DisplaySize.x < 280.0f || io.DisplaySize.y < 240.0f) {
+    if (io.DisplaySize.x < Px(280.0f) || io.DisplaySize.y < Px(240.0f)) {
         return;
     }
 
-    const ImVec2 size(184.0f, 180.0f);
+    const ImVec2 size = Px2(184.0f, 180.0f);
     DragContext ctx = BeginHudWidgetDrag("##ArmourDrag", "##armour_drag", g_ArmourPosNorm, size, menuOpen);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
@@ -504,39 +519,43 @@ void DrawArmourWidget(bool menuOpen) {
     const ImVec2 maxPos = Add(minPos, size);
 
     DrawGlassWidgetPanel(dl, minPos, maxPos);
-    dl->AddText(body, 14.5f, Add(minPos, ImVec2(16.0f, 8.0f)), Col(kSilver), "ARMOR HUD");
+    dl->AddText(body, Px(14.5f), Add(minPos, Px2(16.0f, 8.0f)), Col(kSilver), "ARMOR HUD");
 
-    const float rowH = 34.0f;
-    const float rowsStartY = minPos.y + 32.0f;
+    const float rowH = Px(34.0f);
+    const float rowsStartY = minPos.y + Px(32.0f);
     const float numberFont = valueFont->FontSize * 0.74f;
-    const float numberRight = minPos.x + 116.0f;
-    const float pixel = 2.6f;
+    const float numberRight = minPos.x + Px(116.0f);
+    const float pixel = Px(2.6f);
     const float iconSize = pixel * 10.0f;
 
     for (int i = 0; i < 4; ++i) {
         const float rowY = rowsStartY + static_cast<float>(i) * rowH;
+        const ArmourHudSlot& slot = g_ArmourSlots[i];
         char points[16] = {};
-        if (g_ArmourPresent[i]) {
-            std::snprintf(points, sizeof(points), "%d", ArmourPoints(i));
+        const bool showValue = slot.present && slot.maxDurability > 0;
+        if (showValue) {
+            std::snprintf(points, sizeof(points), "%d", slot.remaining);
         } else {
             std::snprintf(points, sizeof(points), "--");
         }
         const ImVec2 pointsSize = valueFont->CalcTextSizeA(numberFont, FLT_MAX, 0.0f, points);
+        const float ratio = showValue ? static_cast<float>(slot.remaining) / static_cast<float>(slot.maxDurability)
+                                      : 0.0f;
         const ImU32 numberColor =
-            !g_ArmourPresent[i] ? Col(ImVec4(0.95f, 0.96f, 0.98f, 0.34f))
-            : (g_ArmourDurability[i] < 0.25f ? Col(ImVec4(0.96f, 0.48f, 0.32f, 1.0f)) : Col(kSilver));
+            !showValue ? Col(ImVec4(0.95f, 0.96f, 0.98f, 0.34f))
+                       : (ratio < 0.25f ? Col(ImVec4(0.96f, 0.48f, 0.32f, 1.0f)) : Col(kSilver));
         dl->AddText(valueFont, numberFont,
-                    ImVec2(numberRight - pointsSize.x, rowY + (rowH - pointsSize.y) * 0.5f - 1.0f),
-                    numberColor, points);
+                    ImVec2(numberRight - pointsSize.x, rowY + (rowH - pointsSize.y) * 0.5f - Px(1.0f)), numberColor,
+                    points);
 
-        DrawArmourIcon(dl, i, ImVec2(minPos.x + 128.0f, rowY + (rowH - iconSize) * 0.5f), pixel,
-                       !g_ArmourPresent[i]);
+        DrawArmourIcon(dl, i, ImVec2(minPos.x + Px(128.0f), rowY + (rowH - iconSize) * 0.5f), pixel, !showValue,
+                       slot.enchanted);
     }
 }
 
 void DrawKeystrokesPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec2& previewMax) {
-    const float key = 19.0f;
-    const float gap = 2.5f;
+    const float key = Px(19.0f);
+    const float gap = Px(2.5f);
     const float totalW = key * 3.0f + gap * 2.0f;
     const float totalH = key * 2.0f + gap;
     const float x0 = previewMin.x + (previewMax.x - previewMin.x - totalW) * 0.5f;
@@ -549,15 +568,16 @@ void DrawKeystrokesPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec
 }
 
 void DrawArmourPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec2& previewMax) {
-    const float pixel = 2.4f;
+    const float pixel = Px(2.4f);
     const float iconSize = pixel * 10.0f;
-    const float gap = 22.0f;
+    const float gap = Px(22.0f);
     const float totalW = iconSize * 4.0f + gap * 3.0f;
     const float x0 = previewMin.x + (previewMax.x - previewMin.x - totalW) * 0.5f;
     const float y0 = previewMin.y + (previewMax.y - previewMin.y - iconSize) * 0.5f;
     for (int i = 0; i < 4; ++i) {
-        DrawArmourIcon(dl, i, ImVec2(x0 + static_cast<float>(i) * (iconSize + gap), y0), pixel,
-                       !g_ArmourPresent[i]);
+        const bool showValue = g_ArmourSlots[i].present && g_ArmourSlots[i].maxDurability > 0;
+        DrawArmourIcon(dl, i, ImVec2(x0 + static_cast<float>(i) * (iconSize + gap), y0), pixel, !showValue,
+                       g_ArmourSlots[i].enchanted);
     }
 }
 
@@ -584,14 +604,14 @@ void DrawPillBadge(ULONGLONG injectTickMs, ULONGLONG durationMs) {
     const float fontSize = font->FontSize;
     const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label);
 
-    const float padX = 14.0f;
-    const float padY = 8.0f;
-    const float markH = 20.0f;
+    const float padX = Px(14.0f);
+    const float padY = Px(8.0f);
+    const float markH = Px(20.0f);
     const float markW = markH * g_LogoAspect;
-    const float gap = 8.0f;
+    const float gap = Px(8.0f);
     const float width = padX + markW + gap + textSize.x + padX;
     const float height = textSize.y + padY * 2.0f;
-    const ImVec2 minPos(16.0f, 16.0f);
+    const ImVec2 minPos = Px2(16.0f, 16.0f);
     const ImVec2 maxPos(minPos.x + width, minPos.y + height);
     const float rounding = height * 0.5f;
 
@@ -601,7 +621,7 @@ void DrawPillBadge(ULONGLONG injectTickMs, ULONGLONG durationMs) {
     const ImU32 textCol = IM_COL32(242, 245, 250, static_cast<int>(255.0f * alpha + 0.5f));
 
     dl->AddRectFilled(minPos, maxPos, bg, rounding);
-    dl->AddRect(minPos, maxPos, border, rounding, 0, 1.0f);
+    dl->AddRect(minPos, maxPos, border, rounding, 0, Px(1.0f));
 
     const ImVec2 markCenter(minPos.x + padX + markW * 0.5f, minPos.y + height * 0.5f);
     DrawLogo(dl, markCenter, markH, alpha);
@@ -614,8 +634,8 @@ void DrawPillBadge(ULONGLONG injectTickMs, ULONGLONG durationMs) {
 // ---------------------------------------------------------------------------
 
 bool ToggleSwitch(const char* id, bool* value, float* animation) {
-    const float width = 52.0f;
-    const float height = 28.0f;
+    const float width = Px(52.0f);
+    const float height = Px(28.0f);
     const ImVec2 p = ImGui::GetCursorScreenPos();
 
     ImGui::InvisibleButton(id, ImVec2(width, height));
@@ -640,14 +660,15 @@ bool ToggleSwitch(const char* id, bool* value, float* animation) {
 
     const float radius = height * 0.5f;
     dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), Col(track), radius);
-    dl->AddRect(p, ImVec2(p.x + width, p.y + height), Col(kBorder, (hovered || held) ? 1.8f : 1.0f), radius, 0, 1.0f);
+    dl->AddRect(p, ImVec2(p.x + width, p.y + height), Col(kBorder, (hovered || held) ? 1.8f : 1.0f), radius, 0,
+                Px(1.0f));
 
-    const float knobRadius = radius - 3.0f;
+    const float knobRadius = radius - Px(3.0f);
     const float knobX = mix(p.x + radius, p.x + width - radius, t);
     const float knobY = p.y + radius;
-    dl->AddCircleFilled(ImVec2(knobX, knobY + 1.0f), knobRadius, IM_COL32(0, 0, 0, 46), 24);
+    dl->AddCircleFilled(ImVec2(knobX, knobY + Px(1.0f)), knobRadius, IM_COL32(0, 0, 0, 46), 24);
     dl->AddCircleFilled(ImVec2(knobX, knobY), knobRadius, IM_COL32(242, 245, 250, 255), 24);
-    dl->AddCircle(ImVec2(knobX, knobY), knobRadius, IM_COL32(0, 0, 0, 28), 24, 1.0f);
+    dl->AddCircle(ImVec2(knobX, knobY), knobRadius, IM_COL32(0, 0, 0, 28), 24, Px(1.0f));
     return clicked;
 }
 
@@ -675,12 +696,13 @@ bool TabButton(const char* label, bool active, const ImVec2& size) {
         textCol = Col(ImVec4(0.95f, 0.96f, 0.98f, 0.70f));
     }
 
-    dl->AddRectFilled(p, Add(p, size), fill, 9.0f);
-    dl->AddRect(p, Add(p, size), border, 9.0f, 0, 1.0f);
+    dl->AddRectFilled(p, Add(p, size), fill, Px(9.0f));
+    dl->AddRect(p, Add(p, size), border, Px(9.0f), 0, Px(1.0f));
 
     ImFont* font = BodyFont();
     const ImVec2 textSize = font->CalcTextSizeA(font->FontSize, FLT_MAX, 0.0f, label);
-    const ImVec2 textPos(p.x + (size.x - textSize.x) * 0.5f, p.y + (size.y - textSize.y) * 0.5f - 0.5f);
+    const ImVec2 textPos(p.x + (size.x - textSize.x) * 0.5f,
+                         p.y + (size.y - textSize.y) * 0.5f - Px(0.5f));
     dl->AddText(font, font->FontSize, textPos, textCol, label);
 
     ImGui::PopID();
@@ -705,37 +727,37 @@ CardGeometry DrawModuleCardShell(ImDrawList* dl, const ImVec2& minPos, const ImV
     const ImU32 bg = hovered ? Col(ImVec4(0.10f, 0.10f, 0.13f, 0.62f)) : Col(ImVec4(0.04f, 0.04f, 0.05f, 0.50f));
     const ImU32 border = hovered ? Col(kCrimson, 0.62f) : Col(kBorder, 0.84f);
 
-    dl->AddRectFilled(minPos, maxPos, bg, 12.0f);
-    dl->AddRectFilled(Add(minPos, ImVec2(1.0f, 1.0f)), ImVec2(maxPos.x - 1.0f, minPos.y + 30.0f),
-                      IM_COL32(255, 255, 255, 6), 11.0f, ImDrawFlags_RoundCornersTop);
-    dl->AddRect(minPos, maxPos, border, 12.0f, 0, 1.0f);
+    dl->AddRectFilled(minPos, maxPos, bg, Px(12.0f));
+    dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)), ImVec2(maxPos.x - Px(1.0f), minPos.y + Px(30.0f)),
+                      IM_COL32(255, 255, 255, 6), Px(11.0f), ImDrawFlags_RoundCornersTop);
+    dl->AddRect(minPos, maxPos, border, Px(12.0f), 0, Px(1.0f));
 
     ImFont* body = BodyFont();
     ImFont* titleFont = TitleFont();
-    dl->AddText(titleFont, titleFont->FontSize, Add(minPos, ImVec2(14.0f, 9.0f)), Col(kSilver), title);
-    dl->AddText(body, 14.0f, Add(minPos, ImVec2(14.0f, 38.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.52f)), subtitle);
+    dl->AddText(titleFont, titleFont->FontSize, Add(minPos, Px2(14.0f, 9.0f)), Col(kSilver), title);
+    dl->AddText(body, Px(14.0f), Add(minPos, Px2(14.0f, 38.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.52f)), subtitle);
 
     CardGeometry geo;
     geo.min = minPos;
     geo.max = maxPos;
-    geo.previewMin = Add(minPos, ImVec2(14.0f, 62.0f));
-    geo.previewMax = ImVec2(maxPos.x - 14.0f, minPos.y + 108.0f);
-    dl->AddRectFilled(geo.previewMin, geo.previewMax, Col(ImVec4(0.02f, 0.02f, 0.03f, 0.54f)), 8.0f);
-    dl->AddRect(geo.previewMin, geo.previewMax, Col(kBorder, 0.55f), 8.0f, 0, 1.0f);
+    geo.previewMin = Add(minPos, Px2(14.0f, 62.0f));
+    geo.previewMax = ImVec2(maxPos.x - Px(14.0f), minPos.y + Px(108.0f));
+    dl->AddRectFilled(geo.previewMin, geo.previewMax, Col(ImVec4(0.02f, 0.02f, 0.03f, 0.54f)), Px(8.0f));
+    dl->AddRect(geo.previewMin, geo.previewMax, Col(kBorder, 0.55f), Px(8.0f), 0, Px(1.0f));
     return geo;
 }
 
 void DrawCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, const char* id, bool* value, float* animation,
                        const char* status, const ImVec4& statusColor) {
-    const float switchH = 28.0f;
-    const ImVec2 switchPos(cardMin.x + 14.0f, cardMin.y + cardSize.y - 14.0f - switchH);
+    const float switchH = Px(28.0f);
+    const ImVec2 switchPos(cardMin.x + Px(14.0f), cardMin.y + cardSize.y - Px(14.0f) - switchH);
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImFont* body = BodyFont();
-    const float statusFont = 13.0f;
+    const float statusFont = Px(13.0f);
     const ImVec2 statusSize = body->CalcTextSizeA(statusFont, FLT_MAX, 0.0f, status);
     dl->AddText(body, statusFont,
-                ImVec2(cardMin.x + cardSize.x - 14.0f - statusSize.x,
+                ImVec2(cardMin.x + cardSize.x - Px(14.0f) - statusSize.x,
                        switchPos.y + (switchH - statusSize.y) * 0.5f),
                 Col(statusColor), status);
 
@@ -748,7 +770,7 @@ void DrawCenteredText(ImDrawList* dl, ImFont* font, float fontSize, const ImVec2
     const ImVec2 size = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
     dl->AddText(font, fontSize,
                 ImVec2(previewMin.x + (previewMax.x - previewMin.x - size.x) * 0.5f,
-                       previewMin.y + (previewMax.y - previewMin.y - size.y) * 0.5f - 0.5f),
+                       previewMin.y + (previewMax.y - previewMin.y - size.y) * 0.5f - Px(0.5f)),
                 color, text);
 }
 
@@ -762,8 +784,9 @@ void DrawEyebrowAndHeading(const ImVec2& origin, const char* eyebrow, const char
     ImFont* title = TitleFont();
 
     dl->AddText(body, body->FontSize, origin, Col(ImVec4(0.95f, 0.96f, 0.98f, 0.48f)), eyebrow);
-    dl->AddText(title, title->FontSize, ImVec2(origin.x, origin.y + 30.0f), Col(kSilver), heading);
-    dl->AddText(body, body->FontSize, ImVec2(origin.x, origin.y + 60.0f), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.56f)), subtitle);
+    dl->AddText(title, title->FontSize, ImVec2(origin.x, origin.y + Px(30.0f)), Col(kSilver), heading);
+    dl->AddText(body, body->FontSize, ImVec2(origin.x, origin.y + Px(60.0f)),
+                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.56f)), subtitle);
 }
 
 void DrawPerformanceTab() {
@@ -777,10 +800,10 @@ void DrawPerformanceTab() {
     DrawEyebrowAndHeading(origin, "PERFORMANCE  /  INPUT VALIDATION", "Test Controls",
                           "Toggle the switch and drag the slider to confirm the ClickGUI receives input.");
 
-    const float gap = 12.0f;
+    const float gap = Px(12.0f);
     const float cardW = (width - gap) * 0.5f;
-    const float cardH = 168.0f;
-    const float cardsY = y + 96.0f;
+    const float cardH = Px(168.0f);
+    const float cardsY = y + Px(96.0f);
 
     // ---- Test Toggle card ---------------------------------------------------
     const ImVec2 toggleMin(x, cardsY);
@@ -808,11 +831,11 @@ void DrawPerformanceTab() {
     ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.13f, 0.13f, 0.16f, 0.78f));
     ImGui::PushStyleColor(ImGuiCol_SliderGrab, kCrimson);
     ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(1.00f, 0.40f, 0.40f, 1.00f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, Px(8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, Px2(10.0f, 6.0f));
     const float sliderH = ImGui::GetFrameHeight();
-    ImGui::SetCursorScreenPos(ImVec2(opacityMin.x + 14.0f, opacityMin.y + cardH - 14.0f - sliderH));
-    ImGui::SetNextItemWidth(cardW - 28.0f);
+    ImGui::SetCursorScreenPos(ImVec2(opacityMin.x + Px(14.0f), opacityMin.y + cardH - Px(14.0f) - sliderH));
+    ImGui::SetNextItemWidth(cardW - Px(28.0f));
     ImGui::SliderFloat("##glass_opacity", &g_GlassOpacity, 0.25f, 0.80f, "%.2f");
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(5);
@@ -831,11 +854,11 @@ void DrawHudTab() {
     DrawEyebrowAndHeading(origin, "HUD  /  ON-SCREEN DISPLAY", "HUD Modules",
                           "Only active in a world or server. Open with L and drag widgets anywhere.");
 
-    const float gap = 12.0f;
+    const float gap = Px(12.0f);
     const float cardW = (width - gap) * 0.5f;
-    const float cardH = 168.0f;
-    const float rowGap = 12.0f;
-    const float cardsY = y + 96.0f;
+    const float cardH = Px(168.0f);
+    const float rowGap = Px(12.0f);
+    const float cardsY = y + Px(96.0f);
     const float secondRowY = cardsY + cardH + rowGap;
     const ImVec4 worldOnlyColor(0.96f, 0.72f, 0.38f, 0.92f);
     const ImVec4 disabledColor(0.95f, 0.96f, 0.98f, 0.42f);
@@ -899,20 +922,20 @@ void DrawPlaceholderTab(const char* eyebrow, const char* heading, const char* su
 
     DrawEyebrowAndHeading(origin, eyebrow, heading, subtitle);
 
-    const ImVec2 panelMin(origin.x, origin.y + 98.0f);
-    const ImVec2 panelMax(origin.x + width, origin.y + 98.0f + 150.0f);
-    dl->AddRectFilled(panelMin, panelMax, Col(ImVec4(0.04f, 0.04f, 0.05f, 0.34f)), 10.0f);
-    dl->AddRect(panelMin, panelMax, Col(kBorder, 0.85f), 10.0f, 0, 1.0f);
+    const ImVec2 panelMin(origin.x, origin.y + Px(98.0f));
+    const ImVec2 panelMax(origin.x + width, origin.y + Px(98.0f) + Px(150.0f));
+    dl->AddRectFilled(panelMin, panelMax, Col(ImVec4(0.04f, 0.04f, 0.05f, 0.34f)), Px(10.0f));
+    dl->AddRect(panelMin, panelMax, Col(kBorder, 0.85f), Px(10.0f), 0, Px(1.0f));
 
     const float centerX = (panelMin.x + panelMax.x) * 0.5f;
-    DrawLogo(dl, ImVec2(centerX, panelMin.y + 34.0f), 32.0f);
+    DrawLogo(dl, ImVec2(centerX, panelMin.y + Px(34.0f)), Px(32.0f));
 
     const char* line1 = "Module slot reserved";
     const char* line2 = "This tab is live - modules will be added here one by one.";
     const ImVec2 size1 = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, line1);
     const ImVec2 size2 = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, line2);
-    dl->AddText(body, body->FontSize, ImVec2(centerX - size1.x * 0.5f, panelMin.y + 72.0f), Col(kSilver), line1);
-    dl->AddText(body, body->FontSize, ImVec2(centerX - size2.x * 0.5f, panelMin.y + 100.0f),
+    dl->AddText(body, body->FontSize, ImVec2(centerX - size1.x * 0.5f, panelMin.y + Px(72.0f)), Col(kSilver), line1);
+    dl->AddText(body, body->FontSize, ImVec2(centerX - size2.x * 0.5f, panelMin.y + Px(100.0f)),
                 Col(ImVec4(0.95f, 0.96f, 0.98f, 0.52f)), line2);
 }
 
@@ -922,7 +945,7 @@ void DrawPlaceholderTab(const char* eyebrow, const char* heading, const char* su
 
 bool DrawClickGui() {
     ImGuiIO& io = ImGui::GetIO();
-    const ImVec2 winSize(640.0f, 648.0f);
+    const ImVec2 winSize = Px2(640.0f, 648.0f);
 
     // Apply header dragging at the start of the frame (before Begin) so the
     // window background, clip rect and contents always agree with its position.
@@ -954,63 +977,69 @@ bool DrawClickGui() {
         ImFont* body = BodyFont();
         ImFont* title = TitleFont();
 
-        const float pad = 18.0f;
-        const float headerH = 60.0f;
-        const float tabGap = 8.0f;
-        const float tabH = 36.0f;
-        const float tabsY = headerH + 4.0f;
-        const float cardY = tabsY + tabH + 12.0f;
+        const float pad = Px(18.0f);
+        const float headerH = Px(60.0f);
+        const float tabGap = Px(8.0f);
+        const float tabH = Px(36.0f);
+        const float tabsY = headerH + Px(4.0f);
+        const float cardY = tabsY + tabH + Px(12.0f);
         const float cardX = pad;
         const float cardW = winSize.x - pad * 2.0f;
-        const float cardH = winSize.y - cardY - 40.0f;
+        const float cardH = winSize.y - cardY - Px(40.0f);
 
         // ---- Glass body + crisp 1px paper-white border ----------------------
         // NoBackground is set on the window so every pixel here uses the exact
         // Aetherium palette and the opacity slider takes effect immediately.
         const float glassAlpha = std::clamp(g_GlassOpacity, 0.05f, 1.0f);
         const ImVec2 winMax = Add(wp, winSize);
-        dl->AddRectFilled(wp, winMax, Col(ImVec4(kObsidian.x, kObsidian.y, kObsidian.z, glassAlpha)), 12.0f);
-        dl->AddRectFilled(Add(wp, ImVec2(1.0f, 1.0f)), Sub(winMax, ImVec2(1.0f, 1.0f)), IM_COL32(255, 255, 255, 5), 11.0f);
-        dl->AddRect(wp, winMax, Col(kBorder), 12.0f, 0, 1.0f);
-        dl->AddLine(Add(wp, ImVec2(18.0f, 1.0f)), Add(wp, ImVec2(winSize.x - 18.0f, 1.0f)), IM_COL32(255, 255, 255, 22), 1.0f);
+        dl->AddRectFilled(wp, winMax, Col(ImVec4(kObsidian.x, kObsidian.y, kObsidian.z, glassAlpha)), Px(12.0f));
+        dl->AddRectFilled(Add(wp, Px2(1.0f, 1.0f)), Sub(winMax, Px2(1.0f, 1.0f)), IM_COL32(255, 255, 255, 5),
+                          Px(11.0f));
+        dl->AddRect(wp, winMax, Col(kBorder), Px(12.0f), 0, Px(1.0f));
+        dl->AddLine(Add(wp, Px2(18.0f, 1.0f)), Add(wp, ImVec2(winSize.x - Px(18.0f), Px(1.0f))),
+                    IM_COL32(255, 255, 255, 22), Px(1.0f));
 
         // ---- Header ----------------------------------------------------------
         const ImVec2 titleSize = title->CalcTextSizeA(title->FontSize, FLT_MAX, 0.0f, "AETHERIUM");
         const ImVec2 clientSize = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, "CLIENT");
-        const float headerLogoH = 30.0f;
+        const float headerLogoH = Px(30.0f);
         const float headerLogoW = headerLogoH * g_LogoAspect;
         DrawLogo(dl, ImVec2(wp.x + pad + headerLogoW * 0.5f, wp.y + headerH * 0.5f), headerLogoH);
 
-        const float titleX = wp.x + pad + headerLogoW + 10.0f;
-        dl->AddText(title, title->FontSize, ImVec2(titleX, wp.y + (headerH - titleSize.y) * 0.5f - 1.0f), Col(kSilver), "AETHERIUM");
-        dl->AddText(body, body->FontSize, ImVec2(titleX + titleSize.x + 9.0f, wp.y + (headerH - clientSize.y) * 0.5f + 1.5f),
+        const float titleX = wp.x + pad + headerLogoW + Px(10.0f);
+        dl->AddText(title, title->FontSize, ImVec2(titleX, wp.y + (headerH - titleSize.y) * 0.5f - Px(1.0f)),
+                    Col(kSilver), "AETHERIUM");
+        dl->AddText(body, body->FontSize,
+                    ImVec2(titleX + titleSize.x + Px(9.0f), wp.y + (headerH - clientSize.y) * 0.5f + Px(1.5f)),
                     Col(ImVec4(0.95f, 0.96f, 0.98f, 0.50f)), "CLIENT");
 
         const char* hintKey = "L";
         const char* hintRest = "  Toggle";
         const ImVec2 keySize = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, hintKey);
         const ImVec2 restSize = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, hintRest);
-        const ImVec2 hintSize(keySize.x + restSize.x + 24.0f, 28.0f);
-        const float closeSize = 28.0f;
+        const ImVec2 hintSize(keySize.x + restSize.x + Px(24.0f), Px(28.0f));
+        const float closeSize = Px(28.0f);
         const float closeX = wp.x + winSize.x - pad - closeSize;
         const float closeY = wp.y + (headerH - closeSize) * 0.5f;
-        const float hintX = closeX - 8.0f - hintSize.x;
+        const float hintX = closeX - Px(8.0f) - hintSize.x;
         const float hintY = wp.y + (headerH - hintSize.y) * 0.5f;
 
         // Invisible drag handle covering the empty part of the header.
-        ImGui::SetCursorScreenPos(ImVec2(wp.x + 6.0f, wp.y + 4.0f));
-        ImGui::InvisibleButton("##header_drag", ImVec2(std::max(1.0f, hintX - 8.0f - (wp.x + 6.0f)), headerH - 8.0f));
+        ImGui::SetCursorScreenPos(Add(wp, Px2(6.0f, 4.0f)));
+        ImGui::InvisibleButton("##header_drag",
+                               ImVec2(std::max(Px(1.0f), hintX - Px(8.0f) - (wp.x + Px(6.0f))), headerH - Px(8.0f)));
         if (ImGui::IsItemActivated()) {
             g_HeaderDrag = true;
         }
 
         // "L  Toggle" hint chip.
         dl->AddRectFilled(ImVec2(hintX, hintY), ImVec2(hintX + hintSize.x, hintY + hintSize.y),
-                          Col(ImVec4(kCard.x, kCard.y, kCard.z, 0.60f)), 8.0f);
-        dl->AddRect(ImVec2(hintX, hintY), ImVec2(hintX + hintSize.x, hintY + hintSize.y), Col(kBorder), 8.0f, 0, 1.0f);
+                          Col(ImVec4(kCard.x, kCard.y, kCard.z, 0.60f)), Px(8.0f));
+        dl->AddRect(ImVec2(hintX, hintY), ImVec2(hintX + hintSize.x, hintY + hintSize.y), Col(kBorder), Px(8.0f), 0,
+                    Px(1.0f));
         const float hintTextY = hintY + (hintSize.y - keySize.y) * 0.5f;
-        dl->AddText(body, body->FontSize, ImVec2(hintX + 12.0f, hintTextY), Col(kCrimson), hintKey);
-        dl->AddText(body, body->FontSize, ImVec2(hintX + 12.0f + keySize.x, hintTextY),
+        dl->AddText(body, body->FontSize, ImVec2(hintX + Px(12.0f), hintTextY), Col(kCrimson), hintKey);
+        dl->AddText(body, body->FontSize, ImVec2(hintX + Px(12.0f) + keySize.x, hintTextY),
                     Col(ImVec4(0.95f, 0.96f, 0.98f, 0.74f)), hintRest);
 
         // Close button.
@@ -1022,17 +1051,20 @@ bool DrawClickGui() {
         const ImVec2 closeMax(closeX + closeSize, closeY + closeSize);
         const ImU32 closeFill = (closeHovered || closeHeld) ? Col(kCrimson, closeHeld ? 1.0f : 0.86f)
                                                             : Col(ImVec4(kCard.x, kCard.y, kCard.z, 0.60f));
-        dl->AddRectFilled(closeMin, closeMax, closeFill, 8.0f);
-        dl->AddRect(closeMin, closeMax, closeHovered ? Col(ImVec4(1.0f, 0.52f, 0.52f, 0.55f)) : Col(kBorder), 8.0f, 0, 1.0f);
+        dl->AddRectFilled(closeMin, closeMax, closeFill, Px(8.0f));
+        dl->AddRect(closeMin, closeMax, closeHovered ? Col(ImVec4(1.0f, 0.52f, 0.52f, 0.55f)) : Col(kBorder),
+                    Px(8.0f), 0, Px(1.0f));
         const ImU32 xColor = closeHovered ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.74f));
-        dl->AddLine(Add(closeMin, ImVec2(9.5f, 9.5f)), Sub(closeMax, ImVec2(9.5f, 9.5f)), xColor, 1.6f);
-        dl->AddLine(ImVec2(closeMax.x - 9.5f, closeMin.y + 9.5f), ImVec2(closeMin.x + 9.5f, closeMax.y - 9.5f), xColor, 1.6f);
+        dl->AddLine(Add(closeMin, Px2(9.5f, 9.5f)), Sub(closeMax, Px2(9.5f, 9.5f)), xColor, Px(1.6f));
+        dl->AddLine(ImVec2(closeMax.x - Px(9.5f), closeMin.y + Px(9.5f)),
+                    ImVec2(closeMin.x + Px(9.5f), closeMax.y - Px(9.5f)), xColor, Px(1.6f));
         if (closeClicked) {
             wantClose = true;
         }
 
         // Thin divider below the header.
-        dl->AddLine(ImVec2(wp.x + pad, wp.y + headerH), ImVec2(wp.x + winSize.x - pad, wp.y + headerH), Col(kBorder), 1.0f);
+        dl->AddLine(ImVec2(wp.x + pad, wp.y + headerH), ImVec2(wp.x + winSize.x - pad, wp.y + headerH),
+                    Col(kBorder), Px(1.0f));
 
         // ---- Category tabs ---------------------------------------------------
         const float tabsX = wp.x + pad;
@@ -1047,8 +1079,8 @@ bool DrawClickGui() {
         // ---- Frosted content card --------------------------------------------
         ImGui::SetCursorScreenPos(ImVec2(wp.x + cardX, wp.y + cardY));
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kCard);
-        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 18.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, Px(10.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Px2(18.0f, 18.0f));
         if (ImGui::BeginChild("##content_card", ImVec2(cardW, cardH), ImGuiChildFlags_Borders,
                               ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
@@ -1074,13 +1106,14 @@ bool DrawClickGui() {
         ImGui::PopStyleColor();
 
         // ---- Footer ----------------------------------------------------------
-        const float footerY = wp.y + cardY + cardH + 9.0f;
+        const float footerY = wp.y + cardY + cardH + Px(9.0f);
         const ImVec4 footerCol(0.95f, 0.96f, 0.98f, 0.40f);
         dl->AddText(body, body->FontSize, ImVec2(wp.x + pad, footerY), Col(footerCol),
                     "Aetherium Client  |  Native DirectX 12  |  v0.1.0");
         const char* closeHint = "Press L to close";
         const ImVec2 closeHintSize = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, closeHint);
-        dl->AddText(body, body->FontSize, ImVec2(wp.x + winSize.x - pad - closeHintSize.x, footerY), Col(footerCol), closeHint);
+        dl->AddText(body, body->FontSize, ImVec2(wp.x + winSize.x - pad - closeHintSize.x, footerY), Col(footerCol),
+                    closeHint);
     }
     ImGui::End();
     return wantClose;
@@ -1088,19 +1121,34 @@ bool DrawClickGui() {
 
 } // namespace
 
+void SetUiScale(float scale) {
+    scale = std::clamp(scale, 0.75f, 3.0f);
+    if (std::fabs(scale - g_UiScale) > 0.001f && g_WindowPosInitialized) {
+        const ImVec2 oldSize = Px2(640.0f, 648.0f);
+        const ImVec2 oldCenter(g_WindowPos.x + oldSize.x * 0.5f, g_WindowPos.y + oldSize.y * 0.5f);
+        g_UiScale = scale;
+        const ImVec2 newSize = Px2(640.0f, 648.0f);
+        g_WindowPos = ImVec2(oldCenter.x - newSize.x * 0.5f, oldCenter.y - newSize.y * 0.5f);
+    } else {
+        g_UiScale = scale;
+    }
+}
+
+float GetUiScale() { return g_UiScale; }
+
 void LoadFonts() {
     ImFontAtlas* atlas = ImGui::GetIO().Fonts;
 
     ImFont* body = TryLoadFont("C:\\Windows\\Fonts\\segoeui.ttf", 17.0f);
     if (body == nullptr) {
-        body = atlas->AddFontDefault();
+        body = AddScaledDefaultFont(atlas);
     }
     ImFont* title = TryLoadFont("C:\\Windows\\Fonts\\seguisb.ttf", 21.0f);
     if (title == nullptr) {
         title = TryLoadFont("C:\\Windows\\Fonts\\segoeui.ttf", 21.0f);
     }
     if (title == nullptr) {
-        title = atlas->AddFontDefault();
+        title = AddScaledDefaultFont(atlas);
     }
     ImFont* value = TryLoadFont("C:\\Windows\\Fonts\\seguisb.ttf", 38.0f);
     if (value == nullptr) {
@@ -1114,20 +1162,42 @@ void LoadFonts() {
     g_ValueFont = value != nullptr ? value : g_TitleFont;
 }
 
+void ReloadFonts() {
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.Fonts == nullptr) {
+        return;
+    }
+    io.Fonts->Clear();
+    LoadFonts();
+    io.Fonts->SetTexID(0);
+}
+
 void SetLogoTexture(std::uint64_t textureId, float aspect) {
     g_LogoTexture = static_cast<ImTextureID>(textureId);
     g_LogoAspect = aspect > 0.0f ? aspect : (4.0f / 3.0f);
 }
 
-void SetArmourHudState(const bool present[4], const float durability[4]) {
+void SetArmourHudState(const ArmourHudSlot slots[4]) {
     for (int i = 0; i < 4; ++i) {
-        g_ArmourPresent[i] = present != nullptr && present[i];
-        g_ArmourDurability[i] = durability != nullptr ? std::clamp(durability[i], 0.0f, 1.0f) : 0.0f;
+        if (slots == nullptr) {
+            g_ArmourSlots[i] = ArmourHudSlot{};
+            continue;
+        }
+        ArmourHudSlot slot = slots[i];
+        slot.remaining = std::max(0, slot.remaining);
+        slot.maxDurability = std::max(0, slot.maxDurability);
+        if (slot.present && slot.maxDurability > 0) {
+            slot.remaining = std::min(slot.remaining, slot.maxDurability);
+        } else {
+            slot = ArmourHudSlot{};
+        }
+        g_ArmourSlots[i] = slot;
     }
 }
 
 void ApplyTheme() {
     ImGuiStyle& style = ImGui::GetStyle();
+    style = ImGuiStyle();
 
     style.WindowRounding = 12.0f;
     style.ChildRounding = 10.0f;
@@ -1149,6 +1219,7 @@ void ApplyTheme() {
     style.AntiAliasedLinesUseTex = true;
     style.AntiAliasedFill = true;
     style.WindowTitleAlign = ImVec2(0.0f, 0.5f);
+    style.ScaleAllSizes(g_UiScale);
 
     ImVec4* colors = style.Colors;
     colors[ImGuiCol_Text] = kSilver;

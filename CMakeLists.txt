@@ -82,8 +82,12 @@ add_library(Aetherium SHARED
     src/input_hooks.cpp
     src/ui.cpp
     src/logo_data.cpp
+    src/mc/sdk.cpp
+    src/mc/module.cpp
+    src/mc/bedrock.cpp
 )
 
+target_include_directories(Aetherium PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(Aetherium PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_compile_options(Aetherium PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8 /EHsc /MP>
@@ -94,6 +98,7 @@ target_compile_options(Aetherium PRIVATE
 target_link_libraries(Aetherium PRIVATE
     aetherium_imgui
     minhook
+    version
     d3d12
     dxgi
     d3dcompiler

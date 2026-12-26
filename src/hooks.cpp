@@ -3,6 +3,7 @@
 #include "common.h"
 #include "input_hooks.h"
 #include "log.h"
+#include "mc/bedrock.h"
 #include "overlay.h"
 
 #include <MinHook.h>
@@ -308,6 +309,11 @@ bool Install() {
         // Failure to hook one of these is non-fatal: message swallowing in
         // input.cpp still blocks input delivered through the window procedure.
         input::InstallInputHooks();
+
+        // Queue Bedrock game hooks (ScreenView::setupAndRender /
+        // ClientInstance::update) before enabling all hooks so the live
+        // ClientInstance can be captured for the SDK/Armour HUD reads.
+        mc::InstallGameHooks();
 
         status = MH_EnableHook(MH_ALL_HOOKS);
         if (status != MH_OK) {

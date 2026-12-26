@@ -4,6 +4,8 @@
 #include "input.h"
 #include "log.h"
 #include "logo_data.h"
+#include "mc/bedrock.h"
+#include "mc/module.h"
 #include "ui.h"
 
 #include "imgui.h"
@@ -14,6 +16,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -98,6 +101,53 @@ void SafeRelease(T*& resource) {
         resource->Release();
         resource = nullptr;
     }
+}
+
+// Reads the actual created back-buffer size (DXGI may resolve 0x0 at creation).
+bool GetBackBufferSize(UINT& width, UINT& height) {
+    if (g_Ov.backBuffers != nullptr && g_Ov.bufferCount > 0 && g_Ov.backBuffers[0] != nullptr) {
+        const D3D12_RESOURCE_DESC desc = g_Ov.backBuffers[0]->GetDesc();
+        if (desc.Width > 0 && desc.Height > 0) {
+            width = static_cast<UINT>(desc.Width);
+            height = desc.Height;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Resolution/DPI-aware UI scale: 1.0 is the 1080p base layout. Higher
+// resolutions and high-DPI displays get proportionally larger UI and fonts
+// rasterized at the scaled pixel size (crisper text, no blurry upscaling).
+float ComputeUiScale(UINT width, UINT height, HWND hwnd) {
+    if (width == 0 || height == 0) {
+        if (hwnd != nullptr) {
+            RECT rc = {};
+            if (GetClientRect(hwnd, &rc)) {
+                width = static_cast<UINT>(std::max<LONG>(0, rc.right - rc.left));
+                height = static_cast<UINT>(std::max<LONG>(0, rc.bottom - rc.top));
+            }
+        }
+    }
+    if (width == 0 || height == 0) {
+        width = 1920;
+        height = 1080;
+    }
+    const float resolutionScale =
+        std::min(static_cast<float>(width) / 1920.0f, static_cast<float>(height) / 1080.0f);
+    float dpiScale = 1.0f;
+    if (hwnd != nullptr) {
+        const UINT dpi = GetDpiForWindow(hwnd);
+        if (dpi >= 72 && dpi <= 480) {
+            dpiScale = static_cast<float>(dpi) / 96.0f;
+        }
+    }
+    // Never let the ClickGUI exceed the client area at very high DPI scalings.
+    const float maxWidthScale = static_cast<float>(width) / 672.0f;
+    const float maxHeightScale = static_cast<float>(height) / 680.0f;
+    const float fitScale = std::max(0.75f, std::min(maxWidthScale, maxHeightScale));
+    const float scale = std::min(std::max(resolutionScale, dpiScale), fitScale);
+    return std::clamp(scale, 0.75f, 3.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -637,6 +687,18 @@ bool InitializeOverlay(IDXGISwapChain* pSwapChain) {
         return false;
     }
 
+    UINT uiWidth = swapDesc.Width;
+    UINT uiHeight = swapDesc.Height;
+    UINT backBufferWidth = 0;
+    UINT backBufferHeight = 0;
+    if (GetBackBufferSize(backBufferWidth, backBufferHeight)) {
+        uiWidth = backBufferWidth;
+        uiHeight = backBufferHeight;
+    }
+    const float uiScale = ComputeUiScale(uiWidth, uiHeight, hwnd);
+    ui::SetUiScale(uiScale);
+    Log("UI scale: %.2f (backbuffer %ux%u)", uiScale, uiWidth, uiHeight);
+
     if (!InitImGuiBackends()) {
         Log("Dear ImGui backend initialization failed");
         return false;
@@ -766,6 +828,24 @@ bool RebindSwapChain(IDXGISwapChain3* newSwapChain3) {
         ok = false;
     }
 
+    bool scaleChanged = false;
+    if (ok) {
+        UINT uiWidth = desc.Width;
+        UINT uiHeight = desc.Height;
+        UINT backBufferWidth = 0;
+        UINT backBufferHeight = 0;
+        if (GetBackBufferSize(backBufferWidth, backBufferHeight)) {
+            uiWidth = backBufferWidth;
+            uiHeight = backBufferHeight;
+        }
+        const float newScale = ComputeUiScale(uiWidth, uiHeight, g_Ov.hwnd);
+        if (std::fabs(newScale - ui::GetUiScale()) > 0.001f) {
+            ui::SetUiScale(newScale);
+            scaleChanged = true;
+            Log("Rebind: UI scale -> %.2f (backbuffer %ux%u)", newScale, uiWidth, uiHeight);
+        }
+    }
+
     if (ok && !g_Ov.imguiContext) {
         if (!InitImGuiBackends()) {
             Log("Rebind: ImGui backend initialization failed on the new swap chain");
@@ -780,9 +860,13 @@ bool RebindSwapChain(IDXGISwapChain3* newSwapChain3) {
                 g_Ov.imguiWin32 = true;
             }
         }
-        if (ok && g_Ov.imguiDx12 && (g_Ov.rtvFormat != oldFormat || !sameDevice)) {
+        if (ok && g_Ov.imguiDx12 && (g_Ov.rtvFormat != oldFormat || !sameDevice || scaleChanged)) {
             ImGui_ImplDX12_Shutdown();
             g_Ov.imguiDx12 = false;
+        }
+        if (ok && scaleChanged) {
+            ui::ReloadFonts();
+            ui::ApplyTheme();
         }
         if (ok && !g_Ov.imguiDx12 && !InitDx12Backend()) {
             Log("Rebind: ImGui_ImplDX12_Init failed on the new swap chain");
@@ -904,7 +988,46 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
     input::PollImGuiMouse(); // authoritative mouse state while the ClickGUI is open
+
+    // Future Minecraft Bedrock modules (registered with mc::ModuleManager)
+    // receive per-frame lifecycle callbacks on the render thread.
+    mc::ModuleManager::Get().TickAll();
+
     ImGui::NewFrame();
+    mc::ModuleManager::Get().RenderAll();
+
+    // ---- Bedrock Armour HUD data (10 Hz, fault-protected reads) --------------
+    // Reads the local player's worn armour and durability from the game. The
+    // HUD only draws while in a world, so skip polling elsewhere and clear the
+    // cached slots; absent slots then render as dim "--" rows.
+    ui::ArmourHudSlot armourSlots[4] = {};
+    {
+        static ULONGLONG lastArmourPollMs = 0;
+        static ui::ArmourHudSlot cachedArmour[4] = {};
+        if (input::IsInWorld()) {
+            const ULONGLONG nowMs = GetTickCount64();
+            if (lastArmourPollMs == 0 || nowMs - lastArmourPollMs >= 100) {
+                lastArmourPollMs = nowMs;
+                mc::ArmourState state;
+                mc::ReadArmourState(state);
+                for (int i = 0; i < 4; ++i) {
+                    cachedArmour[i].present = state.slots[i].present;
+                    cachedArmour[i].enchanted = state.slots[i].enchanted;
+                    cachedArmour[i].remaining = state.slots[i].remaining;
+                    cachedArmour[i].maxDurability = state.slots[i].maxDurability;
+                }
+            }
+            for (int i = 0; i < 4; ++i) {
+                armourSlots[i] = cachedArmour[i];
+            }
+        } else {
+            lastArmourPollMs = 0;
+            for (int i = 0; i < 4; ++i) {
+                cachedArmour[i] = ui::ArmourHudSlot{};
+            }
+        }
+    }
+    ui::SetArmourHudState(armourSlots);
 
     const bool menuOpen = g_MenuOpen.load(std::memory_order_relaxed);
     const bool closeRequested = ui::DrawFrame(menuOpen, g_InjectTickMs.load(std::memory_order_relaxed), kBadgeDurationMs);
@@ -1031,16 +1154,41 @@ HRESULT ResizeTrackedSwapChain(const char* apiName, IDXGISwapChain* pSwapChain, 
         return hr;
     }
 
-    // 4. A format change invalidates the backend's RTV-format-specific pipeline
-    //    state, so rebuild the DX12 backend against the new format.
-    if (g_Ov.initialized && g_Ov.imguiDx12 && g_Ov.rtvFormat != oldFormat) {
-        Log("Back-buffer format changed (%d -> %d); rebuilding ImGui DX12 backend",
-            static_cast<int>(oldFormat), static_cast<int>(g_Ov.rtvFormat));
+    // 4. Refresh the resolution/DPI-aware UI scale for the new back buffer.
+    bool scaleChanged = false;
+    if (g_Ov.initialized) {
+        UINT backBufferWidth = 0;
+        UINT backBufferHeight = 0;
+        if (GetBackBufferSize(backBufferWidth, backBufferHeight)) {
+            const float newScale = ComputeUiScale(backBufferWidth, backBufferHeight, g_Ov.hwnd);
+            if (std::fabs(newScale - ui::GetUiScale()) > 0.001f) {
+                ui::SetUiScale(newScale);
+                scaleChanged = true;
+                Log("%s: UI scale -> %.2f (backbuffer %ux%u)", apiName, newScale, backBufferWidth,
+                    backBufferHeight);
+            }
+        }
+    }
+
+    // 5. A format change invalidates the backend's RTV-format-specific pipeline
+    //    state, and a scale change requires a freshly rasterized font atlas;
+    //    rebuild the DX12 backend in either case.
+    const bool formatChanged = g_Ov.rtvFormat != oldFormat;
+    const bool rebuildBackend = g_Ov.initialized && g_Ov.imguiDx12 && (formatChanged || scaleChanged);
+    if (rebuildBackend) {
+        if (formatChanged) {
+            Log("Back-buffer format changed (%d -> %d); rebuilding ImGui DX12 backend",
+                static_cast<int>(oldFormat), static_cast<int>(g_Ov.rtvFormat));
+        }
         ImGui_ImplDX12_Shutdown();
         g_Ov.imguiDx12 = false;
-        if (!InitDx12Backend()) {
-            Log("Failed to rebuild ImGui DX12 backend after format change");
-        }
+    }
+    if (g_Ov.initialized && scaleChanged) {
+        ui::ReloadFonts();
+        ui::ApplyTheme();
+    }
+    if (rebuildBackend && !InitDx12Backend()) {
+        Log("Failed to rebuild ImGui DX12 backend after resize");
     }
 
     // The first frame after a resize must always render.
