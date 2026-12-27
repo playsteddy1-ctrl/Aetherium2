@@ -241,8 +241,19 @@ bool InitModuleInfo() {
     g_Module.name = WideToUtf8(modulePath);
     ReadFileVersion(modulePath, g_Module);
 
-    const IMAGE_SECTION_HEADER* sections =
-        IMAGE_FIRST_SECTION(&nt);
+    // IMAGE_FIRST_SECTION(&nt) would index off the stack-local copy of the NT
+    // headers instead of the mapped image, so read the section table directly
+    // from module memory.
+    const std::uintptr_t sectionTableAddress =
+        ntAddress + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + nt.FileHeader.SizeOfOptionalHeader;
+    std::vector<IMAGE_SECTION_HEADER> sections(nt.FileHeader.NumberOfSections);
+    if (sections.empty() ||
+        !SafeReadBytes(reinterpret_cast<const void*>(sectionTableAddress), sections.data(),
+                       sections.size() * sizeof(IMAGE_SECTION_HEADER))) {
+        Log("MC: failed to read section table at %p (%u sections)",
+            reinterpret_cast<void*>(sectionTableAddress), nt.FileHeader.NumberOfSections);
+        return false;
+    }
     for (WORD i = 0; i < nt.FileHeader.NumberOfSections; ++i) {
         const IMAGE_SECTION_HEADER& section = sections[i];
         if (section.Misc.VirtualSize == 0) {

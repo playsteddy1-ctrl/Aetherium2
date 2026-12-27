@@ -20,10 +20,21 @@ constexpr std::uint32_t kActorEquipmentComponentHash = 0xB06141A9u;
 constexpr std::size_t kActorEquipmentComponentSize = 0x10; // handContainer + armorContainer
 constexpr std::size_t kItemStackMinSize = 0x80;
 
+// Verified Minecraft Bedrock 1.26.71 build constants.
+constexpr std::uintptr_t kClientInstanceVtableRva2671 = 0x105DB3E0ULL;
+constexpr std::uintptr_t kDurabilityGlobalRva2671 = 0x13923608ULL;
+constexpr std::uintptr_t kDurabilityStringRva2671 = 0x1080DCDEULL;
+constexpr std::uint64_t kDurabilityHash2671 = 0xAF6188C968455991ULL;
+constexpr std::uint64_t kDurabilityLength2671 = 0x14ULL;
+constexpr const char* kDurabilityText2671 = "minecraft:durability";
+constexpr std::size_t kDurabilityTextSize2671 = 0x14; // 20 chars, no terminator
+constexpr int kModernPlayerSlots[] = { 19, 22 };
+
 // Bedrock 26.x ClientInstance / GuiData layout (cross-checked against the
 // 1.26.60 Windows layout and the 1.21.13x fallback table).
 constexpr std::int32_t kFallbackGuiDataOffsets[] = {
-    0x668, // 1.26.x (also Sunstead 26.60)
+    0x658, // 1.26.x current (also BedrockTools mGuiData)
+    0x668, // 1.26.60 (Sunstead)
     0x648, // 1.21.130+
     0x578, // 1.21.12x
     0x5B8, // 1.21.11x
@@ -40,6 +51,15 @@ struct GuiDataNop {
     void* object;
 };
 
+// Bedrock 1.26.71 HashedString layout (0x20 bytes).
+struct HashedString26 {
+    std::uint64_t hash = 0;
+    const char* text = nullptr;
+    std::uint64_t length = 0;
+    std::uint64_t reserved = 0;
+};
+static_assert(sizeof(HashedString26) == 0x20);
+
 using ScreenViewSetupAndRenderFn = void(__fastcall*)(void*, void*);
 using ClientInstanceUpdateFn = void(__fastcall*)(void*, bool);
 using AssureFn = void*(__fastcall*)(void*, std::uint32_t);
@@ -49,6 +69,7 @@ using GetGuiDataFn = void(__fastcall*)(void*, GuiDataNop*);
 using StackU16Fn = std::uint16_t(__fastcall*)(void*);
 using StackBoolFn = bool(__fastcall*)(void*);
 using ItemIntFn = int(__fastcall*)(void*);
+using ItemComponentFn = void*(__fastcall*)(void*, const HashedString26*);
 
 ScreenViewSetupAndRenderFn oSetupAndRender = nullptr;
 ClientInstanceUpdateFn oClientInstanceUpdate = nullptr;
@@ -57,6 +78,8 @@ std::atomic<void*> g_ClientInstance{nullptr};
 std::atomic<bool> g_SignaturesAttempted{false};
 std::atomic<bool> g_CaptureLogged{false};
 std::atomic<bool> g_StatusLogged{false};
+std::atomic<bool> g_ScreenViewHookLogged{false};
+std::atomic<bool> g_RejectedCandidateLogged{false};
 
 std::mutex g_SigMutex;
 std::uintptr_t g_TextStart = 0;
@@ -68,6 +91,8 @@ std::uintptr_t g_DamageValue26 = 0;
 std::uintptr_t g_DamageValueLegacy = 0;
 std::uintptr_t g_MaxDamageFn = 0;
 std::uintptr_t g_IsEnchantedFn = 0;
+HashedString26 g_Durability26{};
+bool g_Durability26Valid = false;
 std::int32_t g_GuiDataOffset = 0x668;
 int g_GetItemVtableIndex = 7;
 
@@ -107,6 +132,23 @@ bool IsMinecraftProcess() {
 }
 
 // ---------------------------------------------------------------------------
+// Version helpers
+// ---------------------------------------------------------------------------
+
+bool IsModern26(const ModuleInfo& info) {
+    if (info.versionValid) {
+        return info.versionParts[1] >= 26;
+    }
+    // Fall back to the 26.x-only damage-value signature when the file version
+    // resource could not be read (for example under some Wine/GPTK wrappers).
+    return g_DamageValue26 != 0;
+}
+
+bool IsVersion2671(const ModuleInfo& info) {
+    return info.versionValid && info.versionParts[1] == 26 && info.versionParts[2] == 71;
+}
+
+// ---------------------------------------------------------------------------
 // Pointer / layout validation
 // ---------------------------------------------------------------------------
 
@@ -129,12 +171,31 @@ bool LooksLikeClientInstance(void* client) {
     if (vtable == nullptr || !IsReadableMemory(vtable, sizeof(void*) * 31)) {
         return false;
     }
+    const ModuleInfo& info = GetModuleInfo();
+    if (info.base != 0 &&
+        reinterpret_cast<std::uintptr_t>(vtable) == info.base + kClientInstanceVtableRva2671) {
+        return true;
+    }
+    if (IsVersion2671(info)) {
+        return false;
+    }
+    // Other builds fall back to shape checks rather than assuming the 1.26.71 RVA.
     void* getLocalPlayer = SafeReadPointer(&vtable[30]);
-    return LooksLikeGameCode(getLocalPlayer);
+    if (!LooksLikeGameCode(getLocalPlayer)) {
+        return false;
+    }
+    void* slot2 = SafeReadPointer(&vtable[2]);
+    void* slot3 = SafeReadPointer(&vtable[3]);
+    return LooksLikeGameCode(slot2) && LooksLikeGameCode(slot3);
 }
 
 bool LooksLikeActor(void* actor) {
     if (actor == nullptr || !IsReadableMemory(actor, 0x20)) {
+        return false;
+    }
+    void** vtable = static_cast<void**>(SafeReadPointer(actor));
+    if (vtable == nullptr || !IsReadableMemory(vtable, sizeof(void*) * 2) ||
+        !LooksLikeGameCode(SafeReadPointer(&vtable[0]))) {
         return false;
     }
     void* registry = SafeReadPointer(static_cast<unsigned char*>(actor) + 0x10);
@@ -300,6 +361,30 @@ bool SehCallItemInt(void* fn, void* self, int* out) {
 #endif
 }
 
+bool SehCallItemComponent(void* fn, void* self, const HashedString26* name, void** out) {
+    if (out != nullptr) {
+        *out = nullptr;
+    }
+#if defined(_MSC_VER)
+    __try {
+        if (out != nullptr) {
+            *out = reinterpret_cast<ItemComponentFn>(fn)(self, name);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out != nullptr) {
+            *out = nullptr;
+        }
+        return false;
+    }
+#else
+    if (out != nullptr) {
+        *out = reinterpret_cast<ItemComponentFn>(fn)(self, name);
+    }
+    return true;
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // Game hooks
 // ---------------------------------------------------------------------------
@@ -314,13 +399,29 @@ void CaptureClientInstance(void* candidate) {
     }
 }
 
-void __fastcall Hook_ScreenViewSetupAndRender(void* view, void* mcuirc) {
-    if (mcuirc != nullptr) {
-        void* candidate = SafeReadPointer(static_cast<unsigned char*>(mcuirc) + 0x8);
+void __fastcall Hook_ScreenViewSetupAndRender(void* view, void* screenView) {
+    if (screenView != nullptr) {
+        void* candidate = SafeReadPointer(static_cast<unsigned char*>(screenView) + 0x8);
+        if (!g_ScreenViewHookLogged.exchange(true, std::memory_order_acq_rel)) {
+            const ModuleInfo& info = GetModuleInfo();
+            void** candidateVtable =
+                candidate != nullptr ? static_cast<void**>(SafeReadPointer(candidate)) : nullptr;
+            const void* expected = info.base != 0
+                                       ? reinterpret_cast<void*>(info.base + kClientInstanceVtableRva2671)
+                                       : nullptr;
+            Log("MC: ScreenView::setupAndRender hooked (screenView=%p candidate=%p vtable=%p expected26.71=%p)",
+                screenView, candidate, static_cast<void*>(candidateVtable), expected);
+        }
+        if (candidate != nullptr && !LooksLikeClientInstance(candidate) &&
+            !g_RejectedCandidateLogged.exchange(true, std::memory_order_acq_rel)) {
+            void** candidateVtable = static_cast<void**>(SafeReadPointer(candidate));
+            Log("MC: ScreenView ClientInstance candidate rejected (candidate=%p vtable=%p)", candidate,
+                static_cast<void*>(candidateVtable));
+        }
         CaptureClientInstance(candidate);
     }
     if (oSetupAndRender != nullptr) {
-        oSetupAndRender(view, mcuirc);
+        oSetupAndRender(view, screenView);
     }
 }
 
@@ -391,12 +492,12 @@ void* ResolveClientInstanceUpdateTarget() {
 
 std::int32_t GuiDataOffsetForVersion(const ModuleInfo& info) {
     if (!info.versionValid) {
-        return 0x668;
+        return 0x658;
     }
     const int minor = info.versionParts[1];
     const int build = info.versionParts[2];
     if (minor >= 26) {
-        return 0x668;
+        return 0x658;
     }
     if (minor == 21) {
         if (build >= 130) return 0x648;
@@ -474,37 +575,84 @@ void EnsureSignatures() {
         g_DamageValue26 = reinterpret_cast<std::uintptr_t>(damage26);
     }
 
-    static const char* const kDamageValueLegacyPatterns[] = {
-        "40 53 48 83 EC ? 48 8B 51 ? 33 DB",
-        "48 83 EC 38 48 8B 41 08 48 85 C0",
-    };
-    void* damageLegacy =
-        FindUniquePattern("ItemStack::getDamageValue (legacy)", kDamageValueLegacyPatterns,
-                          sizeof(kDamageValueLegacyPatterns) / sizeof(kDamageValueLegacyPatterns[0]));
-    if (damageLegacy != nullptr && LooksLikeGameCode(damageLegacy)) {
-        g_DamageValueLegacy = reinterpret_cast<std::uintptr_t>(damageLegacy);
+    if (g_DamageValue26 == 0) {
+        static const char* const kDamageValueLegacyPatterns[] = {
+            "40 53 48 83 EC ? 48 8B 51 ? 33 DB",
+            "48 83 EC 38 48 8B 41 08 48 85 C0",
+        };
+        void* damageLegacy =
+            FindUniquePattern("ItemStack::getDamageValue (legacy)", kDamageValueLegacyPatterns,
+                              sizeof(kDamageValueLegacyPatterns) / sizeof(kDamageValueLegacyPatterns[0]));
+        if (damageLegacy != nullptr && LooksLikeGameCode(damageLegacy)) {
+            g_DamageValueLegacy = reinterpret_cast<std::uintptr_t>(damageLegacy);
+        }
     }
 
-    static const char* const kMaxDamagePatterns[] = {
-        "48 83 EC ? 48 8B 51 ? 33 C0 48 85 D2 74 ? 48 39 02 0F 95 C1",
-        "48 8B 41 08 48 85 C0 74 19",
-    };
-    void* maxDamage =
-        FindUniquePattern("ItemStack::getMaxDamage", kMaxDamagePatterns,
-                          sizeof(kMaxDamagePatterns) / sizeof(kMaxDamagePatterns[0]));
-    if (maxDamage != nullptr && LooksLikeGameCode(maxDamage)) {
-        g_MaxDamageFn = reinterpret_cast<std::uintptr_t>(maxDamage);
-    }
+    if (IsModern26(info)) {
+        // 26.71 reads max durability through Item::vtable[0xc0] with the
+        // "minecraft:durability" HashedString; the component's +0x10 dword is
+        // the max durability. Read the static HashedString from the mapped
+        // image (the loader relocates its text pointer), falling back to a
+        // locally constructed copy pointing at the same RVA.
+        if (info.base != 0) {
+            HashedString26 durability{};
+            bool valid = false;
+            if (SafeReadBytes(reinterpret_cast<const void*>(info.base + kDurabilityGlobalRva2671), &durability,
+                              sizeof(durability)) &&
+                durability.hash == kDurabilityHash2671 && durability.length == kDurabilityLength2671 &&
+                durability.text != nullptr && IsReadableMemory(durability.text, kDurabilityTextSize2671)) {
+                char text[kDurabilityTextSize2671] = {};
+                if (SafeReadBytes(durability.text, text, sizeof(text)) &&
+                    std::memcmp(text, kDurabilityText2671, sizeof(text)) == 0) {
+                    valid = true;
+                }
+            }
+            if (!valid) {
+                durability.hash = kDurabilityHash2671;
+                durability.text =
+                    reinterpret_cast<const char*>(info.base + kDurabilityStringRva2671);
+                durability.length = kDurabilityLength2671;
+                durability.reserved = 0;
+                char text[kDurabilityTextSize2671] = {};
+                if (IsReadableMemory(durability.text, kDurabilityTextSize2671) &&
+                    SafeReadBytes(durability.text, text, sizeof(text)) &&
+                    std::memcmp(text, kDurabilityText2671, sizeof(text)) == 0) {
+                    valid = true;
+                }
+            }
+            if (valid) {
+                g_Durability26 = durability;
+                g_Durability26Valid = true;
+                Log("MC: 26.x durability HashedString resolved (hash=0x%llX text=%p len=%llu)",
+                    static_cast<unsigned long long>(g_Durability26.hash), static_cast<const void*>(g_Durability26.text),
+                    static_cast<unsigned long long>(g_Durability26.length));
+            } else {
+                Log("MC: 26.x durability HashedString not resolved (base=%p)",
+                    reinterpret_cast<void*>(info.base));
+            }
+        }
+    } else {
+        static const char* const kMaxDamagePatterns[] = {
+            "48 83 EC ? 48 8B 51 ? 33 C0 48 85 D2 74 ? 48 39 02 0F 95 C1",
+            "48 8B 41 08 48 85 C0 74 19",
+        };
+        void* maxDamage =
+            FindUniquePattern("ItemStack::getMaxDamage", kMaxDamagePatterns,
+                              sizeof(kMaxDamagePatterns) / sizeof(kMaxDamagePatterns[0]));
+        if (maxDamage != nullptr && LooksLikeGameCode(maxDamage)) {
+            g_MaxDamageFn = reinterpret_cast<std::uintptr_t>(maxDamage);
+        }
 
-    static const char* const kEnchantedPatterns[] = {
-        "48 83 EC ? 48 8B 49 ? 48 85 C9 74 ? 48 83 3D",
-        "48 83 EC 38 48 8B 49 10 48 85 C9 74 4B",
-    };
-    void* enchanted =
-        FindUniquePattern("ItemStack::isEnchanted", kEnchantedPatterns,
-                          sizeof(kEnchantedPatterns) / sizeof(kEnchantedPatterns[0]));
-    if (enchanted != nullptr && LooksLikeGameCode(enchanted)) {
-        g_IsEnchantedFn = reinterpret_cast<std::uintptr_t>(enchanted);
+        static const char* const kEnchantedPatterns[] = {
+            "48 83 EC ? 48 8B 49 ? 48 85 C9 74 ? 48 83 3D",
+            "48 83 EC 38 48 8B 49 10 48 85 C9 74 4B",
+        };
+        void* enchanted =
+            FindUniquePattern("ItemStack::isEnchanted", kEnchantedPatterns,
+                              sizeof(kEnchantedPatterns) / sizeof(kEnchantedPatterns[0]));
+        if (enchanted != nullptr && LooksLikeGameCode(enchanted)) {
+            g_IsEnchantedFn = reinterpret_cast<std::uintptr_t>(enchanted);
+        }
     }
 
     // Publish release-style: concurrent callers that observe this flag have
@@ -572,23 +720,64 @@ void* ResolveClientViaPlatform() {
     return nullptr;
 }
 
+bool ReadGuiDimensions(void* guiData, int& width, int& height) {
+    width = 0;
+    height = 0;
+    if (guiData == nullptr || !IsReadableMemory(guiData, 0x60)) {
+        return false;
+    }
+    // GuiData screen sizes across 1.21/1.26 layouts: raw framebuffer size at
+    // +0x30 (older) or +0x40 (newer), scaled size at +0x50/+0x58.
+    static const std::int32_t kSizePairs[][2] = {
+        { 0x40, 0x44 },
+        { 0x30, 0x34 },
+        { 0x50, 0x54 },
+        { 0x58, 0x5C },
+    };
+    for (const auto& pair : kSizePairs) {
+        float w = 0.0f;
+        float h = 0.0f;
+        if (!SafeReadBytes(static_cast<unsigned char*>(guiData) + pair[0], &w, sizeof(w)) ||
+            !SafeReadBytes(static_cast<unsigned char*>(guiData) + pair[1], &h, sizeof(h))) {
+            continue;
+        }
+        if (std::isfinite(w) && std::isfinite(h) && w > 1.0f && h > 1.0f && w < 20000.0f && h < 20000.0f) {
+            width = static_cast<int>(w + 0.5f);
+            height = static_cast<int>(h + 0.5f);
+            return width > 0 && height > 0;
+        }
+    }
+    return false;
+}
+
 void* GetGuiData(void* client) {
     if (!LooksLikeClientInstance(client)) {
         return nullptr;
     }
-    // Primary path: ClientInstance::getGuiData() virtual (slot 216) returns a
-    // NonOwnerPointer whose third qword is the concrete GuiData object.
-    void** vtable = static_cast<void**>(SafeReadPointer(client));
-    if (vtable != nullptr && IsReadableMemory(vtable, sizeof(void*) * 217)) {
-        void* fn = SafeReadPointer(&vtable[216]);
-        if (fn != nullptr && LooksLikeGameCode(fn)) {
-            void* object = nullptr;
-            if (SehCallGetGuiData(fn, client, &object) && object != nullptr && IsReadableMemory(object, 0x40)) {
-                return object;
+    const ModuleInfo& info = GetModuleInfo();
+    const bool modern = IsModern26(info);
+    if (!modern) {
+        // Legacy path: ClientInstance::getGuiData() virtual (slot 216) returns
+        // a NonOwnerPointer whose third qword is the concrete GuiData object.
+        void** vtable = static_cast<void**>(SafeReadPointer(client));
+        if (vtable != nullptr && IsReadableMemory(vtable, sizeof(void*) * 217)) {
+            void* fn = SafeReadPointer(&vtable[216]);
+            if (fn != nullptr && LooksLikeGameCode(fn)) {
+                void* object = nullptr;
+                if (SehCallGetGuiData(fn, client, &object) && object != nullptr &&
+                    IsReadableMemory(object, 0x40)) {
+                    int w = 0;
+                    int h = 0;
+                    if (ReadGuiDimensions(object, w, h)) {
+                        return object;
+                    }
+                }
             }
         }
     }
-    // Fallback: bare pointer field at the version-specific ClientInstance offset.
+    // Bare pointer field at the version-specific ClientInstance offset. In
+    // 26.71 slot 216 is no longer getGuiData, so modern builds only probe the
+    // pointer fields (0x658 first, then older offsets).
     const std::int32_t offsets[] = {
         g_GuiDataOffset,
         kFallbackGuiDataOffsets[0],
@@ -606,30 +795,24 @@ void* GetGuiData(void* client) {
             continue;
         }
         void* guiData = SafeReadPointer(static_cast<unsigned char*>(client) + offset);
-        if (guiData == nullptr || !IsReadableMemory(guiData, 0x40)) {
-            continue;
-        }
-        float width = 0.0f;
-        float height = 0.0f;
-        if (SafeReadBytes(static_cast<unsigned char*>(guiData) + 0x30, &width, sizeof(width)) &&
-            SafeReadBytes(static_cast<unsigned char*>(guiData) + 0x34, &height, sizeof(height)) &&
-            std::isfinite(width) && std::isfinite(height) && width > 1.0f && height > 1.0f && width < 20000.0f &&
-            height < 20000.0f) {
+        int w = 0;
+        int h = 0;
+        if (ReadGuiDimensions(guiData, w, h)) {
             return guiData;
         }
     }
     return nullptr;
 }
 
-void* CallGetLocalPlayer(void* client) {
+void* CallPlayerFromSlot(void* client, int slot) {
     if (!LooksLikeClientInstance(client)) {
         return nullptr;
     }
     void** vtable = static_cast<void**>(SafeReadPointer(client));
-    if (vtable == nullptr) {
+    if (vtable == nullptr || slot < 0 || !IsReadableMemory(&vtable[slot], sizeof(void*))) {
         return nullptr;
     }
-    void* fn = SafeReadPointer(&vtable[30]);
+    void* fn = SafeReadPointer(&vtable[slot]);
     if (fn == nullptr || !LooksLikeGameCode(fn)) {
         return nullptr;
     }
@@ -644,42 +827,48 @@ void* CallGetLocalPlayer(void* client) {
 // Component / inventory access
 // ---------------------------------------------------------------------------
 
-void* FindComponentStorageRaw(void* registry, std::uint32_t typeHash) {
-    if (registry == nullptr || !IsReadableMemory(registry, 0x60)) {
-        return nullptr;
+bool TryFindComponentStorageLayout(void* registry, std::uint32_t typeHash, std::size_t bucketBeginOffset,
+                                   std::size_t bucketEndOffset, std::size_t nodeBeginOffset,
+                                   std::size_t nodeEndOffset, void** out) {
+    if (out != nullptr) {
+        *out = nullptr;
+    }
+    if (registry == nullptr) {
+        return false;
     }
     std::uintptr_t bucketsBegin = 0;
     std::uintptr_t bucketsEnd = 0;
     std::uintptr_t nodesBegin = 0;
     std::uintptr_t nodesEnd = 0;
-    if (!SafeReadBytes(static_cast<unsigned char*>(registry) + 0x38, &bucketsBegin, sizeof(bucketsBegin)) ||
-        !SafeReadBytes(static_cast<unsigned char*>(registry) + 0x40, &bucketsEnd, sizeof(bucketsEnd)) ||
-        !SafeReadBytes(static_cast<unsigned char*>(registry) + 0x50, &nodesBegin, sizeof(nodesBegin)) ||
-        !SafeReadBytes(static_cast<unsigned char*>(registry) + 0x58, &nodesEnd, sizeof(nodesEnd))) {
-        return nullptr;
+    if (!SafeReadBytes(static_cast<unsigned char*>(registry) + bucketBeginOffset, &bucketsBegin, sizeof(bucketsBegin)) ||
+        !SafeReadBytes(static_cast<unsigned char*>(registry) + bucketEndOffset, &bucketsEnd, sizeof(bucketsEnd)) ||
+        !SafeReadBytes(static_cast<unsigned char*>(registry) + nodeBeginOffset, &nodesBegin, sizeof(nodesBegin)) ||
+        !SafeReadBytes(static_cast<unsigned char*>(registry) + nodeEndOffset, &nodesEnd, sizeof(nodesEnd))) {
+        return false;
     }
     if (bucketsBegin == 0 || bucketsEnd <= bucketsBegin || nodesBegin == 0 || nodesEnd <= nodesBegin) {
-        return nullptr;
+        return false;
     }
     const std::uintptr_t bucketSpan = bucketsEnd - bucketsBegin;
     const std::uintptr_t nodeSpan = nodesEnd - nodesBegin;
     if ((bucketSpan % sizeof(std::uintptr_t)) != 0 || (nodeSpan % 0x20) != 0) {
-        return nullptr;
+        return false;
     }
     const std::size_t bucketCount = static_cast<std::size_t>(bucketSpan / sizeof(std::uintptr_t));
     const std::size_t nodeCount = static_cast<std::size_t>(nodeSpan / 0x20);
-    if (bucketCount == 0 || (bucketCount & (bucketCount - 1)) != 0 || bucketCount > 0x100000 || nodeCount > 0x100000) {
-        return nullptr;
+    if (bucketCount == 0 || (bucketCount & (bucketCount - 1)) != 0 || bucketCount > 0x100000 ||
+        nodeCount > 0x100000) {
+        return false;
     }
     if (!IsReadableMemory(reinterpret_cast<void*>(bucketsBegin), bucketSpan) ||
         !IsReadableMemory(reinterpret_cast<void*>(nodesBegin), nodeSpan)) {
-        return nullptr;
+        return false;
     }
 
     std::size_t index = 0;
     if (!SafeReadSize(reinterpret_cast<void*>(bucketsBegin + ((bucketCount - 1) & typeHash) * sizeof(std::uintptr_t)),
                       index)) {
-        return nullptr;
+        return false;
     }
     for (std::size_t remaining = nodeCount; remaining > 0 && index < nodeCount; --remaining) {
         const std::uintptr_t node = nodesBegin + index * 0x20;
@@ -687,12 +876,38 @@ void* FindComponentStorageRaw(void* registry, std::uint32_t typeHash) {
         std::uintptr_t next = 0;
         if (!SafeReadU32(reinterpret_cast<void*>(node + 0x8), id) ||
             !SafeReadBytes(reinterpret_cast<void*>(node), &next, sizeof(next))) {
-            return nullptr;
+            return false;
         }
         if (id == typeHash) {
-            return SafeReadPointer(reinterpret_cast<void*>(node + 0x10));
+            void* storage = SafeReadPointer(reinterpret_cast<void*>(node + 0x10));
+            if (storage == nullptr || !IsReadableMemory(storage, 0x58)) {
+                return false;
+            }
+            if (out != nullptr) {
+                *out = storage;
+            }
+            return true;
+        }
+        if (next == static_cast<std::uintptr_t>(-1)) {
+            break;
         }
         index = static_cast<std::size_t>(next);
+    }
+    return false;
+}
+
+void* FindComponentStorageRaw(void* registry, std::uint32_t typeHash) {
+    if (registry == nullptr || !IsReadableMemory(registry, 0x78)) {
+        return nullptr;
+    }
+    void* storage = nullptr;
+    // 1.26.71 entt::registry layout: buckets +0x48/+0x50, nodes +0x68/+0x70.
+    if (TryFindComponentStorageLayout(registry, typeHash, 0x48, 0x50, 0x68, 0x70, &storage)) {
+        return storage;
+    }
+    // Legacy 1.21/26.60 layout: buckets +0x38/+0x40, nodes +0x50/+0x58.
+    if (TryFindComponentStorageLayout(registry, typeHash, 0x38, 0x40, 0x50, 0x58, &storage)) {
+        return storage;
     }
     return nullptr;
 }
@@ -744,34 +959,102 @@ void* LookupComponent(void* storage, std::uint32_t entity, std::size_t stride) {
     return reinterpret_cast<void*>(chunk + stride * (cell & 0x7Fu));
 }
 
+struct EquipmentLookup {
+    void* registry = nullptr;
+    std::uint32_t entity = 0;
+    void* storage = nullptr;
+    void* equipment = nullptr;
+    bool usedRawLookup = false;
+    int stage = 1; // 0 ok, 1 entity context, 2 storage, 3 component
+};
+
+EquipmentLookup ResolveEquipmentForActor(void* player) {
+    EquipmentLookup result;
+    if (player == nullptr || !IsReadableMemory(player, 0x20)) {
+        return result;
+    }
+    // Actor::mEntityContext is at +0x8: registry at +0x10, entity id at +0x18.
+    result.registry = SafeReadPointer(static_cast<unsigned char*>(player) + 0x10);
+    if (result.registry == nullptr || !SafeReadU32(static_cast<unsigned char*>(player) + 0x18, result.entity)) {
+        result.registry = nullptr;
+        return result;
+    }
+    result.stage = 2;
+    if (g_EnttAssure != 0) {
+        result.storage =
+            SehCallAssure(reinterpret_cast<void*>(g_EnttAssure), result.registry, kActorEquipmentComponentHash);
+    }
+    if (result.storage == nullptr) {
+        result.usedRawLookup = true;
+        result.storage = FindComponentStorageRaw(result.registry, kActorEquipmentComponentHash);
+    }
+    if (result.storage == nullptr) {
+        return result;
+    }
+    result.stage = 3;
+    result.equipment = LookupComponent(result.storage, result.entity, kActorEquipmentComponentSize);
+    if (result.equipment != nullptr) {
+        result.stage = 0;
+    }
+    return result;
+}
+
 void* ResolveItem(void* stack) {
     if (stack == nullptr || !IsReadableMemory(stack, 0x18)) {
         return nullptr;
     }
-    void* raw = SafeReadPointer(static_cast<unsigned char*>(stack) + 0x08);
-    if (raw == nullptr || !IsReadableMemory(raw, sizeof(void*))) {
+    // ItemStackBase::mItem is a shared counter at +0x8; its first qword is the
+    // Item* (matches ItemStackBase::getDamageValue: [stack+8] -> [counter]).
+    void* counter = SafeReadPointer(static_cast<unsigned char*>(stack) + 0x08);
+    if (counter == nullptr || !IsReadableMemory(counter, sizeof(void*))) {
         return nullptr;
     }
-    void* item = SafeReadPointer(raw);
-    if (item != nullptr && IsReadableMemory(item, sizeof(void*)) && SafeReadPointer(item) != nullptr) {
-        return item;
+    void* item = SafeReadPointer(counter);
+    if (item == nullptr || !IsReadableMemory(item, sizeof(void*))) {
+        return nullptr;
     }
-    return SafeReadPointer(raw) != nullptr ? raw : nullptr;
+    void** vtable = static_cast<void**>(SafeReadPointer(item));
+    if (vtable == nullptr || !IsReadableMemory(vtable, sizeof(void*) * 2) ||
+        !LooksLikeGameCode(SafeReadPointer(&vtable[0]))) {
+        return nullptr;
+    }
+    return item;
 }
 
 int ReadMaxDurability(void* stack, void* item) {
+    const ModuleInfo& info = GetModuleInfo();
+    if (IsModern26(info)) {
+        // 1.26.71: Item::vtable byte offset 0xc0 (index 24) with the static
+        // "minecraft:durability" HashedString returns the component pointer;
+        // max durability is the dword at component+0x10.
+        if (item == nullptr || !g_Durability26Valid) {
+            return 0;
+        }
+        void** vtable = static_cast<void**>(SafeReadPointer(item));
+        if (vtable == nullptr || !IsReadableMemory(vtable, sizeof(void*) * 25)) {
+            return 0;
+        }
+        void* fn = SafeReadPointer(&vtable[24]);
+        if (fn == nullptr || !LooksLikeGameCode(fn)) {
+            return 0;
+        }
+        void* component = nullptr;
+        if (!SehCallItemComponent(fn, item, &g_Durability26, &component) || component == nullptr ||
+            !IsReadableMemory(component, 0x14)) {
+            return 0;
+        }
+        std::uint32_t maxDurability = 0;
+        if (!SafeReadBytes(static_cast<unsigned char*>(component) + 0x10, &maxDurability, sizeof(maxDurability)) ||
+            maxDurability == 0 || maxDurability >= 100000u) {
+            return 0;
+        }
+        return static_cast<int>(maxDurability);
+    }
+
     if (g_MaxDamageFn != 0) {
         std::uint16_t value = 0;
         if (SehCallStackU16(reinterpret_cast<void*>(g_MaxDamageFn), stack, &value) && value > 0 && value < 100000u) {
             return static_cast<int>(value);
-        }
-    }
-    // 26.x Item field Item+0x150 (uint16), then virtual Item::vtable[0x24].
-    if (item != nullptr && IsReadableMemory(static_cast<unsigned char*>(item) + 0x150, sizeof(std::uint16_t))) {
-        std::uint16_t field = 0;
-        if (SafeReadBytes(static_cast<unsigned char*>(item) + 0x150, &field, sizeof(field)) && field > 0 &&
-            field < 100000u) {
-            return static_cast<int>(field);
         }
     }
     if (item != nullptr) {
@@ -790,8 +1073,16 @@ int ReadMaxDurability(void* stack, void* item) {
 }
 
 int ReadDamageValue(void* stack, int maxDurability) {
+    const ModuleInfo& info = GetModuleInfo();
     const std::uint16_t limit = static_cast<std::uint16_t>(std::clamp(maxDurability, 0, 0xFFFF));
     std::uint16_t value = 0;
+    if (IsModern26(info)) {
+        if (g_DamageValue26 != 0 &&
+            SehCallStackU16(reinterpret_cast<void*>(g_DamageValue26), stack, &value) && value <= limit) {
+            return static_cast<int>(value);
+        }
+        return 0;
+    }
     if (g_DamageValue26 != 0 &&
         SehCallStackU16(reinterpret_cast<void*>(g_DamageValue26), stack, &value) && value <= limit) {
         return static_cast<int>(value);
@@ -903,17 +1194,12 @@ void GetGuiSize(int& width, int& height) {
     if (guiData == nullptr) {
         return;
     }
-    float w = 0.0f;
-    float h = 0.0f;
-    if (!SafeReadBytes(static_cast<unsigned char*>(guiData) + 0x30, &w, sizeof(w)) ||
-        !SafeReadBytes(static_cast<unsigned char*>(guiData) + 0x34, &h, sizeof(h))) {
-        return;
+    int w = 0;
+    int h = 0;
+    if (ReadGuiDimensions(guiData, w, h)) {
+        width = w;
+        height = h;
     }
-    if (!std::isfinite(w) || !std::isfinite(h) || w <= 0.0f || h <= 0.0f || w >= 20000.0f || h >= 20000.0f) {
-        return;
-    }
-    width = static_cast<int>(w + 0.5f);
-    height = static_cast<int>(h + 0.5f);
 }
 
 bool ReadArmourState(ArmourState& out) {
@@ -923,12 +1209,14 @@ bool ReadArmourState(ArmourState& out) {
     }
     EnsureSignatures();
 
+    const ModuleInfo& info = GetModuleInfo();
+    const bool modern = IsModern26(info);
+
     void* client = GetClientInstance();
     out.hasClient = client != nullptr;
     static ULONGLONG lastNoClientLog = 0;
     if (client == nullptr) {
         if (ThrottleLog(lastNoClientLog)) {
-            const ModuleInfo& info = GetModuleInfo();
             Log("MC Armour: ClientInstance unavailable (game version=%s)",
                 info.versionValid ? info.version.c_str() : "unknown");
         }
@@ -937,95 +1225,141 @@ bool ReadArmourState(ArmourState& out) {
 
     void* guiData = GetGuiData(client);
     if (guiData != nullptr) {
-        float w = 0.0f;
-        float h = 0.0f;
-        if (SafeReadBytes(static_cast<unsigned char*>(guiData) + 0x30, &w, sizeof(w)) &&
-            SafeReadBytes(static_cast<unsigned char*>(guiData) + 0x34, &h, sizeof(h)) && std::isfinite(w) &&
-            std::isfinite(h) && w > 0.0f && h > 0.0f && w < 20000.0f && h < 20000.0f) {
+        int w = 0;
+        int h = 0;
+        if (ReadGuiDimensions(guiData, w, h)) {
             out.hasGui = true;
-            out.guiWidth = static_cast<int>(w + 0.5f);
-            out.guiHeight = static_cast<int>(h + 0.5f);
+            out.guiWidth = w;
+            out.guiHeight = h;
         }
     }
 
-    void* player = CallGetLocalPlayer(client);
-    out.hasPlayer = player != nullptr;
+    struct CandidateAttempt {
+        int slot = 0;
+        void* actor = nullptr;
+        EquipmentLookup lookup;
+        void* container = nullptr;
+        bool containerValid = false;
+    };
+
+    int slotsToTry[2] = { 30, -1 };
+    int slotCount = 1;
+    if (modern) {
+        slotsToTry[0] = kModernPlayerSlots[0];
+        slotsToTry[1] = kModernPlayerSlots[1];
+        slotCount = 2;
+    }
+
+    const int getItemIndex = g_GetItemVtableIndex > 0 ? g_GetItemVtableIndex : 7;
+    CandidateAttempt attempts[2] = {};
+    int attemptCount = 0;
+    int selectedIndex = -1;
+    int bestScore = -1;
+    for (int i = 0; i < slotCount; ++i) {
+        const int slot = slotsToTry[i];
+        if (slot < 0) {
+            continue;
+        }
+        void* actor = CallPlayerFromSlot(client, slot);
+        if (actor == nullptr) {
+            continue;
+        }
+        CandidateAttempt& attempt = attempts[attemptCount];
+        attempt.slot = slot;
+        attempt.actor = actor;
+        attempt.lookup = ResolveEquipmentForActor(actor);
+        int score = 1;
+        if (attempt.lookup.equipment != nullptr) {
+            score = 2;
+            attempt.container = SafeReadPointer(static_cast<unsigned char*>(attempt.lookup.equipment) + 0x8);
+            if (attempt.container != nullptr && IsReadableMemory(attempt.container, sizeof(void*))) {
+                score = 3;
+                void** vtable = static_cast<void**>(SafeReadPointer(attempt.container));
+                if (vtable != nullptr &&
+                    IsReadableMemory(vtable, sizeof(void*) * (static_cast<std::size_t>(getItemIndex) + 1))) {
+                    void* fn = SafeReadPointer(&vtable[getItemIndex]);
+                    if (fn != nullptr && LooksLikeGameCode(fn)) {
+                        attempt.containerValid = true;
+                        score = 4;
+                    }
+                }
+            }
+        }
+        ++attemptCount;
+        if (score > bestScore) {
+            bestScore = score;
+            selectedIndex = attemptCount - 1;
+        }
+        if (score >= 4) {
+            break;
+        }
+    }
+
     static ULONGLONG lastNoPlayerLog = 0;
-    if (player == nullptr) {
+    if (attemptCount == 0 || selectedIndex < 0) {
+        out.hasPlayer = false;
         if (ThrottleLog(lastNoPlayerLog)) {
-            Log("MC Armour: local player unavailable (client=%p)", client);
+            Log("MC Armour: local player unavailable (client=%p version=%s triedSlots=%s)", client,
+                info.versionValid ? info.version.c_str() : "unknown", modern ? "19/22" : "30");
         }
         return false;
     }
 
-    void* registry = SafeReadPointer(static_cast<unsigned char*>(player) + 0x10);
-    std::uint32_t entity = 0;
-    if (registry == nullptr || !SafeReadU32(static_cast<unsigned char*>(player) + 0x18, entity)) {
-        static ULONGLONG lastContextLog = 0;
-        if (ThrottleLog(lastContextLog)) {
-            Log("MC Armour: EntityContext unavailable (player=%p registry=%p)", player, registry);
-        }
-        return false;
-    }
-
-    void* storage = nullptr;
-    if (g_EnttAssure != 0) {
-        storage = SehCallAssure(reinterpret_cast<void*>(g_EnttAssure), registry, kActorEquipmentComponentHash);
-    }
-    const bool usedRawLookup = storage == nullptr;
-    if (storage == nullptr) {
-        storage = FindComponentStorageRaw(registry, kActorEquipmentComponentHash);
-    }
-    static ULONGLONG lastStorageLog = 0;
-    if (storage == nullptr) {
-        if (ThrottleLog(lastStorageLog)) {
-            Log("MC Armour: ActorEquipmentComponent storage unresolved (registry=%p entity=0x%X assure=%p)", registry,
-                entity, reinterpret_cast<void*>(g_EnttAssure));
-        }
-        return false;
-    }
-
-    void* equipment = LookupComponent(storage, entity, kActorEquipmentComponentSize);
+    CandidateAttempt& chosen = attempts[selectedIndex];
+    out.hasPlayer = true;
     static ULONGLONG lastEquipmentLog = 0;
-    if (equipment == nullptr) {
+    if (chosen.lookup.equipment == nullptr) {
         if (ThrottleLog(lastEquipmentLog)) {
-            Log("MC Armour: ActorEquipmentComponent missing (entity=0x%X storage=%p rawLookup=%s)", entity, storage,
-                usedRawLookup ? "yes" : "no");
+            Log("MC Armour: equipment unresolved (player=%p slot=%d stage=%d registry=%p entity=0x%X storage=%p "
+                "assure=%p rawLookup=%s)",
+                chosen.actor, chosen.slot, chosen.lookup.stage, chosen.lookup.registry, chosen.lookup.entity,
+                chosen.lookup.storage, reinterpret_cast<void*>(g_EnttAssure),
+                chosen.lookup.usedRawLookup ? "yes" : "no");
         }
         return false;
     }
 
-    void* container = SafeReadPointer(static_cast<unsigned char*>(equipment) + 0x8);
+    void* container = chosen.container;
     out.resolved = true;
-    if (container != nullptr && IsReadableMemory(container, sizeof(void*))) {
-        const int getItemIndex = g_GetItemVtableIndex > 0 ? g_GetItemVtableIndex : 7;
+    int stackCount = 0;
+    int itemCount = 0;
+    int maxDurabilityFailures = 0;
+    static ULONGLONG lastContainerLog = 0;
+    if (container == nullptr || !IsReadableMemory(container, sizeof(void*))) {
+        if (ThrottleLog(lastContainerLog)) {
+            Log("MC Armour: armor container unavailable (equipment=%p player=%p slot=%d)", chosen.lookup.equipment,
+                chosen.actor, chosen.slot);
+        }
+    } else if (!chosen.containerValid) {
         void** vtable = static_cast<void**>(SafeReadPointer(container));
         void* getItemFn = nullptr;
         if (vtable != nullptr &&
             IsReadableMemory(vtable, sizeof(void*) * (static_cast<std::size_t>(getItemIndex) + 1))) {
             getItemFn = SafeReadPointer(&vtable[getItemIndex]);
         }
-        static ULONGLONG lastGetItemLog = 0;
-        if (getItemFn == nullptr || !LooksLikeGameCode(getItemFn)) {
-            if (ThrottleLog(lastGetItemLog)) {
-                Log("MC Armour: Container::getItem vtable[%d] unresolved (container=%p, fn=%p)", getItemIndex,
-                    container, getItemFn);
-            }
-            out.resolved = false;
-            return false;
+        if (ThrottleLog(lastContainerLog)) {
+            Log("MC Armour: Container::getItem vtable[%d] unresolved (container=%p, fn=%p)", getItemIndex, container,
+                getItemFn);
         }
+        out.resolved = false;
+    } else {
+        void** vtable = static_cast<void**>(SafeReadPointer(container));
+        void* getItemFn = vtable != nullptr ? SafeReadPointer(&vtable[getItemIndex]) : nullptr;
         for (int slot = 0; slot < 4; ++slot) {
             void* stack = nullptr;
             if (!SehCallGetItem(getItemFn, container, slot, &stack) || stack == nullptr ||
                 !IsReadableMemory(stack, kItemStackMinSize)) {
                 continue;
             }
+            ++stackCount;
             void* item = ResolveItem(stack);
             if (item == nullptr) {
                 continue;
             }
+            ++itemCount;
             const int maxDurability = ReadMaxDurability(stack, item);
             if (maxDurability <= 0) {
+                ++maxDurabilityFailures;
                 continue;
             }
             const int damage = ReadDamageValue(stack, maxDurability);
@@ -1043,15 +1377,30 @@ bool ReadArmourState(ArmourState& out) {
             mask |= (1 << i);
         }
     }
+    if (mask == 0 && stackCount > 0 && itemCount == 0) {
+        static ULONGLONG lastItemResolveLog = 0;
+        if (ThrottleLog(lastItemResolveLog)) {
+            Log("MC Armour: %d armor stacks found but Item* resolution failed (container=%p)", stackCount, container);
+        }
+    } else if (mask == 0 && maxDurabilityFailures > 0) {
+        static ULONGLONG lastDurabilityLog = 0;
+        if (ThrottleLog(lastDurabilityLog)) {
+            Log("MC Armour: %d/%d armor stacks had no max durability (durString=%s, appVersion=%s)",
+                maxDurabilityFailures, itemCount, g_Durability26Valid ? "resolved" : "missing",
+                info.versionValid ? info.version.c_str() : "unknown");
+        }
+    }
     static bool loggedOnce = false;
     static int lastMask = -1;
     if (!loggedOnce || mask != lastMask) {
         loggedOnce = true;
         lastMask = mask;
-        Log("MC Armour: resolved slots mask=0x%X H=%d/%d C=%d/%d L=%d/%d B=%d/%d rawLookup=%s gui=%dx%d", mask,
-            out.slots[0].remaining, out.slots[0].maxDurability, out.slots[1].remaining,
+        Log("MC Armour: resolved slots mask=0x%X H=%d/%d C=%d/%d L=%d/%d B=%d/%d rawLookup=%s gui=%dx%d "
+            "playerSlot=%d player=%p",
+            mask, out.slots[0].remaining, out.slots[0].maxDurability, out.slots[1].remaining,
             out.slots[1].maxDurability, out.slots[2].remaining, out.slots[2].maxDurability, out.slots[3].remaining,
-            out.slots[3].maxDurability, usedRawLookup ? "yes" : "no", out.guiWidth, out.guiHeight);
+            out.slots[3].maxDurability, chosen.lookup.usedRawLookup ? "yes" : "no", out.guiWidth, out.guiHeight,
+            chosen.slot, chosen.actor);
     }
     return true;
 }
@@ -1062,12 +1411,13 @@ void LogSdkStatus() {
     }
     const ModuleInfo& info = GetModuleInfo();
     Log("MC SDK: module=%s version=%s guiData=0x%X itemGetVtable=%d assure=%p platformAnchor=%p damage26=%p "
-        "damageLegacy=%p maxDamage=%p enchanted=%p",
+        "damageLegacy=%p maxDamage=%p enchanted=%p durability26=%s(%p)",
         info.name.c_str(), info.versionValid ? info.version.c_str() : "unknown",
         static_cast<unsigned int>(g_GuiDataOffset), g_GetItemVtableIndex,
         reinterpret_cast<void*>(g_EnttAssure), reinterpret_cast<void*>(g_PlatformGameCoreSlot),
         reinterpret_cast<void*>(g_DamageValue26), reinterpret_cast<void*>(g_DamageValueLegacy),
-        reinterpret_cast<void*>(g_MaxDamageFn), reinterpret_cast<void*>(g_IsEnchantedFn));
+        reinterpret_cast<void*>(g_MaxDamageFn), reinterpret_cast<void*>(g_IsEnchantedFn),
+        g_Durability26Valid ? "yes" : "no", static_cast<const void*>(g_Durability26.text));
 }
 
 } // namespace aetherium::mc
