@@ -2,6 +2,24 @@
 
 namespace aetherium::mc {
 
+// Armour material tiers, matching the atlas column order.
+enum class ArmourMaterial : int {
+    Unknown = 0,
+    Leather = 1,
+    Chainmail = 2,
+    Iron = 3,
+    Gold = 4,
+    Diamond = 5,
+    Netherite = 6,
+};
+
+enum class OffhandKind : int {
+    None = 0,
+    Totem = 1,
+    Shield = 2,
+    Other = 3,
+};
+
 // Per-slot worn armour data read directly from Minecraft Bedrock memory.
 // Slot order matches the game's armour container: helmet, chestplate,
 // leggings, boots.
@@ -10,6 +28,7 @@ struct ArmourSlot {
     bool enchanted = false;
     int remaining = 0;
     int maxDurability = 0;
+    int material = 0; // ArmourMaterial value
 };
 
 struct ArmourState {
@@ -22,6 +41,25 @@ struct ArmourState {
     bool hasGui = false;
     int guiWidth = 0;
     int guiHeight = 0;
+    int offhandKind = 0; // OffhandKind value
+    int potionCount = 0;
+    int arrowCount = 0;
+};
+
+// Live local-player state used by movement/visual/HUD modules.
+struct PlayerSnapshot {
+    bool valid = false;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float vx = 0.0f;
+    float vy = 0.0f;
+    float vz = 0.0f;
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+    bool sprinting = false;
+    bool movingForward = false;
+    bool sneaking = false;
 };
 
 // Resolves the Bedrock game module, version-specific signatures/offsets and
@@ -42,6 +80,29 @@ void* GetClientInstance();
 
 // Reads the current Bedrock GuiData dimensions (0x0 when unavailable).
 void GetGuiSize(int& width, int& height);
+
+// Reads the local player's live position, velocity, rotation and sprint flag.
+bool ReadPlayerSnapshot(PlayerSnapshot& out);
+
+// Applies sprint input flags to the local player's MoveInputComponent.
+// Returns false while no player/component is available.
+bool SetSprintInput(bool active);
+
+// Reads/writes the local player's yaw/pitch rotation component (degrees).
+bool ReadPlayerRotation(float& yaw, float& pitch);
+bool WritePlayerRotation(float yaw, float pitch);
+
+// While locked, zeroes the local player's movement input so the body stays put
+// (used by Freelook while orbiting the camera).
+void SetMovementInputLocked(bool locked);
+
+// Reads a live Bedrock FOV pair (X/Y in degrees) if available and writes modified
+// values back into the client's cached FOV fields.
+bool ReadClientFov(float& fovX, float& fovY);
+bool WriteClientFov(float fovX, float fovY);
+
+// Latency to the current RakNet server in milliseconds (-1 when unavailable).
+int GetServerPingMs();
 
 // Writes the resolved game module/version and resolved signature summary to
 // the Aetherium diagnostic log (at most once per resolved target set).

@@ -1,5 +1,6 @@
 #include "overlay.h"
 
+#include "armour_icons.h"
 #include "common.h"
 #include "input.h"
 #include "log.h"
@@ -12,6 +13,7 @@
 #include "imgui_impl_dx12.h"
 #include "imgui_impl_win32.h"
 
+#include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -19,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace aetherium {
 namespace {
@@ -74,6 +77,16 @@ struct OverlayState {
     D3D12_CPU_DESCRIPTOR_HANDLE logoSrvCpu{};
     D3D12_GPU_DESCRIPTOR_HANDLE logoSrvGpu{};
     bool logoTextureReady = false;
+
+    // Embedded 96x64 pixel-art armour atlas, sampled with a point-sampled
+    // custom sprite pipeline (ImGui's DX12 backend uses a static linear sampler).
+    ID3D12Resource* armourAtlasTexture = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE armourAtlasSrvCpu{};
+    D3D12_GPU_DESCRIPTOR_HANDLE armourAtlasSrvGpu{};
+    bool armourAtlasReady = false;
+    ID3D12RootSignature* spriteRootSig = nullptr;
+    ID3D12PipelineState* spritePSO = nullptr;
+    DXGI_FORMAT spritePsoFormat = DXGI_FORMAT_UNKNOWN;
 
     LARGE_INTEGER qpcFrequency{};
     LARGE_INTEGER lastFrameQpc{}; // per-frame dedup stamp
@@ -314,6 +327,9 @@ bool WaitForOverlayGpu(DWORD timeoutMs = kGpuWaitTimeoutMs) {
 // ---------------------------------------------------------------------------
 
 void ReleaseDeviceBoundObjects() {
+    SafeRelease(g_Ov.spritePSO);
+    SafeRelease(g_Ov.spriteRootSig);
+    g_Ov.spritePsoFormat = DXGI_FORMAT_UNKNOWN;
     SafeRelease(g_Ov.cmdList);
     SafeRelease(g_Ov.cmdAllocator);
     SafeRelease(g_Ov.fence);
@@ -551,6 +567,423 @@ bool CreateLogoTexture() {
     return true;
 }
 
+
+// ---------------------------------------------------------------------------
+// Embedded 96x64 armour sprite atlas
+// ---------------------------------------------------------------------------
+
+void ReleaseArmourAtlasTexture() {
+    ui::SetArmourAtlasTexture(0);
+    if (g_Ov.armourAtlasReady) {
+        FreeSrvSlot(g_Ov.armourAtlasSrvCpu);
+    }
+    SafeRelease(g_Ov.armourAtlasTexture);
+    g_Ov.armourAtlasSrvCpu = {};
+    g_Ov.armourAtlasSrvGpu = {};
+    g_Ov.armourAtlasReady = false;
+}
+
+bool CreateArmourAtlasTexture() {
+    if (g_Ov.armourAtlasReady && g_Ov.armourAtlasTexture != nullptr) {
+        ui::SetArmourAtlasTexture(static_cast<std::uint64_t>(g_Ov.armourAtlasSrvGpu.ptr));
+        return true;
+    }
+    if (g_Ov.device == nullptr || g_Ov.queue == nullptr || g_Ov.srvHeap == nullptr || g_Ov.cmdAllocator == nullptr ||
+        g_Ov.cmdList == nullptr || g_Ov.fence == nullptr) {
+        return false;
+    }
+
+    const UINT width = static_cast<UINT>(armour_icons::kWidth);
+    const UINT height = static_cast<UINT>(armour_icons::kHeight);
+    const UINT rowPitch =
+        ((width * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) / D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) *
+        D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+    const UINT64 uploadSize = static_cast<UINT64>(rowPitch) * height;
+
+    D3D12_HEAP_PROPERTIES defaultHeap = {};
+    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC textureDesc = {};
+    textureDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    textureDesc.Width = width;
+    textureDesc.Height = height;
+    textureDesc.DepthOrArraySize = 1;
+    textureDesc.MipLevels = 1;
+    textureDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    textureDesc.SampleDesc.Count = 1;
+    textureDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    textureDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+    HRESULT hr = g_Ov.device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &textureDesc,
+                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                       IID_PPV_ARGS(&g_Ov.armourAtlasTexture));
+    if (FAILED(hr) || g_Ov.armourAtlasTexture == nullptr) {
+        Log("Armour atlas: CreateCommittedResource(texture) failed: 0x%08lX", hr);
+        g_Ov.armourAtlasTexture = nullptr;
+        return false;
+    }
+
+    D3D12_HEAP_PROPERTIES uploadHeap = {};
+    uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC uploadDesc = {};
+    uploadDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    uploadDesc.Width = uploadSize;
+    uploadDesc.Height = 1;
+    uploadDesc.DepthOrArraySize = 1;
+    uploadDesc.MipLevels = 1;
+    uploadDesc.Format = DXGI_FORMAT_UNKNOWN;
+    uploadDesc.SampleDesc.Count = 1;
+    uploadDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* upload = nullptr;
+    hr = g_Ov.device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc,
+                                               D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload));
+    if (FAILED(hr) || upload == nullptr) {
+        Log("Armour atlas: CreateCommittedResource(upload) failed: 0x%08lX", hr);
+        SafeRelease(g_Ov.armourAtlasTexture);
+        return false;
+    }
+    void* mapped = nullptr;
+    hr = upload->Map(0, nullptr, &mapped);
+    if (FAILED(hr) || mapped == nullptr) {
+        Log("Armour atlas: Map(upload) failed: 0x%08lX", hr);
+        upload->Release();
+        SafeRelease(g_Ov.armourAtlasTexture);
+        return false;
+    }
+    for (UINT y = 0; y < height; ++y) {
+        std::memcpy(static_cast<unsigned char*>(mapped) + static_cast<SIZE_T>(y) * rowPitch,
+                    armour_icons::kRgbaPixels + static_cast<SIZE_T>(y) * width * 4, static_cast<SIZE_T>(width) * 4);
+    }
+    upload->Unmap(0, nullptr);
+
+    if (!WaitForOverlayGpu()) {
+        upload->Release();
+        SafeRelease(g_Ov.armourAtlasTexture);
+        return false;
+    }
+    hr = g_Ov.cmdAllocator->Reset();
+    if (SUCCEEDED(hr)) {
+        hr = g_Ov.cmdList->Reset(g_Ov.cmdAllocator, nullptr);
+    }
+    if (FAILED(hr)) {
+        Log("Armour atlas: command list reset failed: 0x%08lX", hr);
+        upload->Release();
+        SafeRelease(g_Ov.armourAtlasTexture);
+        return false;
+    }
+    D3D12_TEXTURE_COPY_LOCATION dst = {};
+    dst.pResource = g_Ov.armourAtlasTexture;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.SubresourceIndex = 0;
+    D3D12_TEXTURE_COPY_LOCATION src = {};
+    src.pResource = upload;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    src.PlacedFootprint.Footprint.Width = width;
+    src.PlacedFootprint.Footprint.Height = height;
+    src.PlacedFootprint.Footprint.Depth = 1;
+    src.PlacedFootprint.Footprint.RowPitch = rowPitch;
+    g_Ov.cmdList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = g_Ov.armourAtlasTexture;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    g_Ov.cmdList->ResourceBarrier(1, &barrier);
+    hr = g_Ov.cmdList->Close();
+    if (FAILED(hr)) {
+        Log("Armour atlas: command list close failed: 0x%08lX", hr);
+        upload->Release();
+        SafeRelease(g_Ov.armourAtlasTexture);
+        return false;
+    }
+    ID3D12CommandList* lists[] = { g_Ov.cmdList };
+    g_Ov.queue->ExecuteCommandLists(1, lists);
+    const UINT64 signalValue = ++g_Ov.fenceValue;
+    hr = g_Ov.queue->Signal(g_Ov.fence, signalValue);
+    bool uploadDone = false;
+    if (SUCCEEDED(hr)) {
+        g_Ov.pendingFenceValue = signalValue;
+        uploadDone = WaitForOverlayGpu();
+    }
+    if (uploadDone) {
+        upload->Release();
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = {};
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = {};
+    if (!AllocSrvSlot(&cpu, &gpu)) {
+        Log("Armour atlas: failed to allocate an SRV descriptor slot");
+        SafeRelease(g_Ov.armourAtlasTexture);
+        return false;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+    srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvDesc.Texture2D.MipLevels = 1;
+    g_Ov.device->CreateShaderResourceView(g_Ov.armourAtlasTexture, &srvDesc, cpu);
+    g_Ov.armourAtlasSrvCpu = cpu;
+    g_Ov.armourAtlasSrvGpu = gpu;
+    g_Ov.armourAtlasReady = true;
+    ui::SetArmourAtlasTexture(static_cast<std::uint64_t>(gpu.ptr));
+    Log("Armour atlas ready (%ux%u, SRV gpu=%llu)", width, height, static_cast<unsigned long long>(gpu.ptr));
+    return true;
+}
+
+bool EnsureSpritePipeline() {
+    if (g_Ov.device == nullptr || g_Ov.rtvFormat == DXGI_FORMAT_UNKNOWN) {
+        return false;
+    }
+    if (g_Ov.spritePSO != nullptr && g_Ov.spriteRootSig != nullptr && g_Ov.spritePsoFormat == g_Ov.rtvFormat) {
+        return true;
+    }
+    SafeRelease(g_Ov.spritePSO);
+    g_Ov.spritePsoFormat = DXGI_FORMAT_UNKNOWN;
+
+    static const char* const kShaderSource = R"(
+cbuffer SpriteConstants : register(b0) {
+    float4 rect;
+    float4 uvRect;
+    float4 tint;
+    float4 fx;
+};
+struct VSOut {
+    float4 pos : SV_POSITION;
+    float2 uv : TEXCOORD0;
+    float2 local : TEXCOORD1;
+};
+VSOut VSMain(uint id : SV_VertexID) {
+    float2 c = float2((id == 1 || id == 3) ? 1.0 : 0.0, (id >= 2) ? 1.0 : 0.0);
+    VSOut o;
+    o.pos = float4(lerp(rect.x, rect.z, c.x), lerp(rect.y, rect.w, c.y), 0.0, 1.0);
+    o.uv = float2(lerp(uvRect.x, uvRect.z, c.x), lerp(uvRect.y, uvRect.w, c.y));
+    o.local = c;
+    return o;
+}
+Texture2D atlasTex : register(t0);
+SamplerState pointSampler : register(s0);
+float4 PSMain(VSOut i) : SV_TARGET {
+    float4 c = atlasTex.Sample(pointSampler, i.uv) * tint;
+    if (fx.x > 0.5 && c.a > 0.001) {
+        float diag = i.local.x + i.local.y;
+        float wave = 0.5 + 0.5 * sin(diag * 6.5 - fx.y * 4.5);
+        float band = smoothstep(0.52, 0.94, wave);
+        float sparkle = 0.5 + 0.5 * sin(fx.y * 8.0 + i.local.x * 17.0 + i.local.y * 13.0);
+        float3 glintCol = lerp(float3(0.55, 0.25, 1.0), float3(0.78, 0.92, 1.0), sparkle * 0.55);
+        c.rgb = lerp(c.rgb, glintCol, band * 0.58);
+        c.rgb += glintCol * (0.10 * band);
+    }
+    return c;
+}
+)";
+
+    if (g_Ov.spriteRootSig == nullptr) {
+        D3D12_DESCRIPTOR_RANGE range = {};
+        range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        range.NumDescriptors = 1;
+        range.BaseShaderRegister = 0;
+        range.RegisterSpace = 0;
+        range.OffsetInDescriptorsFromTableStart = 0;
+
+        D3D12_ROOT_PARAMETER params[2] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.ShaderRegister = 0;
+        params[0].Constants.RegisterSpace = 0;
+        params[0].Constants.Num32BitValues = 16;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable.NumDescriptorRanges = 1;
+        params[1].DescriptorTable.pDescriptorRanges = &range;
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_STATIC_SAMPLER_DESC sampler = {};
+        sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+        sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.MipLODBias = 0.0f;
+        sampler.MaxAnisotropy = 1;
+        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+        sampler.MinLOD = 0.0f;
+        sampler.MaxLOD = 0.0f;
+        sampler.ShaderRegister = 0;
+        sampler.RegisterSpace = 0;
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
+        rsDesc.NumParameters = 2;
+        rsDesc.pParameters = params;
+        rsDesc.NumStaticSamplers = 1;
+        rsDesc.pStaticSamplers = &sampler;
+        rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        ID3DBlob* sigBlob = nullptr;
+        ID3DBlob* errorBlob = nullptr;
+        HRESULT hr = D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errorBlob);
+        if (FAILED(hr) || sigBlob == nullptr) {
+            Log("Armour sprites: D3D12SerializeRootSignature failed: 0x%08lX %s", hr,
+                errorBlob != nullptr ? static_cast<const char*>(errorBlob->GetBufferPointer()) : "");
+            if (errorBlob != nullptr) errorBlob->Release();
+            if (sigBlob != nullptr) sigBlob->Release();
+            return false;
+        }
+        hr = g_Ov.device->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
+                                              IID_PPV_ARGS(&g_Ov.spriteRootSig));
+        sigBlob->Release();
+        if (errorBlob != nullptr) errorBlob->Release();
+        if (FAILED(hr) || g_Ov.spriteRootSig == nullptr) {
+            Log("Armour sprites: CreateRootSignature failed: 0x%08lX", hr);
+            return false;
+        }
+    }
+
+    ID3DBlob* vsBlob = nullptr;
+    ID3DBlob* psBlob = nullptr;
+    ID3DBlob* errBlob = nullptr;
+    HRESULT hr = D3DCompile(kShaderSource, std::strlen(kShaderSource), "armour_vs", nullptr, nullptr, "VSMain",
+                            "vs_5_0", 0, 0, &vsBlob, &errBlob);
+    if (FAILED(hr) || vsBlob == nullptr) {
+        Log("Armour sprites: vertex shader compile failed: 0x%08lX %s", hr,
+            errBlob != nullptr ? static_cast<const char*>(errBlob->GetBufferPointer()) : "");
+        if (errBlob != nullptr) errBlob->Release();
+        if (vsBlob != nullptr) vsBlob->Release();
+        return false;
+    }
+    if (errBlob != nullptr) { errBlob->Release(); errBlob = nullptr; }
+    hr = D3DCompile(kShaderSource, std::strlen(kShaderSource), "armour_ps", nullptr, nullptr, "PSMain", "ps_5_0",
+                    0, 0, &psBlob, &errBlob);
+    if (FAILED(hr) || psBlob == nullptr) {
+        Log("Armour sprites: pixel shader compile failed: 0x%08lX %s", hr,
+            errBlob != nullptr ? static_cast<const char*>(errBlob->GetBufferPointer()) : "");
+        if (errBlob != nullptr) errBlob->Release();
+        if (psBlob != nullptr) psBlob->Release();
+        vsBlob->Release();
+        return false;
+    }
+    if (errBlob != nullptr) errBlob->Release();
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
+    psoDesc.pRootSignature = g_Ov.spriteRootSig;
+    psoDesc.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+    psoDesc.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+    psoDesc.BlendState.RenderTarget[0].BlendEnable = TRUE;
+    psoDesc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+    psoDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+    psoDesc.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+    psoDesc.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+    psoDesc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+    psoDesc.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    psoDesc.SampleMask = UINT_MAX;
+    psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    psoDesc.RasterizerState.DepthClipEnable = TRUE;
+    psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    psoDesc.NumRenderTargets = 1;
+    psoDesc.RTVFormats[0] = g_Ov.rtvFormat;
+    psoDesc.SampleDesc.Count = 1;
+    psoDesc.DepthStencilState.DepthEnable = FALSE;
+    psoDesc.DepthStencilState.StencilEnable = FALSE;
+    hr = g_Ov.device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&g_Ov.spritePSO));
+    vsBlob->Release();
+    psBlob->Release();
+    if (FAILED(hr) || g_Ov.spritePSO == nullptr) {
+        Log("Armour sprites: CreateGraphicsPipelineState failed: 0x%08lX", hr);
+        return false;
+    }
+    g_Ov.spritePsoFormat = g_Ov.rtvFormat;
+    Log("Armour sprite pipeline ready (format=%d)", static_cast<int>(g_Ov.rtvFormat));
+    return true;
+}
+
+// Draws queued pixel-art sprites after the Dear ImGui draw data.
+void RenderArmourSprites(ID3D12GraphicsCommandList* cmdList, const ImDrawData* drawData,
+                         const D3D12_CPU_DESCRIPTOR_HANDLE& rtv) {
+    if (cmdList == nullptr || drawData == nullptr || !g_Ov.armourAtlasReady || !EnsureSpritePipeline()) {
+        return;
+    }
+    const auto& sprites = ui::GetArmourSprites();
+    if (sprites.empty()) {
+        return;
+    }
+    const float displayW = drawData->DisplaySize.x;
+    const float displayH = drawData->DisplaySize.y;
+    if (displayW <= 0.0f || displayH <= 0.0f) {
+        return;
+    }
+    const float fbScaleX = drawData->FramebufferScale.x > 0.0f ? drawData->FramebufferScale.x : 1.0f;
+    const float fbScaleY = drawData->FramebufferScale.y > 0.0f ? drawData->FramebufferScale.y : 1.0f;
+
+    D3D12_VIEWPORT viewport = {};
+    viewport.Width = displayW * fbScaleX;
+    viewport.Height = displayH * fbScaleY;
+    viewport.MaxDepth = 1.0f;
+    D3D12_RECT scissor = { 0, 0, static_cast<LONG>(viewport.Width), static_cast<LONG>(viewport.Height) };
+    cmdList->RSSetViewports(1, &viewport);
+    cmdList->RSSetScissorRects(1, &scissor);
+    cmdList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+
+    ID3D12DescriptorHeap* heaps[] = { g_Ov.srvHeap };
+    cmdList->SetDescriptorHeaps(1, heaps);
+    cmdList->SetGraphicsRootSignature(g_Ov.spriteRootSig);
+    cmdList->SetPipelineState(g_Ov.spritePSO);
+    cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    cmdList->SetGraphicsRootDescriptorTable(1, g_Ov.armourAtlasSrvGpu);
+
+    const double nowSeconds = ImGui::GetTime();
+    for (const auto& s : sprites) {
+        if (s.w <= 0.0f || s.h <= 0.0f || s.column < 0 || s.column >= armour_icons::kMaterialCount || s.row < 0 ||
+            s.row >= armour_icons::kPieceCount) {
+            continue;
+        }
+        const float x0 = (s.x / displayW) * 2.0f - 1.0f;
+        const float x1 = ((s.x + s.w) / displayW) * 2.0f - 1.0f;
+        const float y0 = 1.0f - (s.y / displayH) * 2.0f;
+        const float y1 = 1.0f - ((s.y + s.h) / displayH) * 2.0f;
+        const float cellW = 1.0f / static_cast<float>(armour_icons::kMaterialCount);
+        const float cellH = 1.0f / static_cast<float>(armour_icons::kPieceCount);
+        const float u0 = static_cast<float>(s.column) * cellW;
+        const float u1 = u0 + cellW;
+        const float v0 = static_cast<float>(s.row) * cellH;
+        const float v1 = v0 + cellH;
+        const float r = static_cast<float>((s.rgba >> 0) & 0xFF) / 255.0f;
+        const float g = static_cast<float>((s.rgba >> 8) & 0xFF) / 255.0f;
+        const float b = static_cast<float>((s.rgba >> 16) & 0xFF) / 255.0f;
+        const float a = static_cast<float>((s.rgba >> 24) & 0xFF) / 255.0f;
+        const float constants[16] = {
+            x0, y0, x1, y1,
+            u0, v0, u1, v1,
+            r, g, b, a,
+            s.glint > 0.01f ? 1.0f : 0.0f, static_cast<float>(nowSeconds), s.glint, 0.0f,
+        };
+        // Respect the ImGui clip rect that was active when the sprite was
+        // queued (e.g. the HUD preview inside a scrollable module card).
+        float clipX0 = s.x;
+        float clipY0 = s.y;
+        float clipX1 = s.x + s.w;
+        float clipY1 = s.y + s.h;
+        if (s.clipX1 > s.clipX0 && s.clipY1 > s.clipY0) {
+            clipX0 = std::max(clipX0, s.clipX0);
+            clipY0 = std::max(clipY0, s.clipY0);
+            clipX1 = std::min(clipX1, s.clipX1);
+            clipY1 = std::min(clipY1, s.clipY1);
+        }
+        if (clipX1 <= clipX0 || clipY1 <= clipY0) {
+            continue;
+        }
+        D3D12_RECT spriteScissor = {
+            static_cast<LONG>(std::floor(clipX0 * fbScaleX)),
+            static_cast<LONG>(std::floor(clipY0 * fbScaleY)),
+            static_cast<LONG>(std::ceil(clipX1 * fbScaleX)),
+            static_cast<LONG>(std::ceil(clipY1 * fbScaleY)),
+        };
+        cmdList->RSSetScissorRects(1, &spriteScissor);
+        cmdList->SetGraphicsRoot32BitConstants(0, 16, constants, 0);
+        cmdList->DrawInstanced(4, 1, 0, 0);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Dear ImGui backends and backend-owned GPU objects
 // ---------------------------------------------------------------------------
@@ -610,6 +1043,9 @@ bool InitImGuiBackends() {
 
     if (!CreateLogoTexture()) {
         Log("Warning: Aetherium logo texture failed; using vector mark fallback");
+    }
+    if (!CreateArmourAtlasTexture()) {
+        Log("Warning: armour atlas texture failed; armour icons fall back to vector art");
     }
     return true;
 }
@@ -780,6 +1216,7 @@ bool RebindSwapChain(IDXGISwapChain3* newSwapChain3) {
         // Tear down everything bound to the old device, texture and backend
         // first because they free their SRV descriptors in the old heap.
         ReleaseLogoTexture();
+        ReleaseArmourAtlasTexture();
         if (g_Ov.imguiDx12) {
             ImGui_ImplDX12_Shutdown();
             g_Ov.imguiDx12 = false;
@@ -877,6 +1314,11 @@ bool RebindSwapChain(IDXGISwapChain3* newSwapChain3) {
     if (ok && g_Ov.imguiDx12 && !g_Ov.logoTextureReady) {
         if (!CreateLogoTexture()) {
             Log("Rebind: warning: Aetherium logo texture could not be recreated; using vector mark fallback");
+        }
+    }
+    if (ok && g_Ov.imguiDx12 && !g_Ov.armourAtlasReady) {
+        if (!CreateArmourAtlasTexture()) {
+            Log("Rebind: warning: armour atlas texture could not be recreated");
         }
     }
 
@@ -1001,9 +1443,15 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
     // HUD only draws while in a world, so skip polling elsewhere and clear the
     // cached slots; absent slots then render as dim "--" rows.
     ui::ArmourHudSlot armourSlots[4] = {};
+    int armourOffhandKind = 0;
+    int armourPotions = 0;
+    int armourArrows = 0;
     {
         static ULONGLONG lastArmourPollMs = 0;
         static ui::ArmourHudSlot cachedArmour[4] = {};
+        static int cachedOffhand = 0;
+        static int cachedPotions = 0;
+        static int cachedArrows = 0;
         if (input::IsInWorld()) {
             const ULONGLONG nowMs = GetTickCount64();
             if (lastArmourPollMs == 0 || nowMs - lastArmourPollMs >= 100) {
@@ -1015,19 +1463,30 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
                     cachedArmour[i].enchanted = state.slots[i].enchanted;
                     cachedArmour[i].remaining = state.slots[i].remaining;
                     cachedArmour[i].maxDurability = state.slots[i].maxDurability;
+                    cachedArmour[i].material = state.slots[i].material;
                 }
+                cachedOffhand = state.offhandKind;
+                cachedPotions = state.potionCount;
+                cachedArrows = state.arrowCount;
             }
             for (int i = 0; i < 4; ++i) {
                 armourSlots[i] = cachedArmour[i];
             }
+            armourOffhandKind = cachedOffhand;
+            armourPotions = cachedPotions;
+            armourArrows = cachedArrows;
         } else {
             lastArmourPollMs = 0;
             for (int i = 0; i < 4; ++i) {
                 cachedArmour[i] = ui::ArmourHudSlot{};
             }
+            cachedOffhand = 0;
+            cachedPotions = 0;
+            cachedArrows = 0;
         }
     }
     ui::SetArmourHudState(armourSlots);
+    ui::SetArmourHudInventory(armourOffhandKind, armourPotions, armourArrows);
 
     const bool menuOpen = g_MenuOpen.load(std::memory_order_relaxed);
     const bool closeRequested = ui::DrawFrame(menuOpen, g_InjectTickMs.load(std::memory_order_relaxed), kBadgeDurationMs);
@@ -1084,6 +1543,7 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
     ID3D12DescriptorHeap* descriptorHeaps[] = { g_Ov.srvHeap };
     g_Ov.cmdList->SetDescriptorHeaps(1, descriptorHeaps);
     ImGui_ImplDX12_RenderDrawData(drawData, g_Ov.cmdList);
+    RenderArmourSprites(g_Ov.cmdList, drawData, rtv);
 
     // Back buffer: RENDER_TARGET -> PRESENT.
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;

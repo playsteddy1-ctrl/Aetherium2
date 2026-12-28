@@ -3,6 +3,7 @@
 #include "common.h"
 #include "hooks.h"
 #include "log.h"
+#include "mc/modules/modules.h"
 
 namespace {
 
@@ -14,6 +15,8 @@ DWORD WINAPI BootstrapThread(LPVOID /*unused*/) {
     const ULONGLONG tick = aetherium::g_InjectTickMs.load(std::memory_order_relaxed);
     aetherium::Log("Aetherium bootstrap started (pid=%lu, injectTick=%llu)",
                    GetCurrentProcessId(), static_cast<unsigned long long>(tick));
+
+    aetherium::mc::RegisterBuiltinModules();
 
     if (!aetherium::hooks::Install()) {
         aetherium::Log("Hook installation failed - overlay inactive (see messages above).");

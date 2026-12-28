@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <vector>
 
 namespace aetherium::ui {
 
@@ -14,6 +15,25 @@ struct ArmourHudSlot {
     bool enchanted = false;
     int remaining = 0;
     int maxDurability = 0;
+    int material = 0; // mc::ArmourMaterial value (0 = unknown)
+};
+
+// One point-sampled pixel-art sprite queued by the UI and drawn by the overlay
+// after the Dear ImGui draw data (16x16 atlas cell -> screen rectangle).
+struct ArmourSpriteCommand {
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+    int column = 0;
+    int row = 0;
+    std::uint32_t rgba = 0xFFFFFFFFu;
+    float glint = 0.0f;
+    // ImGui clip rectangle (logical pixels) active when the sprite was queued.
+    float clipX0 = 0.0f;
+    float clipY0 = 0.0f;
+    float clipX1 = 0.0f;
+    float clipY1 = 0.0f;
 };
 
 // Loads fonts and applies the Aetherium "Crimson & Silver" glass theme.
@@ -41,6 +61,16 @@ void SetLogoTexture(std::uint64_t textureId, float aspect);
 // enchantment state. Call from the render thread while holding the overlay's
 // ImGui mutex (or between frames).
 void SetArmourHudState(const ArmourHudSlot slots[4]);
+
+// Offhand kind (mc::OffhandKind) and potion/arrow inventory counts for the
+// Armour HUD footer.
+void SetArmourHudInventory(int offhandKind, int potions, int arrows);
+
+// True once the overlay uploaded the 96x64 armour sprite atlas.
+void SetArmourAtlasTexture(std::uint64_t textureId);
+
+// Sprite commands queued during the most recent DrawFrame() call.
+const std::vector<ArmourSpriteCommand>& GetArmourSprites();
 
 // Draws the 8-second confirmation pill and, when open, the ClickGUI.
 // Returns true when the user clicked the ClickGUI close button.

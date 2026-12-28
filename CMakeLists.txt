@@ -82,9 +82,15 @@ add_library(Aetherium SHARED
     src/input_hooks.cpp
     src/ui.cpp
     src/logo_data.cpp
+    src/armour_icons.cpp
     src/mc/sdk.cpp
     src/mc/module.cpp
     src/mc/bedrock.cpp
+    src/mc/modules/modules.cpp
+    src/mc/modules/java_zoom.cpp
+    src/mc/modules/freelook.cpp
+    src/mc/modules/toggle_sprint.cpp
+    src/mc/modules/ping_coordinates.cpp
 )
 
 target_include_directories(Aetherium PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

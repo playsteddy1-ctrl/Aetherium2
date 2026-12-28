@@ -25,3 +25,6 @@ Aetherium.log
 
 # macOS
 .DS_Store
+
+# Reference repositories (never committed)
+refs/

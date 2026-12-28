@@ -2,6 +2,8 @@
 
 #include "common.h"
 #include "input.h"
+#include "mc/module.h"
+#include "mc/modules/modules.h"
 
 #include "imgui.h"
 
@@ -12,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <deque>
+#include <vector>
 
 namespace aetherium::ui {
 namespace {
@@ -61,6 +64,17 @@ ImVec2 g_ArmourPosNorm(1.0f, 0.40f);
 // frame from real Bedrock memory by overlay.cpp via ui::SetArmourHudState().
 // Absent slots render as a dim "--" row; there are no fake defaults.
 ArmourHudSlot g_ArmourSlots[4];
+int g_ArmourOffhandKind = 0;
+int g_ArmourPotionCount = 0;
+int g_ArmourArrowCount = 0;
+bool g_ArmourAtlasReady = false;
+std::vector<ArmourSpriteCommand> g_ArmourSprites;
+ImVec2 g_CoordsPosNorm(0.0f, 0.0f);
+ImVec2 g_PingPosNorm(0.0f, 0.14f);
+float g_ZoomAnim = 0.0f;
+float g_FreelookAnim = 0.0f;
+float g_SprintAnim = 0.0f;
+float g_PingCoordsAnim = 0.0f;
 // Live HUD metrics sampled once per rendered frame in DrawFrame().
 int g_DisplayFps = 0;
 int g_CpsLeft = 0;
@@ -500,17 +514,78 @@ void DrawArmourIcon(ImDrawList* dl, int kind, const ImVec2& topLeft, float pixel
     }
 }
 
+int ArmourAtlasColumn(int material) {
+    if (material >= 1 && material <= 6) {
+        return material - 1;
+    }
+    return 2; // fall back to the iron column
+}
+
+// Draws a 16x16 pixel-art armour sprite from the uploaded atlas via the
+// overlay's point-sampled custom pipeline. Falls back to the procedural icon
+// until the atlas texture is ready.
+void DrawArmourSprite(ImDrawList* dl, int piece, int material, bool present, const ImVec2& topLeft, float size,
+                      bool dim, bool enchanted) {
+    if (g_ArmourAtlasReady) {
+        const int column = ArmourAtlasColumn(material);
+        const ImVec2 clipMin = dl->GetClipRectMin();
+        const ImVec2 clipMax = dl->GetClipRectMax();
+        ArmourSpriteCommand cmd;
+        cmd.x = topLeft.x;
+        cmd.y = topLeft.y;
+        cmd.w = size;
+        cmd.h = size;
+        cmd.column = std::clamp(column, 0, 5);
+        cmd.row = std::clamp(piece, 0, 3);
+        const int alpha = dim ? 96 : 255;
+        cmd.rgba = (static_cast<std::uint32_t>(alpha) << 24) | 0x00FFFFFFu;
+        cmd.glint = (enchanted && !dim) ? 1.0f : 0.0f;
+        cmd.clipX0 = clipMin.x;
+        cmd.clipY0 = clipMin.y;
+        cmd.clipX1 = clipMax.x;
+        cmd.clipY1 = clipMax.y;
+        g_ArmourSprites.push_back(cmd);
+        return;
+    }
+    DrawArmourIcon(dl, piece, topLeft, size / 10.0f, dim, enchanted);
+}
+
+ImVec4 LerpColor(const ImVec4& a, const ImVec4& b, float t) {
+    return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
+}
+
+// Smooth durability color gradient: crimson -> orange -> amber -> pale yellow -> silver.
+ImU32 DurabilityColor(float ratio) {
+    const ImVec4 silver(0.95f, 0.96f, 0.98f, 1.0f);
+    const ImVec4 paleYellow(0.98f, 0.94f, 0.62f, 1.0f);
+    const ImVec4 amber(0.98f, 0.78f, 0.30f, 1.0f);
+    const ImVec4 orange(0.98f, 0.52f, 0.24f, 1.0f);
+    const ImVec4 crimson(0.94f, 0.27f, 0.27f, 1.0f);
+    const float r = std::clamp(ratio, 0.0f, 1.0f);
+    ImVec4 c;
+    if (r < 0.25f) {
+        c = LerpColor(crimson, orange, r / 0.25f);
+    } else if (r < 0.50f) {
+        c = LerpColor(orange, amber, (r - 0.25f) / 0.25f);
+    } else if (r < 0.75f) {
+        c = LerpColor(amber, paleYellow, (r - 0.50f) / 0.25f);
+    } else {
+        c = LerpColor(paleYellow, silver, (r - 0.75f) / 0.25f);
+    }
+    return Col(c);
+}
+
 // Armour HUD: vertical list matching the classic layout — "ARMOR HUD" title,
 // then helmet / chestplate / leggings / boots rows with the remaining
-// durability points on the left and the armour icon on the right. Values come
-// from live Bedrock memory; empty slots render a dim "--" row.
+// durability points on the left and the pixel-art armour sprite on the right.
+// Values come from live Bedrock memory; empty slots render a dim "--" row.
 void DrawArmourWidget(bool menuOpen) {
     ImGuiIO& io = ImGui::GetIO();
-    if (io.DisplaySize.x < Px(280.0f) || io.DisplaySize.y < Px(240.0f)) {
+    if (io.DisplaySize.x < Px(280.0f) || io.DisplaySize.y < Px(260.0f)) {
         return;
     }
 
-    const ImVec2 size = Px2(184.0f, 180.0f);
+    const ImVec2 size = Px2(192.0f, 214.0f);
     DragContext ctx = BeginHudWidgetDrag("##ArmourDrag", "##armour_drag", g_ArmourPosNorm, size, menuOpen);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
@@ -521,12 +596,11 @@ void DrawArmourWidget(bool menuOpen) {
     DrawGlassWidgetPanel(dl, minPos, maxPos);
     dl->AddText(body, Px(14.5f), Add(minPos, Px2(16.0f, 8.0f)), Col(kSilver), "ARMOR HUD");
 
-    const float rowH = Px(34.0f);
-    const float rowsStartY = minPos.y + Px(32.0f);
+    const float rowH = Px(32.0f);
+    const float rowsStartY = minPos.y + Px(30.0f);
     const float numberFont = valueFont->FontSize * 0.74f;
-    const float numberRight = minPos.x + Px(116.0f);
-    const float pixel = Px(2.6f);
-    const float iconSize = pixel * 10.0f;
+    const float numberRight = minPos.x + Px(112.0f);
+    const float iconSize = Px(30.0f);
 
     for (int i = 0; i < 4; ++i) {
         const float rowY = rowsStartY + static_cast<float>(i) * rowH;
@@ -541,16 +615,36 @@ void DrawArmourWidget(bool menuOpen) {
         const ImVec2 pointsSize = valueFont->CalcTextSizeA(numberFont, FLT_MAX, 0.0f, points);
         const float ratio = showValue ? static_cast<float>(slot.remaining) / static_cast<float>(slot.maxDurability)
                                       : 0.0f;
-        const ImU32 numberColor =
-            !showValue ? Col(ImVec4(0.95f, 0.96f, 0.98f, 0.34f))
-                       : (ratio < 0.25f ? Col(ImVec4(0.96f, 0.48f, 0.32f, 1.0f)) : Col(kSilver));
+        const ImU32 numberColor = showValue ? DurabilityColor(ratio) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.34f));
         dl->AddText(valueFont, numberFont,
                     ImVec2(numberRight - pointsSize.x, rowY + (rowH - pointsSize.y) * 0.5f - Px(1.0f)), numberColor,
                     points);
 
-        DrawArmourIcon(dl, i, ImVec2(minPos.x + Px(128.0f), rowY + (rowH - iconSize) * 0.5f), pixel, !showValue,
-                       slot.enchanted);
+        DrawArmourSprite(dl, i, slot.material, slot.present,
+                         ImVec2(minPos.x + Px(136.0f), rowY + (rowH - iconSize) * 0.5f), iconSize, !slot.present,
+                         slot.enchanted);
     }
+
+    // Footer: offhand item and potion/arrow counts from the player inventory.
+    const float footerY = minPos.y + Px(166.0f);
+    dl->AddLine(ImVec2(minPos.x + Px(14.0f), footerY), ImVec2(maxPos.x - Px(14.0f), footerY), Col(kBorder, 0.60f),
+                Px(1.0f));
+    const char* offhandText = "Offhand: --";
+    ImVec4 offhandColor(0.95f, 0.96f, 0.98f, 0.48f);
+    if (g_ArmourOffhandKind == 1) {
+        offhandText = "Offhand: Totem";
+        offhandColor = ImVec4(0.98f, 0.86f, 0.42f, 1.0f);
+    } else if (g_ArmourOffhandKind == 2) {
+        offhandText = "Offhand: Shield";
+        offhandColor = ImVec4(0.72f, 0.84f, 0.98f, 1.0f);
+    } else if (g_ArmourOffhandKind == 3) {
+        offhandText = "Offhand: Item";
+    }
+    dl->AddText(body, Px(12.5f), Add(minPos, Px2(16.0f, 174.0f)), Col(offhandColor), offhandText);
+    char counts[64] = {};
+    std::snprintf(counts, sizeof(counts), "Potions %d   Arrows %d", g_ArmourPotionCount, g_ArmourArrowCount);
+    dl->AddText(body, Px(12.5f), Add(minPos, Px2(16.0f, 192.0f)),
+                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), counts);
 }
 
 void DrawKeystrokesPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec2& previewMax) {
@@ -568,17 +662,95 @@ void DrawKeystrokesPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec
 }
 
 void DrawArmourPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec2& previewMax) {
-    const float pixel = Px(2.4f);
-    const float iconSize = pixel * 10.0f;
-    const float gap = Px(22.0f);
+    const float iconSize = Px(36.0f);
+    const float gap = Px(16.0f);
     const float totalW = iconSize * 4.0f + gap * 3.0f;
     const float x0 = previewMin.x + (previewMax.x - previewMin.x - totalW) * 0.5f;
     const float y0 = previewMin.y + (previewMax.y - previewMin.y - iconSize) * 0.5f;
     for (int i = 0; i < 4; ++i) {
-        const bool showValue = g_ArmourSlots[i].present && g_ArmourSlots[i].maxDurability > 0;
-        DrawArmourIcon(dl, i, ImVec2(x0 + static_cast<float>(i) * (iconSize + gap), y0), pixel, !showValue,
-                       g_ArmourSlots[i].enchanted);
+        const bool present = g_ArmourSlots[i].present;
+        DrawArmourSprite(dl, i, g_ArmourSlots[i].material, present,
+                         ImVec2(x0 + static_cast<float>(i) * (iconSize + gap), y0), iconSize, !present,
+                         g_ArmourSlots[i].enchanted);
     }
+}
+
+void DrawCoordinatesWidget(bool menuOpen) {
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.DisplaySize.x < Px(300.0f) || io.DisplaySize.y < Px(200.0f)) {
+        return;
+    }
+    const mc::CoordinatesSample sample = mc::GetCoordinatesSample();
+    const ImVec2 size = Px2(268.0f, 86.0f);
+    DragContext ctx = BeginHudWidgetDrag("##CoordsDrag", "##coords_drag", g_CoordsPosNorm, size, menuOpen);
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    ImFont* body = BodyFont();
+    ImFont* valueFont = ValueFont();
+    const ImVec2 minPos = ctx.pos;
+    const ImVec2 maxPos = Add(minPos, size);
+    DrawGlassWidgetPanel(dl, minPos, maxPos);
+    dl->AddText(body, Px(14.5f), Add(minPos, Px2(16.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)),
+                "COORDINATES");
+    char text[96] = {};
+    if (sample.valid) {
+        std::snprintf(text, sizeof(text), "X %.1f  Y %.1f  Z %.1f", sample.x, sample.y, sample.z);
+    } else {
+        std::snprintf(text, sizeof(text), "X --  Y --  Z --");
+    }
+    dl->AddText(valueFont, valueFont->FontSize * 0.50f, Add(minPos, Px2(16.0f, 34.0f)),
+                sample.valid ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.40f)), text);
+}
+
+void DrawPingWidget(bool menuOpen) {
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.DisplaySize.x < Px(240.0f) || io.DisplaySize.y < Px(200.0f)) {
+        return;
+    }
+    const mc::CoordinatesSample sample = mc::GetCoordinatesSample();
+    const ImVec2 size = Px2(160.0f, 86.0f);
+    DragContext ctx = BeginHudWidgetDrag("##PingDrag", "##ping_drag", g_PingPosNorm, size, menuOpen);
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    ImFont* body = BodyFont();
+    ImFont* valueFont = ValueFont();
+    const ImVec2 minPos = ctx.pos;
+    const ImVec2 maxPos = Add(minPos, size);
+    DrawGlassWidgetPanel(dl, minPos, maxPos);
+    dl->AddText(body, Px(14.5f), Add(minPos, Px2(16.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "PING");
+    char text[32] = {};
+    if (sample.pingMs >= 0) {
+        std::snprintf(text, sizeof(text), "%d ms", sample.pingMs);
+    } else {
+        std::snprintf(text, sizeof(text), "-- ms");
+    }
+    const ImU32 color = sample.pingMs < 0 ? Col(ImVec4(0.95f, 0.96f, 0.98f, 0.42f))
+                                          : (sample.pingMs < 80 ? Col(kSilver)
+                                                                : (sample.pingMs < 160
+                                                                       ? Col(ImVec4(0.98f, 0.86f, 0.42f, 1.0f))
+                                                                       : Col(kCrimson)));
+    dl->AddText(valueFont, valueFont->FontSize * 0.62f, Add(minPos, Px2(16.0f, 30.0f)), color, text);
+}
+
+void DrawSprintIndicatorPill() {
+    ImGuiIO& io = ImGui::GetIO();
+    if (!mc::IsToggleSprintEngaged() || io.DisplaySize.x < Px(200.0f) || io.DisplaySize.y < Px(120.0f)) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    ImFont* body = BodyFont();
+    const char* label = "SPRINTING";
+    const float fontSize = Px(12.5f);
+    const ImVec2 textSize = body->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label);
+    const float h = Px(26.0f);
+    const float w = textSize.x + Px(34.0f);
+    const ImVec2 minPos(io.DisplaySize.x * 0.5f - w * 0.5f, Px(52.0f));
+    const ImVec2 maxPos(minPos.x + w, minPos.y + h);
+    dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.04f, 0.04f, 0.05f, 0.68f)), h * 0.5f);
+    dl->AddRect(minPos, maxPos, Col(kCrimson, 0.72f), h * 0.5f, 0, Px(1.0f));
+    const float pulse = 0.55f + 0.45f * std::sin(static_cast<float>(ImGui::GetTime()) * 6.0f);
+    dl->AddCircleFilled(ImVec2(minPos.x + Px(14.0f), minPos.y + h * 0.5f), Px(3.5f),
+                        Col(ImVec4(kCrimson.x, kCrimson.y, kCrimson.z, 0.55f + 0.45f * pulse)), 16);
+    dl->AddText(body, fontSize, ImVec2(minPos.x + Px(24.0f), minPos.y + (h - textSize.y) * 0.5f), Col(kSilver),
+                label);
 }
 
 // Small translucent pill shown for the first 8 seconds after injection.
@@ -765,6 +937,26 @@ void DrawCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, const char
     ToggleSwitch(id, value, animation);
 }
 
+void DrawModuleCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, const char* id, mc::Module* module,
+                             float* animation, const char* status, const ImVec4& statusColor) {
+    const float switchH = Px(28.0f);
+    const ImVec2 switchPos(cardMin.x + Px(14.0f), cardMin.y + cardSize.y - Px(14.0f) - switchH);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* body = BodyFont();
+    const float statusFont = Px(13.0f);
+    const ImVec2 statusSize = body->CalcTextSizeA(statusFont, FLT_MAX, 0.0f, status);
+    dl->AddText(body, statusFont,
+                ImVec2(cardMin.x + cardSize.x - Px(14.0f) - statusSize.x,
+                       switchPos.y + (switchH - statusSize.y) * 0.5f),
+                Col(statusColor), status);
+    ImGui::SetCursorScreenPos(switchPos);
+    bool enabled = module != nullptr && module->IsEnabled();
+    const bool clicked = ToggleSwitch(id, &enabled, animation);
+    if (clicked && module != nullptr) {
+        module->Toggle();
+    }
+}
+
 void DrawCenteredText(ImDrawList* dl, ImFont* font, float fontSize, const ImVec2& previewMin,
                       const ImVec2& previewMax, ImU32 color, const char* text) {
     const ImVec2 size = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
@@ -911,6 +1103,127 @@ void DrawHudTab() {
         const char* status = !g_ArmourEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
         const ImVec4 statusColor = !g_ArmourEnabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
         DrawCardToggleRow(cardMin, cardSize, "##armour_toggle", &g_ArmourEnabled, &g_ArmourAnim, status, statusColor);
+    }
+
+    // ---- Row 3, left: Ping & Coordinates ------------------------------------
+    {
+        const float thirdRowY = secondRowY + cardH + rowGap;
+        const ImVec2 cardMin(x, thirdRowY);
+        const ImVec2 cardSize(cardW, cardH);
+        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "Ping & Coordinates",
+                                               "Draggable XYZ and RakNet ping widgets");
+        mc::CoordinatesSample sample = mc::GetCoordinatesSample();
+        char coordText[64] = {};
+        char pingText[32] = {};
+        if (sample.valid) {
+            std::snprintf(coordText, sizeof(coordText), "X %.0f  Y %.0f  Z %.0f", sample.x, sample.y, sample.z);
+        } else {
+            std::snprintf(coordText, sizeof(coordText), "X --  Y --  Z --");
+        }
+        if (sample.pingMs >= 0) {
+            std::snprintf(pingText, sizeof(pingText), "%d ms", sample.pingMs);
+        } else {
+            std::snprintf(pingText, sizeof(pingText), "-- ms");
+        }
+        DrawCenteredText(dl, valueFont, previewValueFont * 0.62f, geo.previewMin, geo.previewMax,
+                         Col(kSilver), coordText);
+        const ImVec2 pingSize = BodyFont()->CalcTextSizeA(Px(12.5f), FLT_MAX, 0.0f, pingText);
+        dl->AddText(BodyFont(), Px(12.5f),
+                    ImVec2(geo.previewMax.x - Px(10.0f) - pingSize.x, geo.previewMax.y - Px(18.0f)),
+                    sample.pingMs >= 0 ? Col(ImVec4(0.75f, 0.90f, 0.98f, 1.0f)) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.38f)),
+                    pingText);
+        mc::Module* module = mc::ModuleManager::Get().Find("Ping & Coordinates");
+        const bool enabled = module != nullptr && module->IsEnabled();
+        const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
+        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
+        DrawModuleCardToggleRow(cardMin, cardSize, "##ping_coords_module", module, &g_PingCoordsAnim, status,
+                                statusColor);
+    }
+}
+
+void DrawPvPTab() {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* title = TitleFont();
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float x = origin.x;
+    const float y = origin.y;
+    const bool inWorld = input::IsInWorld();
+
+    DrawEyebrowAndHeading(origin, "PVP  /  COMBAT MODULES", "PvP Modules",
+                          "Combat movement and input helpers for Bedrock PvP.");
+
+    const float gap = Px(12.0f);
+    const float cardW = (width - gap) * 0.5f;
+    const float cardH = Px(168.0f);
+    const float cardsY = y + Px(96.0f);
+    const ImVec4 worldOnlyColor(0.96f, 0.72f, 0.38f, 0.92f);
+    const ImVec4 disabledColor(0.95f, 0.96f, 0.98f, 0.42f);
+
+    mc::Module* sprint = mc::ModuleManager::Get().Find("Toggle Sprint");
+    {
+        const ImVec2 cardMin(x, cardsY);
+        const ImVec2 cardSize(cardW, cardH);
+        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "Toggle Sprint", "Auto sprint while moving forward");
+        const char* previewText = (sprint != nullptr && sprint->IsEnabled() && inWorld)
+                                      ? (mc::IsToggleSprintEngaged() ? "Sprinting" : "Ready")
+                                      : "Toggle Sprint";
+        DrawCenteredText(dl, title, title->FontSize * 0.66f, geo.previewMin, geo.previewMax,
+                         (mc::IsToggleSprintEngaged() && inWorld) ? Col(kCrimson) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.55f)),
+                         previewText);
+        const bool enabled = sprint != nullptr && sprint->IsEnabled();
+        const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
+        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
+        DrawModuleCardToggleRow(cardMin, cardSize, "##toggle_sprint_module", sprint, &g_SprintAnim, status,
+                                statusColor);
+    }
+}
+
+void DrawQolTab() {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* title = TitleFont();
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float x = origin.x;
+    const float y = origin.y;
+    const bool inWorld = input::IsInWorld();
+
+    DrawEyebrowAndHeading(origin, "QOL  /  QUALITY OF LIFE", "QoL Modules",
+                          "Camera and input conveniences designed for Bedrock.");
+
+    const float gap = Px(12.0f);
+    const float cardW = (width - gap) * 0.5f;
+    const float cardH = Px(168.0f);
+    const float cardsY = y + Px(96.0f);
+    const ImVec4 worldOnlyColor(0.96f, 0.72f, 0.38f, 0.92f);
+    const ImVec4 disabledColor(0.95f, 0.96f, 0.98f, 0.42f);
+
+    mc::Module* zoom = mc::ModuleManager::Get().Find("Java Zoom");
+    {
+        const ImVec2 cardMin(x, cardsY);
+        const ImVec2 cardSize(cardW, cardH);
+        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "Java Zoom", "Hold C  /  Wheel 1.5x-12x");
+        const char* previewText = (zoom != nullptr && zoom->IsEnabled()) ? "Hold C to zoom smoothly" : "Java Zoom";
+        DrawCenteredText(dl, title, title->FontSize * 0.62f, geo.previewMin, geo.previewMax,
+                         Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), previewText);
+        const bool enabled = zoom != nullptr && zoom->IsEnabled();
+        const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
+        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
+        DrawModuleCardToggleRow(cardMin, cardSize, "##java_zoom_module", zoom, &g_ZoomAnim, status, statusColor);
+    }
+    {
+        const ImVec2 cardMin(x + cardW + gap, cardsY);
+        const ImVec2 cardSize(cardW, cardH);
+        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "Freelook", "Hold V or Left Alt  /  360 orbit");
+        mc::Module* freeModule = mc::ModuleManager::Get().Find("Freelook");
+        const char* previewText = (freeModule != nullptr && freeModule->IsEnabled()) ? "Camera orbit active" : "Freelook";
+        DrawCenteredText(dl, title, title->FontSize * 0.62f, geo.previewMin, geo.previewMax,
+                         Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), previewText);
+        const bool enabled = freeModule != nullptr && freeModule->IsEnabled();
+        const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
+        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
+        DrawModuleCardToggleRow(cardMin, cardSize, "##freelook_module", freeModule, &g_FreelookAnim, status,
+                                statusColor);
     }
 }
 
@@ -1082,17 +1395,16 @@ bool DrawClickGui() {
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, Px(10.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Px2(18.0f, 18.0f));
         if (ImGui::BeginChild("##content_card", ImVec2(cardW, cardH), ImGuiChildFlags_Borders,
-                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
-                                  ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
+                              ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
             switch (g_ActiveTab) {
             case 0:
                 DrawPerformanceTab();
                 break;
             case 1:
-                DrawPlaceholderTab("PVP  /  COMBAT MODULES", "PvP", "PvP modules will live here.");
+                DrawPvPTab();
                 break;
             case 2:
-                DrawPlaceholderTab("QOL  /  QUALITY OF LIFE", "QoL", "Convenience modules will live here.");
+                DrawQolTab();
                 break;
             case 3:
                 DrawHudTab();
@@ -1188,11 +1500,28 @@ void SetArmourHudState(const ArmourHudSlot slots[4]) {
         slot.maxDurability = std::max(0, slot.maxDurability);
         if (slot.present && slot.maxDurability > 0) {
             slot.remaining = std::min(slot.remaining, slot.maxDurability);
-        } else {
+        } else if (!slot.present) {
             slot = ArmourHudSlot{};
+        } else {
+            slot.remaining = 0;
+            slot.maxDurability = 0;
         }
         g_ArmourSlots[i] = slot;
     }
+}
+
+void SetArmourHudInventory(int offhandKind, int potions, int arrows) {
+    g_ArmourOffhandKind = std::clamp(offhandKind, 0, 3);
+    g_ArmourPotionCount = std::max(0, potions);
+    g_ArmourArrowCount = std::max(0, arrows);
+}
+
+void SetArmourAtlasTexture(std::uint64_t textureId) {
+    g_ArmourAtlasReady = textureId != 0;
+}
+
+const std::vector<ArmourSpriteCommand>& GetArmourSprites() {
+    return g_ArmourSprites;
 }
 
 void ApplyTheme() {
@@ -1264,6 +1593,7 @@ void ApplyTheme() {
 }
 
 bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs) {
+    g_ArmourSprites.clear();
     const bool inWorld = input::IsInWorld();
     UpdateHudMetrics(menuOpen, inWorld);
 
@@ -1284,6 +1614,15 @@ bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs)
         }
         if (g_ArmourEnabled) {
             DrawArmourWidget(menuOpen);
+        }
+        mc::Module* pingCoords = mc::ModuleManager::Get().Find("Ping & Coordinates");
+        if (pingCoords != nullptr && pingCoords->IsEnabled()) {
+            DrawCoordinatesWidget(menuOpen);
+            DrawPingWidget(menuOpen);
+        }
+        mc::Module* sprint = mc::ModuleManager::Get().Find("Toggle Sprint");
+        if (sprint != nullptr && sprint->IsEnabled()) {
+            DrawSprintIndicatorPill();
         }
     }
 

@@ -28,8 +28,19 @@ bool IsInWorld();
 // is the foreground window.
 bool IsGameForeground();
 
-// Unfiltered keyboard read for Aetherium's own UI (Keystrokes, CPS).
+// Unfiltered keyboard read for Aetherium's own UI (Keystrokes, CPS, module keybinds).
 bool RawKeyDown(int virtualKey);
+
+// True when the game is focused, the ClickGUI is closed, and the cursor looks
+// captured for gameplay (so chat/inventory screens suppress module keybinds).
+bool IsGameplayInputActive();
+
+// Mouse wheel messages captured in OverlayWndProc. ConsumeWheelSteps returns
+// accumulated wheel notches (120 units per notch) and resets them. While wheel
+// swallowing is enabled the wheel message never reaches the game (blocks the
+// hotbar scroll during Java Zoom).
+void SetSwallowWheel(bool swallow);
+int ConsumeWheelSteps();
 
 // While the ClickGUI is open: neutral ShowCursor probe that keeps the OS cursor
 // visible and unclips it. No-op while closed.

@@ -17,11 +17,23 @@ namespace aetherium::mc {
 namespace {
 
 constexpr std::uint32_t kActorEquipmentComponentHash = 0xB06141A9u;
-constexpr std::size_t kActorEquipmentComponentSize = 0x10; // handContainer + armorContainer
+constexpr std::uint32_t kStateVectorComponentHash = 0x1B5D5238u;
+constexpr std::uint32_t kActorRotationComponentHash = 0x75DF36B7u;
+constexpr std::uint32_t kMoveInputComponentHash = 0x018B1887u;
+constexpr std::uint32_t kActorDataFlagComponentHash = 0xC67426F3u;
+constexpr std::size_t kActorEquipmentComponentSize = 0x10; // offhandContainer + armorContainer
+constexpr std::size_t kStateVectorComponentSize = 0x24;
+constexpr std::size_t kActorRotationComponentSize = 0x10;
+constexpr std::size_t kMoveInputComponentSize = 0x64;
+constexpr std::size_t kActorDataFlagComponentSize = 0x10;
 constexpr std::size_t kItemStackMinSize = 0x80;
 
 // Verified Minecraft Bedrock 1.26.71 build constants.
 constexpr std::uintptr_t kClientInstanceVtableRva2671 = 0x105DB3E0ULL;
+constexpr std::uintptr_t kItemMaxDurabilityRva2671 = 0x3504880ULL;
+constexpr std::uintptr_t kItemIsEnchantedRva2671 = 0x3250320ULL;
+constexpr int kItemMaxDurabilityVtableSlot2671 = 35; // byte offset 0x118
+constexpr int kItemIsEnchantedVtableSlot2671 = 39;    // byte offset 0x138
 constexpr std::uintptr_t kDurabilityGlobalRva2671 = 0x13923608ULL;
 constexpr std::uintptr_t kDurabilityStringRva2671 = 0x1080DCDEULL;
 constexpr std::uint64_t kDurabilityHash2671 = 0xAF6188C968455991ULL;
@@ -68,7 +80,10 @@ using GetLocalPlayerFn = void*(__fastcall*)(void*);
 using GetGuiDataFn = void(__fastcall*)(void*, GuiDataNop*);
 using StackU16Fn = std::uint16_t(__fastcall*)(void*);
 using StackBoolFn = bool(__fastcall*)(void*);
+using ItemStackBoolFn = bool(__fastcall*)(void*, void*);
 using ItemIntFn = int(__fastcall*)(void*);
+using PingFn = int(__fastcall*)(void*, void*);
+using PingIntFn = int(__fastcall*)(void*);
 using ItemComponentFn = void*(__fastcall*)(void*, const HashedString26*);
 
 ScreenViewSetupAndRenderFn oSetupAndRender = nullptr;
@@ -95,6 +110,16 @@ HashedString26 g_Durability26{};
 bool g_Durability26Valid = false;
 std::int32_t g_GuiDataOffset = 0x668;
 int g_GetItemVtableIndex = 7;
+std::uintptr_t g_PlayerInventoryMemberOffset = 0;
+
+// Cached runtime-probed FOV field offsets on ClientInstance.
+struct FovFieldCache {
+    bool probed = false;
+    bool valid = false;
+    std::uintptr_t offsetX = 0;
+    std::uintptr_t offsetY = 0;
+};
+FovFieldCache g_FovFields;
 
 // ---------------------------------------------------------------------------
 // Diagnostics helpers
@@ -332,6 +357,78 @@ bool SehCallStackBool(void* fn, void* self, bool* out) {
 #else
     if (out != nullptr) {
         *out = reinterpret_cast<StackBoolFn>(fn)(self);
+    }
+    return true;
+#endif
+}
+
+bool SehCallItemStackBool(void* fn, void* item, void* stack, bool* out) {
+    if (out != nullptr) {
+        *out = false;
+    }
+#if defined(_MSC_VER)
+    __try {
+        if (out != nullptr) {
+            *out = reinterpret_cast<ItemStackBoolFn>(fn)(item, stack);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out != nullptr) {
+            *out = false;
+        }
+        return false;
+    }
+#else
+    if (out != nullptr) {
+        *out = reinterpret_cast<ItemStackBoolFn>(fn)(item, stack);
+    }
+    return true;
+#endif
+}
+
+bool SehCallPing2(void* fn, void* self, void* guid, int* out) {
+    if (out != nullptr) {
+        *out = -1;
+    }
+#if defined(_MSC_VER)
+    __try {
+        if (out != nullptr) {
+            *out = reinterpret_cast<PingFn>(fn)(self, guid);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out != nullptr) {
+            *out = -1;
+        }
+        return false;
+    }
+#else
+    if (out != nullptr) {
+        *out = reinterpret_cast<PingFn>(fn)(self, guid);
+    }
+    return true;
+#endif
+}
+
+bool SehCallPing1(void* fn, void* self, int* out) {
+    if (out != nullptr) {
+        *out = -1;
+    }
+#if defined(_MSC_VER)
+    __try {
+        if (out != nullptr) {
+            *out = reinterpret_cast<PingIntFn>(fn)(self);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out != nullptr) {
+            *out = -1;
+        }
+        return false;
+    }
+#else
+    if (out != nullptr) {
+        *out = reinterpret_cast<PingIntFn>(fn)(self);
     }
     return true;
 #endif
@@ -1024,31 +1121,50 @@ void* ResolveItem(void* stack) {
 int ReadMaxDurability(void* stack, void* item) {
     const ModuleInfo& info = GetModuleInfo();
     if (IsModern26(info)) {
-        // 1.26.71: Item::vtable byte offset 0xc0 (index 24) with the static
-        // "minecraft:durability" HashedString returns the component pointer;
-        // max durability is the dword at component+0x10.
-        if (item == nullptr || !g_Durability26Valid) {
+        // 26.x: Item::getMaxDurability is Item vtable slot 35 (0x118). It
+        // resolves the "minecraft:durability" component internally and returns
+        // the max durability as a uint16. On verified 1.26.71 also call the
+        // resolved address directly in case the vtable base changed.
+        if (item == nullptr) {
             return 0;
         }
+        void* fn = nullptr;
         void** vtable = static_cast<void**>(SafeReadPointer(item));
-        if (vtable == nullptr || !IsReadableMemory(vtable, sizeof(void*) * 25)) {
+        if (vtable != nullptr &&
+            IsReadableMemory(vtable, sizeof(void*) * (kItemMaxDurabilityVtableSlot2671 + 1))) {
+            void* candidate = SafeReadPointer(&vtable[kItemMaxDurabilityVtableSlot2671]);
+            if (candidate != nullptr && LooksLikeGameCode(candidate)) {
+                fn = candidate;
+            }
+        }
+        if (fn == nullptr && IsVersion2671(info) && info.base != 0) {
+            fn = reinterpret_cast<void*>(info.base + kItemMaxDurabilityRva2671);
+        }
+        if (fn != nullptr) {
+            std::uint16_t value = 0;
+            if (SehCallStackU16(fn, item, &value) && value > 0 && value < 100000u) {
+                return static_cast<int>(value);
+            }
+        }
+        // Fallback: legacy component lookup through Item vtable +0xC0.
+        if (!g_Durability26Valid) {
             return 0;
         }
-        void* fn = SafeReadPointer(&vtable[24]);
-        if (fn == nullptr || !LooksLikeGameCode(fn)) {
-            return 0;
+        if (vtable != nullptr && IsReadableMemory(vtable, sizeof(void*) * 25)) {
+            void* componentFn = SafeReadPointer(&vtable[24]);
+            if (componentFn != nullptr && LooksLikeGameCode(componentFn)) {
+                void* component = nullptr;
+                if (SehCallItemComponent(componentFn, item, &g_Durability26, &component) && component != nullptr &&
+                    IsReadableMemory(component, 0x14)) {
+                    std::uint16_t value = 0;
+                    if (SafeReadBytes(static_cast<unsigned char*>(component) + 0x10, &value, sizeof(value)) &&
+                        value > 0 && value < 100000u) {
+                        return static_cast<int>(value);
+                    }
+                }
+            }
         }
-        void* component = nullptr;
-        if (!SehCallItemComponent(fn, item, &g_Durability26, &component) || component == nullptr ||
-            !IsReadableMemory(component, 0x14)) {
-            return 0;
-        }
-        std::uint32_t maxDurability = 0;
-        if (!SafeReadBytes(static_cast<unsigned char*>(component) + 0x10, &maxDurability, sizeof(maxDurability)) ||
-            maxDurability == 0 || maxDurability >= 100000u) {
-            return 0;
-        }
-        return static_cast<int>(maxDurability);
+        return 0;
     }
 
     if (g_MaxDamageFn != 0) {
@@ -1099,7 +1215,36 @@ int ReadDamageValue(void* stack, int maxDurability) {
     return 0;
 }
 
-bool IsEnchanted(void* stack) {
+bool IsEnchanted(void* stack, void* item) {
+    const ModuleInfo& info = GetModuleInfo();
+    if (IsModern26(info)) {
+        // 26.71 Item vtable slot 39 (0x138) is Item::isEnchanted(ItemStack*),
+        // called as (Item* this, ItemStack* stack). It checks the stack's
+        // "ench" NBT tag and falls back to the item's enchant flag.
+        if (stack == nullptr || item == nullptr) {
+            return false;
+        }
+        void* fn = nullptr;
+        void** vtable = static_cast<void**>(SafeReadPointer(item));
+        if (vtable != nullptr &&
+            IsReadableMemory(vtable, sizeof(void*) * (kItemIsEnchantedVtableSlot2671 + 1))) {
+            void* candidate = SafeReadPointer(&vtable[kItemIsEnchantedVtableSlot2671]);
+            if (candidate != nullptr && LooksLikeGameCode(candidate)) {
+                fn = candidate;
+            }
+        }
+        if (fn == nullptr && IsVersion2671(info) && info.base != 0) {
+            fn = reinterpret_cast<void*>(info.base + kItemIsEnchantedRva2671);
+        }
+        if (fn == nullptr) {
+            return false;
+        }
+        bool value = false;
+        if (!SehCallItemStackBool(fn, item, stack, &value)) {
+            return false;
+        }
+        return value;
+    }
     if (g_IsEnchantedFn == 0) {
         return false;
     }
@@ -1108,6 +1253,353 @@ bool IsEnchanted(void* stack) {
         return false;
     }
     return value;
+}
+
+bool WriteBytesSafe(void* dst, const void* src, std::size_t size) {
+    if (dst == nullptr || src == nullptr || size == 0) {
+        return false;
+    }
+    SIZE_T written = 0;
+    return WriteProcessMemory(GetCurrentProcess(), dst, src, size, &written) != FALSE && written == size;
+}
+
+bool ReadMsStdString(const void* object, char* out, std::size_t capacity) {
+    if (out == nullptr || capacity < 2 || object == nullptr || !IsReadableMemory(object, 0x20)) {
+        return false;
+    }
+    out[0] = '\0';
+    const unsigned char* base = static_cast<const unsigned char*>(object);
+    std::uint64_t length = 0;
+    std::uint64_t capField = 0;
+    if (!SafeReadBytes(base + 0x10, &length, sizeof(length)) ||
+        !SafeReadBytes(base + 0x18, &capField, sizeof(capField))) {
+        return false;
+    }
+    if (length == 0 || length >= capacity || length > 127) {
+        return false;
+    }
+    const void* data = base; // MSVC std::string stores <=15 chars inline at +0
+    if (capField >= 16) {
+        data = SafeReadPointer(base);
+        if (data == nullptr || !IsReadableMemory(data, static_cast<std::size_t>(length))) {
+            return false;
+        }
+    }
+    char temp[128] = {};
+    if (!SafeReadBytes(data, temp, static_cast<std::size_t>(length))) {
+        return false;
+    }
+    temp[length] = '\0';
+    for (std::size_t i = 0; i < length; ++i) {
+        const unsigned char c = static_cast<unsigned char>(temp[i]);
+        if (c < 0x20 || c > 0x7E) {
+            return false;
+        }
+    }
+    std::memcpy(out, temp, static_cast<std::size_t>(length) + 1);
+    return true;
+}
+
+bool ReadItemNameLower(void* item, char* out, std::size_t capacity) {
+    if (item == nullptr || out == nullptr || capacity < 2) {
+        return false;
+    }
+    // 26.x Item::name is an MSVC std::string at +0xD0 (older builds +0xD8).
+    static const std::uintptr_t kNameOffsets[] = { 0xD0, 0xD8 };
+    char raw[128] = {};
+    for (std::uintptr_t offset : kNameOffsets) {
+        if (!IsReadableMemory(static_cast<unsigned char*>(item) + offset, 0x20)) {
+            continue;
+        }
+        if (!ReadMsStdString(static_cast<unsigned char*>(item) + offset, raw, sizeof(raw))) {
+            continue;
+        }
+        std::size_t length = std::strlen(raw);
+        if (length == 0 || length >= capacity) {
+            continue;
+        }
+        for (std::size_t i = 0; i < length; ++i) {
+            char c = raw[i];
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+            out[i] = c;
+        }
+        out[length] = '\0';
+        return true;
+    }
+    return false;
+}
+
+int ClassifyArmourMaterial(const char* lowerName) {
+    if (lowerName == nullptr || lowerName[0] == '\0') {
+        return 0;
+    }
+    if (std::strstr(lowerName, "netherite") != nullptr) return static_cast<int>(ArmourMaterial::Netherite);
+    if (std::strstr(lowerName, "diamond") != nullptr) return static_cast<int>(ArmourMaterial::Diamond);
+    if (std::strstr(lowerName, "gold") != nullptr) return static_cast<int>(ArmourMaterial::Gold);
+    if (std::strstr(lowerName, "chain") != nullptr) return static_cast<int>(ArmourMaterial::Chainmail);
+    if (std::strstr(lowerName, "iron") != nullptr) return static_cast<int>(ArmourMaterial::Iron);
+    if (std::strstr(lowerName, "leather") != nullptr) return static_cast<int>(ArmourMaterial::Leather);
+    return 0;
+}
+
+int InferMaterialFromDurability(int piece, int maxDurability) {
+    if (piece < 0 || piece > 3 || maxDurability <= 0) {
+        return 0;
+    }
+    // Vanilla armour durability per piece: helmet/chest/legs/boots.
+    static const int kDurations[][4] = {
+        { 55, 80, 75, 65 },       // Leather
+        { 165, 240, 225, 195 },   // Chainmail (same values as iron)
+        { 77, 112, 105, 91 },     // Gold
+        { 363, 528, 495, 429 },   // Diamond
+        { 407, 592, 555, 481 },   // Netherite
+    };
+    static const int kMaterials[] = {
+        static_cast<int>(ArmourMaterial::Leather),
+        static_cast<int>(ArmourMaterial::Iron), // chainmail/iron share values; prefer iron
+        static_cast<int>(ArmourMaterial::Gold),
+        static_cast<int>(ArmourMaterial::Diamond),
+        static_cast<int>(ArmourMaterial::Netherite),
+    };
+    for (std::size_t i = 0; i < sizeof(kMaterials) / sizeof(kMaterials[0]); ++i) {
+        if (std::abs(kDurations[i][piece] - maxDurability) <= 2) {
+            return kMaterials[i];
+        }
+    }
+    return 0;
+}
+
+int ClassifyOffhandItem(const char* lowerName) {
+    if (lowerName == nullptr || lowerName[0] == '\0') {
+        return static_cast<int>(OffhandKind::Other);
+    }
+    if (std::strstr(lowerName, "totem") != nullptr) return static_cast<int>(OffhandKind::Totem);
+    if (std::strstr(lowerName, "shield") != nullptr) return static_cast<int>(OffhandKind::Shield);
+    return static_cast<int>(OffhandKind::Other);
+}
+
+void* LookupActorComponent(void* actor, std::uint32_t typeHash, std::size_t stride) {
+    if (actor == nullptr || !IsReadableMemory(actor, 0x20)) {
+        return nullptr;
+    }
+    void* registry = SafeReadPointer(static_cast<unsigned char*>(actor) + 0x10);
+    std::uint32_t entity = 0;
+    if (registry == nullptr || !SafeReadU32(static_cast<unsigned char*>(actor) + 0x18, entity)) {
+        return nullptr;
+    }
+    void* storage = nullptr;
+    if (g_EnttAssure != 0) {
+        storage = SehCallAssure(reinterpret_cast<void*>(g_EnttAssure), registry, typeHash);
+    }
+    if (storage == nullptr) {
+        storage = FindComponentStorageRaw(registry, typeHash);
+    }
+    if (storage == nullptr) {
+        return nullptr;
+    }
+    return LookupComponent(storage, entity, stride);
+}
+
+void* ResolveLocalPlayerForModule() {
+    void* client = GetClientInstance();
+    if (client == nullptr) {
+        return nullptr;
+    }
+    const ModuleInfo& info = GetModuleInfo();
+    const bool modern = IsModern26(info);
+    int slots[2] = { modern ? 19 : 30, modern ? 22 : -1 };
+    void* fallback = nullptr;
+    for (int slot : slots) {
+        if (slot < 0) {
+            continue;
+        }
+        void* actor = CallPlayerFromSlot(client, slot);
+        if (actor == nullptr) {
+            continue;
+        }
+        if (fallback == nullptr) {
+            fallback = actor;
+        }
+        EquipmentLookup lookup = ResolveEquipmentForActor(actor);
+        if (lookup.equipment != nullptr) {
+            return actor;
+        }
+    }
+    return fallback;
+}
+
+bool LooksLikeInventory(void* inventory, int getItemIndex) {
+    if (inventory == nullptr || !IsReadableMemory(inventory, 0x20)) {
+        return false;
+    }
+    void** vtable = static_cast<void**>(SafeReadPointer(inventory));
+    if (vtable == nullptr ||
+        !IsReadableMemory(vtable, sizeof(void*) * (static_cast<std::size_t>(getItemIndex) + 1))) {
+        return false;
+    }
+    if (!LooksLikeGameCode(SafeReadPointer(&vtable[getItemIndex]))) {
+        return false;
+    }
+    if (!LooksLikeGameCode(SafeReadPointer(&vtable[0])) || !LooksLikeGameCode(SafeReadPointer(&vtable[1]))) {
+        return false;
+    }
+    return true;
+}
+
+void* FindPlayerInventory(void* player, int getItemIndex) {
+    if (player == nullptr || !IsReadableMemory(player, 0x200)) {
+        return nullptr;
+    }
+    auto checkOffset = [&](std::uintptr_t offset) -> void* {
+        if (!IsReadableMemory(static_cast<unsigned char*>(player) + offset, 0xC8)) {
+            return nullptr;
+        }
+        int selected = -1;
+        if (!SafeReadBytes(static_cast<unsigned char*>(player) + offset + 0x10, &selected, sizeof(selected)) ||
+            selected < 0 || selected > 63) {
+            return nullptr;
+        }
+        void* inventory = SafeReadPointer(static_cast<unsigned char*>(player) + offset + 0xC0);
+        return LooksLikeInventory(inventory, getItemIndex) ? inventory : nullptr;
+    };
+    if (g_PlayerInventoryMemberOffset != 0) {
+        if (void* inventory = checkOffset(g_PlayerInventoryMemberOffset)) {
+            return inventory;
+        }
+        g_PlayerInventoryMemberOffset = 0;
+    }
+    static ULONGLONG lastScanMs = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (lastScanMs != 0 && now - lastScanMs < 2000) {
+        return nullptr;
+    }
+    lastScanMs = now;
+    for (std::uintptr_t offset = 0x100; offset <= 0x2800; offset += 8) {
+        if (void* inventory = checkOffset(offset)) {
+            g_PlayerInventoryMemberOffset = offset;
+            Log("MC: PlayerInventory resolved (player member offset=0x%llX inventory=%p)",
+                static_cast<unsigned long long>(offset), inventory);
+            return inventory;
+        }
+    }
+    return nullptr;
+}
+
+void CountInventoryItems(void* player, int getItemIndex, int& potions, int& arrows) {
+    potions = 0;
+    arrows = 0;
+    void* inventory = FindPlayerInventory(player, getItemIndex);
+    if (inventory == nullptr) {
+        return;
+    }
+    void** vtable = static_cast<void**>(SafeReadPointer(inventory));
+    void* getItemFn = vtable != nullptr ? SafeReadPointer(&vtable[getItemIndex]) : nullptr;
+    if (getItemFn == nullptr) {
+        return;
+    }
+    for (int slot = 0; slot < 64; ++slot) {
+        void* stack = nullptr;
+        if (!SehCallGetItem(getItemFn, inventory, slot, &stack) || stack == nullptr ||
+            !IsReadableMemory(stack, kItemStackMinSize)) {
+            continue;
+        }
+        void* item = ResolveItem(stack);
+        if (item == nullptr) {
+            continue;
+        }
+        char name[128] = {};
+        if (!ReadItemNameLower(item, name, sizeof(name))) {
+            continue;
+        }
+        int count = 1;
+        unsigned char stackCount = 0;
+        if (SafeReadBytes(static_cast<unsigned char*>(stack) + 0x20, &stackCount, 1) && stackCount > 0) {
+            count = static_cast<int>(stackCount);
+        }
+        if (std::strstr(name, "potion") != nullptr) {
+            potions += count;
+        } else if (std::strstr(name, "arrow") != nullptr) {
+            arrows += count;
+        }
+    }
+}
+
+bool ValidateFovPair(void* client, std::uintptr_t offsetX, std::uintptr_t offsetY, float aspect) {
+    float fovX = 0.0f;
+    float fovY = 0.0f;
+    if (!SafeReadBytes(static_cast<unsigned char*>(client) + offsetX, &fovX, sizeof(fovX)) ||
+        !SafeReadBytes(static_cast<unsigned char*>(client) + offsetY, &fovY, sizeof(fovY))) {
+        return false;
+    }
+    if (!std::isfinite(fovX) || !std::isfinite(fovY) || fovY < 0.5f || fovY > 2.6f || fovX <= fovY ||
+        fovX > 3.2f) {
+        return false;
+    }
+    const float expectedRatio = std::tan(fovY * 0.5f) * aspect;
+    const float actualRatio = std::tan(fovX * 0.5f);
+    if (expectedRatio <= 0.01f) {
+        return false;
+    }
+    const float error = std::fabs(actualRatio - expectedRatio) / expectedRatio;
+    return error < 0.06f;
+}
+
+void ProbeFovFields(void* client) {
+    if (g_FovFields.probed) {
+        return;
+    }
+    g_FovFields.probed = true;
+    g_FovFields.valid = false;
+    if (client == nullptr || !LooksLikeClientInstance(client)) {
+        return;
+    }
+    float aspect = 16.0f / 9.0f;
+    int guiW = 0;
+    int guiH = 0;
+    GetGuiSize(guiW, guiH);
+    if (guiW > 0 && guiH > 0) {
+        aspect = static_cast<float>(guiW) / static_cast<float>(guiH);
+    }
+    static const std::uintptr_t kKnownOffsets[][2] = {
+        { 0xF88, 0xF9C }, // 1.21.11x layout, carried into several 2x.x builds
+        { 0xF80, 0xF94 },
+        { 0x740, 0x754 },
+        { 0x748, 0x75C },
+        { 0x728, 0x73C },
+        { 0x720, 0x734 },
+        { 0x6F8, 0x70C },
+        { 0x6F0, 0x704 },
+    };
+    for (const auto& pair : kKnownOffsets) {
+        if (IsReadableMemory(static_cast<unsigned char*>(client) + pair[1], sizeof(float)) &&
+            ValidateFovPair(client, pair[0], pair[1], aspect)) {
+            g_FovFields.offsetX = pair[0];
+            g_FovFields.offsetY = pair[1];
+            g_FovFields.valid = true;
+            Log("MC: FOV fields resolved at 0x%llX/0x%llX (aspect=%.3f)",
+                static_cast<unsigned long long>(pair[0]), static_cast<unsigned long long>(pair[1]), aspect);
+            return;
+        }
+    }
+    // 26.71 layout drift: scan the ClientInstance float block for a plausible
+    // horizontal/vertical FOV pair 0x14 apart matching the current aspect ratio.
+    for (std::uintptr_t offset = 0x500; offset <= 0x1800; offset += 4) {
+        if (!IsReadableMemory(static_cast<unsigned char*>(client) + offset + 0x14 + sizeof(float),
+                              sizeof(float))) {
+            break;
+        }
+        if (ValidateFovPair(client, offset, offset + 0x14, aspect)) {
+            g_FovFields.offsetX = offset;
+            g_FovFields.offsetY = offset + 0x14;
+            g_FovFields.valid = true;
+            Log("MC: FOV fields probed at 0x%llX/0x%llX (aspect=%.3f)",
+                static_cast<unsigned long long>(offset), static_cast<unsigned long long>(offset + 0x14), aspect);
+            return;
+        }
+    }
+    Log("MC: FOV fields not resolved (client=%p aspect=%.3f)", client, aspect);
 }
 
 } // namespace
@@ -1360,15 +1852,57 @@ bool ReadArmourState(ArmourState& out) {
             const int maxDurability = ReadMaxDurability(stack, item);
             if (maxDurability <= 0) {
                 ++maxDurabilityFailures;
-                continue;
             }
-            const int damage = ReadDamageValue(stack, maxDurability);
+            char itemName[128] = {};
+            const bool hasName = ReadItemNameLower(item, itemName, sizeof(itemName));
+            int material = hasName ? ClassifyArmourMaterial(itemName) : 0;
+            if (material == 0 && maxDurability > 0) {
+                material = InferMaterialFromDurability(slot, maxDurability);
+            }
             ArmourSlot& state = out.slots[slot];
             state.present = true;
             state.maxDurability = maxDurability;
-            state.remaining = std::clamp(maxDurability - damage, 0, maxDurability);
-            state.enchanted = IsEnchanted(stack);
+            if (maxDurability > 0) {
+                const int damage = ReadDamageValue(stack, maxDurability);
+                state.remaining = std::clamp(maxDurability - damage, 0, maxDurability);
+            }
+            state.enchanted = IsEnchanted(stack, item);
+            state.material = material;
         }
+    }
+
+    // Offhand container lives at equipment + 0x0; the offhand slot is index 1.
+    {
+        void* offhandContainer = SafeReadPointer(chosen.lookup.equipment);
+        if (offhandContainer != nullptr && IsReadableMemory(offhandContainer, sizeof(void*))) {
+            void** offVtable = static_cast<void**>(SafeReadPointer(offhandContainer));
+            void* offGetItem = offVtable != nullptr &&
+                                       IsReadableMemory(offVtable, sizeof(void*) * (static_cast<std::size_t>(getItemIndex) + 1))
+                                   ? SafeReadPointer(&offVtable[getItemIndex])
+                                   : nullptr;
+            if (offGetItem != nullptr && LooksLikeGameCode(offGetItem)) {
+                void* offStack = nullptr;
+                if (SehCallGetItem(offGetItem, offhandContainer, 1, &offStack) && offStack != nullptr &&
+                    IsReadableMemory(offStack, kItemStackMinSize)) {
+                    void* offItem = ResolveItem(offStack);
+                    char offName[128] = {};
+                    if (offItem != nullptr && ReadItemNameLower(offItem, offName, sizeof(offName))) {
+                        out.offhandKind = ClassifyOffhandItem(offName);
+                    } else {
+                        out.offhandKind = static_cast<int>(OffhandKind::Other);
+                    }
+                }
+            }
+        }
+    }
+
+    // Inventory counts for potions and arrows (best effort; absent in some states).
+    {
+        int potions = 0;
+        int arrows = 0;
+        CountInventoryItems(chosen.actor, getItemIndex, potions, arrows);
+        out.potionCount = potions;
+        out.arrowCount = arrows;
     }
 
     int mask = 0;
@@ -1395,14 +1929,367 @@ bool ReadArmourState(ArmourState& out) {
     if (!loggedOnce || mask != lastMask) {
         loggedOnce = true;
         lastMask = mask;
-        Log("MC Armour: resolved slots mask=0x%X H=%d/%d C=%d/%d L=%d/%d B=%d/%d rawLookup=%s gui=%dx%d "
-            "playerSlot=%d player=%p",
-            mask, out.slots[0].remaining, out.slots[0].maxDurability, out.slots[1].remaining,
-            out.slots[1].maxDurability, out.slots[2].remaining, out.slots[2].maxDurability, out.slots[3].remaining,
-            out.slots[3].maxDurability, chosen.lookup.usedRawLookup ? "yes" : "no", out.guiWidth, out.guiHeight,
-            chosen.slot, chosen.actor);
+        Log("MC Armour: resolved slots mask=0x%X H=%d/%d(m%d,e%d) C=%d/%d(m%d,e%d) L=%d/%d(m%d,e%d) "
+            "B=%d/%d(m%d,e%d) offhand=%d potions=%d arrows=%d rawLookup=%s gui=%dx%d playerSlot=%d player=%p",
+            mask, out.slots[0].remaining, out.slots[0].maxDurability, out.slots[0].material,
+            out.slots[0].enchanted ? 1 : 0, out.slots[1].remaining, out.slots[1].maxDurability,
+            out.slots[1].material, out.slots[1].enchanted ? 1 : 0, out.slots[2].remaining,
+            out.slots[2].maxDurability, out.slots[2].material, out.slots[2].enchanted ? 1 : 0,
+            out.slots[3].remaining, out.slots[3].maxDurability, out.slots[3].material,
+            out.slots[3].enchanted ? 1 : 0, out.offhandKind, out.potionCount, out.arrowCount,
+            chosen.lookup.usedRawLookup ? "yes" : "no", out.guiWidth, out.guiHeight, chosen.slot, chosen.actor);
     }
     return true;
+}
+
+
+bool ReadPlayerSnapshot(PlayerSnapshot& out) {
+    out = PlayerSnapshot{};
+    if (!IsMinecraftProcess()) {
+        return false;
+    }
+    EnsureSignatures();
+    void* player = ResolveLocalPlayerForModule();
+    if (player == nullptr) {
+        return false;
+    }
+    void* stateVec = LookupActorComponent(player, kStateVectorComponentHash, kStateVectorComponentSize);
+    if (stateVec == nullptr) {
+        return false;
+    }
+    float pos[3] = {};
+    float vel[3] = {};
+    if (!SafeReadBytes(stateVec, pos, sizeof(pos))) {
+        return false;
+    }
+    SafeReadBytes(static_cast<unsigned char*>(stateVec) + 0x18, vel, sizeof(vel));
+    if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2]) ||
+        std::fabs(pos[0]) > 3.0e7f || std::fabs(pos[1]) > 1.0e6f || std::fabs(pos[2]) > 3.0e7f) {
+        return false;
+    }
+    out.valid = true;
+    out.x = pos[0];
+    out.y = pos[1];
+    out.z = pos[2];
+    if (std::isfinite(vel[0]) && std::isfinite(vel[1]) && std::isfinite(vel[2])) {
+        out.vx = vel[0];
+        out.vy = vel[1];
+        out.vz = vel[2];
+    }
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+    if (ReadPlayerRotation(yaw, pitch)) {
+        out.yaw = yaw;
+        out.pitch = pitch;
+    }
+    if (void* move = LookupActorComponent(player, kMoveInputComponentHash, kMoveInputComponentSize)) {
+        std::uint16_t flags = 0;
+        if (SafeReadBytes(static_cast<unsigned char*>(move) + 0x60, &flags, sizeof(flags))) {
+            out.sprinting = (flags & (1u << 1)) != 0;
+        }
+        std::uint32_t inputFlags = 0;
+        if (SafeReadBytes(move, &inputFlags, sizeof(inputFlags))) {
+            out.movingForward = (inputFlags & (1u << 13)) != 0; // MoveInputState::Flag::Up
+            out.sneaking = (inputFlags & (1u << 0)) != 0;       // SneakDown
+        }
+        std::uint32_t rawFlags = 0;
+        if (SafeReadBytes(static_cast<unsigned char*>(move) + 0x10, &rawFlags, sizeof(rawFlags))) {
+            out.movingForward = out.movingForward || ((rawFlags & (1u << 13)) != 0);
+        }
+    }
+    if (!out.sprinting) {
+        if (void* dataFlags =
+                LookupActorComponent(player, kActorDataFlagComponentHash, kActorDataFlagComponentSize)) {
+            std::uint32_t bits = 0;
+            if (SafeReadBytes(dataFlags, &bits, sizeof(bits))) {
+                out.sprinting = ((bits >> 3) & 1u) != 0; // FLAG_SPRINTING
+            }
+        }
+    }
+    return true;
+}
+
+bool SetSprintInput(bool active) {
+    if (!IsMinecraftProcess()) {
+        return false;
+    }
+    EnsureSignatures();
+    void* player = ResolveLocalPlayerForModule();
+    if (player == nullptr) {
+        return false;
+    }
+    void* move = LookupActorComponent(player, kMoveInputComponentHash, kMoveInputComponentSize);
+    if (move == nullptr) {
+        return false;
+    }
+    unsigned char* base = static_cast<unsigned char*>(move);
+    std::uint32_t inputFlags = 0;
+    std::uint32_t rawFlags = 0;
+    std::uint16_t componentFlags = 0;
+    if (!SafeReadBytes(base + 0x00, &inputFlags, sizeof(inputFlags)) ||
+        !SafeReadBytes(base + 0x10, &rawFlags, sizeof(rawFlags)) ||
+        !SafeReadBytes(base + 0x60, &componentFlags, sizeof(componentFlags))) {
+        return false;
+    }
+    constexpr std::uint32_t kSprintDownBit = 1u << 8; // MoveInputState::Flag::SprintDown
+    constexpr std::uint16_t kSprintingBit = 1u << 1;  // MoveInputComponent::Flag::Sprinting
+    const std::uint32_t newInput = active ? (inputFlags | kSprintDownBit) : (inputFlags & ~kSprintDownBit);
+    const std::uint32_t newRaw = active ? (rawFlags | kSprintDownBit) : (rawFlags & ~kSprintDownBit);
+    const std::uint16_t newComponent =
+        active ? static_cast<std::uint16_t>(componentFlags | kSprintingBit)
+               : static_cast<std::uint16_t>(componentFlags & ~kSprintingBit);
+    bool ok = true;
+    if (newInput != inputFlags) {
+        ok = WriteBytesSafe(base + 0x00, &newInput, sizeof(newInput)) && ok;
+    }
+    if (newRaw != rawFlags) {
+        ok = WriteBytesSafe(base + 0x10, &newRaw, sizeof(newRaw)) && ok;
+    }
+    if (newComponent != componentFlags) {
+        ok = WriteBytesSafe(base + 0x60, &newComponent, sizeof(newComponent)) && ok;
+    }
+    return ok;
+}
+
+bool ReadPlayerRotation(float& yaw, float& pitch) {
+    yaw = 0.0f;
+    pitch = 0.0f;
+    if (!IsMinecraftProcess()) {
+        return false;
+    }
+    EnsureSignatures();
+    void* player = ResolveLocalPlayerForModule();
+    if (player == nullptr) {
+        return false;
+    }
+    void* rotation = LookupActorComponent(player, kActorRotationComponentHash, kActorRotationComponentSize);
+    if (rotation == nullptr) {
+        return false;
+    }
+    float rot[2] = {};
+    if (!SafeReadBytes(rotation, rot, sizeof(rot))) {
+        return false;
+    }
+    if (!std::isfinite(rot[0]) || !std::isfinite(rot[1])) {
+        return false;
+    }
+    // ActorRotationComponent::rot.x is pitch, rot.y is yaw.
+    pitch = rot[0];
+    yaw = rot[1];
+    return true;
+}
+
+bool WritePlayerRotation(float yaw, float pitch) {
+    if (!IsMinecraftProcess() || !std::isfinite(yaw) || !std::isfinite(pitch)) {
+        return false;
+    }
+    EnsureSignatures();
+    void* player = ResolveLocalPlayerForModule();
+    if (player == nullptr) {
+        return false;
+    }
+    void* rotation = LookupActorComponent(player, kActorRotationComponentHash, kActorRotationComponentSize);
+    if (rotation == nullptr) {
+        return false;
+    }
+    float rot[2] = { std::clamp(pitch, -90.0f, 90.0f), yaw };
+    return WriteBytesSafe(rotation, rot, sizeof(rot));
+}
+
+void SetMovementInputLocked(bool locked) {
+    if (!IsMinecraftProcess()) {
+        return;
+    }
+    static bool s_locked = false;
+    if (!locked && !s_locked) {
+        return;
+    }
+    EnsureSignatures();
+    void* player = ResolveLocalPlayerForModule();
+    if (player == nullptr) {
+        s_locked = locked;
+        return;
+    }
+    void* move = LookupActorComponent(player, kMoveInputComponentHash, kMoveInputComponentSize);
+    if (move == nullptr) {
+        s_locked = locked;
+        return;
+    }
+    s_locked = locked;
+    unsigned char* base = static_cast<unsigned char*>(move);
+    if (!locked) {
+        std::uint16_t componentFlags = 0;
+        if (SafeReadBytes(base + 0x60, &componentFlags, sizeof(componentFlags))) {
+            const std::uint16_t unlocked = static_cast<std::uint16_t>(componentFlags & ~(1u << 6));
+            if (unlocked != componentFlags) {
+                WriteBytesSafe(base + 0x60, &unlocked, sizeof(unlocked));
+            }
+        }
+        return;
+    }
+    // Clear directional + jump + sprint flags on both the cooked and raw states.
+    constexpr std::uint32_t kMovementMask = (1u << 8) | (1u << 7) | (1u << 13) | (1u << 14) | (1u << 15) |
+                                            (1u << 16);
+    for (std::uintptr_t stateOffset : { static_cast<std::uintptr_t>(0x00), static_cast<std::uintptr_t>(0x10) }) {
+        std::uint32_t flags = 0;
+        if (SafeReadBytes(base + stateOffset, &flags, sizeof(flags))) {
+            const std::uint32_t cleared = flags & ~kMovementMask;
+            if (cleared != flags) {
+                WriteBytesSafe(base + stateOffset, &cleared, sizeof(cleared));
+            }
+        }
+    }
+    // Keep the component out of sprint state so the body cannot slide forward
+    // and raise MoveInputStateLocked (bit 6) so the game stops accepting mouse
+    // look/movement input for the local player while Freelook orbits.
+    std::uint16_t componentFlags = 0;
+    if (SafeReadBytes(base + 0x60, &componentFlags, sizeof(componentFlags))) {
+        constexpr std::uint16_t kSprintingBit = 1u << 1;
+        constexpr std::uint16_t kMoveInputStateLockedBit = 1u << 6;
+        const std::uint16_t cleared =
+            static_cast<std::uint16_t>((componentFlags & ~kSprintingBit) | kMoveInputStateLockedBit);
+        if (cleared != componentFlags) {
+            WriteBytesSafe(base + 0x60, &cleared, sizeof(cleared));
+        }
+    }
+}
+
+bool ReadClientFov(float& fovX, float& fovY) {
+    fovX = 0.0f;
+    fovY = 0.0f;
+    if (!IsMinecraftProcess()) {
+        return false;
+    }
+    EnsureSignatures();
+    void* client = GetClientInstance();
+    if (client == nullptr) {
+        return false;
+    }
+    ProbeFovFields(client);
+    if (!g_FovFields.valid) {
+        return false;
+    }
+    float x = 0.0f;
+    float y = 0.0f;
+    if (!SafeReadBytes(static_cast<unsigned char*>(client) + g_FovFields.offsetX, &x, sizeof(x)) ||
+        !SafeReadBytes(static_cast<unsigned char*>(client) + g_FovFields.offsetY, &y, sizeof(y))) {
+        return false;
+    }
+    if (!std::isfinite(x) || !std::isfinite(y) || x < 0.2f || x > 3.4f || y < 0.2f || y > 3.4f) {
+        return false;
+    }
+    constexpr float kRadToDeg = 57.29577951308232f;
+    fovX = x * kRadToDeg;
+    fovY = y * kRadToDeg;
+    return true;
+}
+
+bool WriteClientFov(float fovX, float fovY) {
+    if (!IsMinecraftProcess() || !std::isfinite(fovX) || !std::isfinite(fovY)) {
+        return false;
+    }
+    EnsureSignatures();
+    void* client = GetClientInstance();
+    if (client == nullptr) {
+        return false;
+    }
+    ProbeFovFields(client);
+    if (!g_FovFields.valid) {
+        return false;
+    }
+    constexpr float kDegToRad = 0.017453292519943295f;
+    const float x = std::clamp(fovX, 1.0f, 180.0f) * kDegToRad;
+    const float y = std::clamp(fovY, 1.0f, 180.0f) * kDegToRad;
+    return WriteBytesSafe(static_cast<unsigned char*>(client) + g_FovFields.offsetX, &x, sizeof(x)) &&
+           WriteBytesSafe(static_cast<unsigned char*>(client) + g_FovFields.offsetY, &y, sizeof(y));
+}
+
+int GetServerPingMs() {
+    static ULONGLONG lastProbeMs = 0;
+    static std::uintptr_t connectorOffset = 0;
+    static std::uintptr_t peerOffset = 0;
+    static int pingSlot = -1;
+    static ULONGLONG lastFailLogMs = 0;
+    if (!IsMinecraftProcess()) {
+        return -1;
+    }
+    EnsureSignatures();
+    void* client = GetClientInstance();
+    if (client == nullptr || !IsReadableMemory(client, 0x100)) {
+        return -1;
+    }
+    auto tryConnector = [&](std::uintptr_t offset, std::uintptr_t offPeer, int slot) -> void* {
+        void* connector = SafeReadPointer(static_cast<unsigned char*>(client) + offset);
+        if (connector == nullptr || !IsReadableMemory(connector, offPeer + sizeof(void*))) {
+            return nullptr;
+        }
+        void* peer = SafeReadPointer(static_cast<unsigned char*>(connector) + offPeer);
+        if (peer == nullptr || !IsReadableMemory(peer, sizeof(void*))) {
+            return nullptr;
+        }
+        void** vtable = static_cast<void**>(SafeReadPointer(peer));
+        if (vtable == nullptr || !IsReadableMemory(vtable, sizeof(void*) * (slot + 1))) {
+            return nullptr;
+        }
+        if (!LooksLikeGameCode(SafeReadPointer(&vtable[slot]))) {
+            return nullptr;
+        }
+        return peer;
+    };
+
+    void* peer = nullptr;
+    if (pingSlot > 0) {
+        peer = tryConnector(connectorOffset, peerOffset, pingSlot);
+    }
+    if (peer == nullptr) {
+        static const std::uintptr_t kPeerOffsets[] = { 0x278, 0x298, 0x2A0, 0x48 };
+        static const int kSlots[] = { 42, 44 };
+        const ULONGLONG now = GetTickCount64();
+        if (lastProbeMs == 0 || now - lastProbeMs >= 2000) {
+            lastProbeMs = now;
+            for (std::uintptr_t offset = 0x80; offset <= 0x1800; offset += sizeof(void*)) {
+                for (std::uintptr_t peerOff : kPeerOffsets) {
+                    for (int slot : kSlots) {
+                        if (void* found = tryConnector(offset, peerOff, slot)) {
+                            connectorOffset = offset;
+                            peerOffset = peerOff;
+                            pingSlot = slot;
+                            peer = found;
+                            Log("MC: RakNet connector resolved (client+0x%llX peer+0x%llX pingSlot=%d peer=%p)",
+                                static_cast<unsigned long long>(offset),
+                                static_cast<unsigned long long>(peerOff), slot, peer);
+                            break;
+                        }
+                    }
+                    if (peer != nullptr) break;
+                }
+                if (peer != nullptr) break;
+            }
+        }
+    }
+    if (peer == nullptr) {
+        const ULONGLONG now = GetTickCount64();
+        if (lastFailLogMs == 0 || now - lastFailLogMs >= 30000) {
+            lastFailLogMs = now;
+            Log("MC: RakNet ping unavailable (connector not resolved yet)");
+        }
+        return -1;
+    }
+    void** vtable = static_cast<void**>(SafeReadPointer(peer));
+    void* fn = vtable != nullptr && pingSlot >= 0 ? SafeReadPointer(&vtable[pingSlot]) : nullptr;
+    if (fn == nullptr) {
+        return -1;
+    }
+    int ping = -1;
+    // GetAveragePing takes an AddressOrGUID-like second argument in this ABI.
+    alignas(16) unsigned char guidBuffer[64] = {};
+    if (!SehCallPing2(fn, peer, guidBuffer, &ping)) {
+        SehCallPing1(fn, peer, &ping);
+    }
+    if (!std::isfinite(static_cast<double>(ping)) || ping < 0 || ping > 60000) {
+        return -1;
+    }
+    return ping;
 }
 
 void LogSdkStatus() {

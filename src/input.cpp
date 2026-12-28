@@ -25,6 +25,11 @@ std::atomic<HWND> g_SubclassedHwnd{nullptr};
 bool g_CursorWasHiddenBeforeMenu = false;
 bool g_LKeyWasDown = false;
 
+// Mouse wheel accumulation for modules (Java Zoom). OverlayWndProc runs on the
+// game's window thread; ConsumeWheelSteps runs on the render thread.
+std::atomic<int> g_WheelDelta{0};
+std::atomic<bool> g_SwallowWheel{false};
+
 // World/server activity tracking. Gameplay hides or clips the OS cursor; main
 // menus leave it visible and free. The state is latched for a grace period so
 // opening an in-game inventory/pause menu does not immediately hide the HUD.
@@ -217,6 +222,19 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
     }
+    if (!menuOpen && msg == WM_MOUSEWHEEL) {
+        const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        if (delta != 0) {
+            g_WheelDelta.fetch_add(delta, std::memory_order_relaxed);
+        }
+        if (g_SwallowWheel.load(std::memory_order_relaxed)) {
+            return 0;
+        }
+    }
+    if (!menuOpen && msg == WM_MOUSEHWHEEL && g_SwallowWheel.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+
     // Closed menu: every message passes straight through to the game. Open
     // menu: only non-input messages (focus, sizing, close, ...) pass through.
     const WNDPROC original = g_OriginalWndProc.load(std::memory_order_acquire);
@@ -321,6 +339,32 @@ bool IsInWorld() {
 
 bool RawKeyDown(int virtualKey) {
     return (RawGetAsyncKeyState(virtualKey) & 0x8000) != 0;
+}
+
+bool IsGameplayInputActive() {
+    if (g_MenuOpen.load(std::memory_order_relaxed) || !IsGameForegroundInternal()) {
+        return false;
+    }
+    return CursorLooksCaptured(GetForegroundWindow());
+}
+
+void SetSwallowWheel(bool swallow) {
+    g_SwallowWheel.store(swallow, std::memory_order_relaxed);
+}
+
+int ConsumeWheelSteps() {
+    int current = g_WheelDelta.load(std::memory_order_relaxed);
+    const int steps = current / WHEEL_DELTA;
+    if (steps != 0) {
+        g_WheelDelta.fetch_sub(steps * WHEEL_DELTA, std::memory_order_relaxed);
+    }
+    // Avoid unbounded growth from horizontal/partial wheel noise.
+    if (current > WHEEL_DELTA * 60) {
+        g_WheelDelta.store(0, std::memory_order_relaxed);
+    } else if (current < -WHEEL_DELTA * 60) {
+        g_WheelDelta.store(0, std::memory_order_relaxed);
+    }
+    return steps;
 }
 
 void UpdateGameplayState() {
