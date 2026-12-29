@@ -1451,39 +1451,14 @@ void LoadFonts() {
     if (value == nullptr) {
         value = title;
     }
-    ImFont* small = TryLoadFont("C:/Windows/Fonts/segoeui.ttf", 12.5f);
-    if (small == nullptr) {
-        small = body;
-    }
-    ImFont* label = TryLoadFont("C:/Windows/Fonts/seguisb.ttf", 13.0f);
-    if (label == nullptr) {
-        label = TryLoadFont("C:/Windows/Fonts/segoeui.ttf", 13.0f);
-    }
-    if (label == nullptr) {
-        label = small;
-    }
-    ImFont* coord = TryLoadFont("C:/Windows/Fonts/seguisb.ttf", 27.0f);
-    if (coord == nullptr) {
-        coord = TryLoadFont("C:/Windows/Fonts/segoeui.ttf", 27.0f);
-    }
-    if (coord == nullptr) {
-        coord = value;
-    }
-    ImFont* ping = TryLoadFont("C:/Windows/Fonts/seguisb.ttf", 34.0f);
-    if (ping == nullptr) {
-        ping = TryLoadFont("C:/Windows/Fonts/segoeui.ttf", 34.0f);
-    }
-    if (ping == nullptr) {
-        ping = value;
-    }
 
     g_BodyFont = body;
     g_TitleFont = title != nullptr ? title : body;
     g_ValueFont = value != nullptr ? value : g_TitleFont;
-    g_SmallFont = small;
-    g_LabelFont = label;
-    g_CoordFont = coord;
-    g_PingFont = ping;
+    g_SmallFont = body;
+    g_LabelFont = body;
+    g_CoordFont = value;
+    g_PingFont = value;
 }
 
 void ReloadFonts() {
