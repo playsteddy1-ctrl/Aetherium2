@@ -735,6 +735,54 @@ void DrawPingWidget(bool menuOpen) {
     dl->AddText(valueFont, valueFont->FontSize, Add(minPos, Px2(16.0f, 52.0f)), color, text);
 }
 
+// Small translucent pill shown for the first 8 seconds after injection.
+void DrawPillBadge(ULONGLONG injectTickMs, ULONGLONG durationMs) {
+    const ULONGLONG now = GetTickCount64();
+    if (now < injectTickMs) {
+        return;
+    }
+    const double elapsed = static_cast<double>(now - injectTickMs) / 1000.0;
+    const double total = static_cast<double>(durationMs) / 1000.0;
+    if (elapsed >= total) {
+        return;
+    }
+
+    const double fadeStart = total - 0.75;
+    float alpha = 1.0f;
+    if (elapsed > fadeStart) {
+        alpha = static_cast<float>(std::clamp((total - elapsed) / (total - fadeStart), 0.0, 1.0));
+    }
+
+    ImFont* font = BodyFont();
+    const char* label = "Aetherium Client [Press L]";
+    const float fontSize = font->FontSize;
+    const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label);
+
+    const float padX = Px(14.0f);
+    const float padY = Px(8.0f);
+    const float markH = Px(20.0f);
+    const float markW = markH * g_LogoAspect;
+    const float gap = Px(8.0f);
+    const float width = padX + markW + gap + textSize.x + padX;
+    const float height = textSize.y + padY * 2.0f;
+    const ImVec2 minPos = Px2(16.0f, 16.0f);
+    const ImVec2 maxPos(minPos.x + width, minPos.y + height);
+    const float rounding = height * 0.5f;
+
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const ImU32 bg = IM_COL32(10, 10, 13, static_cast<int>(0.64f * 255.0f * alpha + 0.5f));
+    const ImU32 border = IM_COL32(242, 245, 250, static_cast<int>(kBorder.w * 255.0f * alpha + 0.5f));
+    const ImU32 textCol = IM_COL32(242, 245, 250, static_cast<int>(255.0f * alpha + 0.5f));
+
+    dl->AddRectFilled(minPos, maxPos, bg, rounding);
+    dl->AddRect(minPos, maxPos, border, rounding, 0, Px(1.0f));
+
+    const ImVec2 markCenter(minPos.x + padX + markW * 0.5f, minPos.y + height * 0.5f);
+    DrawLogo(dl, markCenter, markH, alpha);
+
+    dl->AddText(font, fontSize, ImVec2(minPos.x + padX + markW + gap, minPos.y + padY), textCol, label);
+}
+
 // ---------------------------------------------------------------------------
 // Custom widgets
 // ---------------------------------------------------------------------------
@@ -1404,16 +1452,30 @@ void LoadFonts() {
         value = title;
     }
     ImFont* small = TryLoadFont("C:\\Windows\\Fonts\\segoeui.ttf", 12.5f);
-    if (small == nullptr) small = body;
+    if (small == nullptr) {
+        small = body;
+    }
     ImFont* label = TryLoadFont("C:\\Windows\\Fonts\\seguisb.ttf", 13.0f);
-    if (label == nullptr) label = TryLoadFont("C:\\Windows\\Fonts\\segoeui.ttf", 13.0f);
-    if (label == nullptr) label = small;
+    if (label == nullptr) {
+        label = TryLoadFont("C:\\Windows\\Fonts\\segoeui.ttf", 13.0f);
+    }
+    if (label == nullptr) {
+        label = small;
+    }
     ImFont* coord = TryLoadFont("C:\\Windows\\Fonts\\seguisb.ttf", 27.0f);
-    if (coord == nullptr) coord = TryLoadFont("C:\\Windows\\Fonts\\segoeui.ttf", 27.0f);
-    if (coord == nullptr) coord = value;
+    if (coord == nullptr) {
+        coord = TryLoadFont("C:\\Windows\\Fonts\\segoeui.ttf", 27.0f);
+    }
+    if (coord == nullptr) {
+        coord = value;
+    }
     ImFont* ping = TryLoadFont("C:\\Windows\\Fonts\\seguisb.ttf", 34.0f);
-    if (ping == nullptr) ping = TryLoadFont("C:\\Windows\\Fonts\\segoeui.ttf", 34.0f);
-    if (ping == nullptr) ping = value;
+    if (ping == nullptr) {
+        ping = TryLoadFont("C:\\Windows\\Fonts\\segoeui.ttf", 34.0f);
+    }
+    if (ping == nullptr) {
+        ping = value;
+    }
 
     g_BodyFont = body;
     g_TitleFont = title != nullptr ? title : body;
