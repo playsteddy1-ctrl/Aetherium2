@@ -1501,6 +1501,7 @@ int ClassifyArmourMaterial(const char* lowerName) {
     }
     if (std::strstr(lowerName, "netherite") != nullptr) return static_cast<int>(ArmourMaterial::Netherite);
     if (std::strstr(lowerName, "diamond") != nullptr) return static_cast<int>(ArmourMaterial::Diamond);
+    if (std::strstr(lowerName, "copper") != nullptr) return static_cast<int>(ArmourMaterial::Copper);
     if (std::strstr(lowerName, "gold") != nullptr) return static_cast<int>(ArmourMaterial::Gold);
     if (std::strstr(lowerName, "chain") != nullptr) return static_cast<int>(ArmourMaterial::Chainmail);
     if (std::strstr(lowerName, "iron") != nullptr) return static_cast<int>(ArmourMaterial::Iron);

@@ -11,6 +11,7 @@ enum class ArmourMaterial : int {
     Gold = 4,
     Diamond = 5,
     Netherite = 6,
+    Copper = 7,
 };
 
 enum class OffhandKind : int {

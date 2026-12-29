@@ -65,7 +65,8 @@ float g_ArmourAnim = 1.0f;
 ImVec2 g_KeystrokesPosNorm(1.0f, 1.0f);
 ImVec2 g_CpsPosNorm(1.0f, 0.20f);
 ImVec2 g_FpsPosNorm(1.0f, 0.0f);
-ImVec2 g_ArmourPosNorm(0.5f, 0.82f);
+ImVec2 g_ArmourPosNorm(0.0f, 0.0f);
+bool g_ArmourPositionUserMoved = false;
 // Armour HUD slot data (helmet, chestplate, leggings, boots). Filled every
 // frame from real Bedrock memory by overlay.cpp via ui::SetArmourHudState().
 // Absent slots render as a dim "--" row; there are no fake defaults.
@@ -225,7 +226,8 @@ struct DragContext {
 // window is created before the ClickGUI so the ClickGUI stays on top when they
 // overlap. The normalized position scales with resolution / fullscreen changes.
 DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec2& normPos, const ImVec2& size,
-                               bool menuOpen, const ImVec2& pixelOffset = ImVec2(0.0f, 0.0f)) {
+                               bool menuOpen, const ImVec2& pixelOffset = ImVec2(0.0f, 0.0f),
+                               bool* userMoved = nullptr) {
     ImGuiIO& io = ImGui::GetIO();
     DragContext ctx;
     ctx.margin = Px(22.0f);
@@ -264,6 +266,7 @@ DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
         }
         if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            if (userMoved != nullptr) *userMoved = true;
             const float newX = ctx.pos.x - pixelOffset.x + io.MouseDelta.x;
             const float newY = ctx.pos.y - pixelOffset.y + io.MouseDelta.y;
             if (ctx.rangeX > 0.0f) {
@@ -566,7 +569,7 @@ void DrawArmourSprite(ImDrawList* dl, int piece, int material, bool present, con
         const int alpha = alphaOverride >= 0 ? std::clamp(alphaOverride, 0, 255) : (dim ? 96 : 255);
         cmd.rgba = (static_cast<std::uint32_t>(alpha) << 24) | 0x00FFFFFFu;
         cmd.glint = (enchanted && !dim) ? 1.0f : 0.0f;
-        const armorhud_assets::AtlasRect uv = armorhud_assets::ArmourIcon(column, piece);
+        const armorhud_assets::AtlasRect uv = armorhud_assets::MinecraftArmourItem(material, piece);
         cmd.hasUv = true;
         cmd.u0 = uv.u0;
         cmd.v0 = uv.v0;
@@ -822,9 +825,23 @@ void DrawArmourWidget(bool menuOpen) {
         }
     }
     const ImVec2 widgetSize(contentW + pad * 2.0f, contentH + pad * 2.0f);
+    if (!g_ArmourPositionUserMoved) {
+        const float margin = Px(22.0f);
+        const float rangeX = std::max(0.0f, io.DisplaySize.x - margin * 2.0f - widgetSize.x);
+        const float rangeY = std::max(0.0f, io.DisplaySize.y - margin * 2.0f - widgetSize.y);
+        const float hotbarHalfWidth = Px(180.0f);
+        const float hotbarGap = Px(8.0f);
+        float desiredX = io.DisplaySize.x * 0.5f + hotbarHalfWidth + hotbarGap;
+        if (desiredX + widgetSize.x > io.DisplaySize.x - margin) {
+            desiredX = io.DisplaySize.x * 0.5f - hotbarHalfWidth - hotbarGap - widgetSize.x;
+        }
+        const float desiredY = io.DisplaySize.y - Px(12.0f) - widgetSize.y;
+        g_ArmourPosNorm.x = rangeX > 0.0f ? std::clamp((desiredX - margin) / rangeX, 0.0f, 1.0f) : 0.5f;
+        g_ArmourPosNorm.y = rangeY > 0.0f ? std::clamp((desiredY - margin) / rangeY, 0.0f, 1.0f) : 1.0f;
+    }
     const ImVec2 offset(Px(static_cast<float>(opts.offsetX)), Px(static_cast<float>(opts.offsetY)));
     DragContext ctx = BeginHudWidgetDrag("##ArmourDrag", "##armour_drag", g_ArmourPosNorm, widgetSize,
-                                         menuOpen, offset);
+                                         menuOpen, offset, &g_ArmourPositionUserMoved);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, widgetSize);
@@ -856,7 +873,7 @@ void DrawArmourWidget(bool menuOpen) {
                                                : ImVec4(0.04f, 0.04f, 0.05f, 0.78f)), Px(5.0f) * scale);
         dl->AddRect(boxMin, boxMax, Col(kBorder, dim ? 0.40f : 0.64f), Px(5.0f) * scale, 0, Px(1.0f) * scale);
 
-        const float iconSize = Px(24.0f) * scale * pop;
+        const float iconSize = Px(16.0f) * scale * pop;
         const ImVec2 iconPos(iconX + (cell - iconSize) * 0.5f, iconY + (cell - iconSize) * 0.5f);
         const float fade = opts.animations ? (c.present ? 0.50f + 0.50f * presence : presence) : 1.0f;
         const int alpha = c.present ? static_cast<int>(255.0f * std::clamp(fade, 0.0f, 1.0f))

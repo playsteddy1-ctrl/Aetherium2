@@ -40,6 +40,14 @@ inline AtlasRect ArmourIcon(int materialColumn, int pieceRow) {
     return MakeRect(1920.0f + materialColumn * 16.0f, 96.0f + pieceRow * 16.0f, 16.0f, 16.0f);
 }
 
+// Vanilla item icon atlas cells: material values match mc::ArmourMaterial
+// (1 leather, 2 chainmail, 3 iron, 4 gold, 5 diamond, 6 netherite, 7 copper).
+inline AtlasRect MinecraftArmourItem(int material, int pieceRow) {
+    const int column = material >= 1 && material <= 7 ? material - 1 : 2;
+    pieceRow = pieceRow < 0 ? 0 : (pieceRow > 3 ? 3 : pieceRow);
+    return MakeRect(1920.0f + column * 16.0f, 176.0f + pieceRow * 16.0f, 16.0f, 16.0f);
+}
+
 inline AtlasRect PercentNumber(int percent, bool white) {
     percent = percent < 1 ? 1 : (percent > 100 ? 100 : percent);
     const int index = percent - 1;
