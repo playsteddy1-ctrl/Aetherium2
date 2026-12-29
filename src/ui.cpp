@@ -13,6 +13,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <vector>
 
@@ -63,7 +64,7 @@ float g_ArmourAnim = 1.0f;
 ImVec2 g_KeystrokesPosNorm(1.0f, 1.0f);
 ImVec2 g_CpsPosNorm(1.0f, 0.20f);
 ImVec2 g_FpsPosNorm(1.0f, 0.0f);
-ImVec2 g_ArmourPosNorm(1.0f, 0.40f);
+ImVec2 g_ArmourPosNorm(0.5f, 0.82f);
 // Armour HUD slot data (helmet, chestplate, leggings, boots). Filled every
 // frame from real Bedrock memory by overlay.cpp via ui::SetArmourHudState().
 // Absent slots render as a dim "--" row; there are no fake defaults.
@@ -73,6 +74,23 @@ int g_ArmourPotionCount = 0;
 int g_ArmourArrowCount = 0;
 bool g_ArmourAtlasReady = false;
 std::vector<ArmourSpriteCommand> g_ArmourSprites;
+
+enum ArmourLayoutMode { ArmourLayoutVertBg = 0, ArmourLayoutVert = 1, ArmourLayoutHorizBg = 2, ArmourLayoutHoriz = 3 };
+enum ArmourDurabilityMode { ArmourDurPercent = 0, ArmourDurBar = 1, ArmourDurLeft = 2, ArmourDurRight = 3, ArmourDurOff = 4 };
+enum ArmourWarningMode { ArmourWarnIcon = 0, ArmourWarnCard = 1, ArmourWarnBoth = 2, ArmourWarnOff = 3 };
+struct ArmourHudOptions {
+    int layout = ArmourLayoutHorizBg;
+    int durability = ArmourDurPercent;
+    bool numberColored = true;
+    bool showEmpty = true;
+    bool showOffhand = true;
+    int warning = ArmourWarnIcon;
+    bool animations = true;
+    int scalePct = 100;
+    int offsetX = 0;
+    int offsetY = 0;
+};
+ArmourHudOptions g_ArmourOptions;
 ImVec2 g_CoordsPosNorm(0.0f, 0.0f);
 ImVec2 g_PingPosNorm(0.0f, 0.14f);
 float g_ZoomAnim = 0.0f;
@@ -206,7 +224,7 @@ struct DragContext {
 // window is created before the ClickGUI so the ClickGUI stays on top when they
 // overlap. The normalized position scales with resolution / fullscreen changes.
 DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec2& normPos, const ImVec2& size,
-                               bool menuOpen) {
+                               bool menuOpen, const ImVec2& pixelOffset = ImVec2(0.0f, 0.0f)) {
     ImGuiIO& io = ImGui::GetIO();
     DragContext ctx;
     ctx.margin = Px(22.0f);
@@ -220,6 +238,8 @@ DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec
     if (ctx.rangeY <= 0.0f) {
         ctx.pos.y = 0.0f;
     }
+    ctx.pos.x += pixelOffset.x;
+    ctx.pos.y += pixelOffset.y;
 
     if (!menuOpen) {
         return ctx;
@@ -243,15 +263,15 @@ DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
         }
         if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            const float newX = ctx.pos.x + io.MouseDelta.x;
-            const float newY = ctx.pos.y + io.MouseDelta.y;
+            const float newX = ctx.pos.x - pixelOffset.x + io.MouseDelta.x;
+            const float newY = ctx.pos.y - pixelOffset.y + io.MouseDelta.y;
             if (ctx.rangeX > 0.0f) {
                 normPos.x = std::clamp((newX - ctx.margin) / ctx.rangeX, 0.0f, 1.0f);
-                ctx.pos.x = ctx.margin + normPos.x * ctx.rangeX;
+                ctx.pos.x = ctx.margin + normPos.x * ctx.rangeX + pixelOffset.x;
             }
             if (ctx.rangeY > 0.0f) {
                 normPos.y = std::clamp((newY - ctx.margin) / ctx.rangeY, 0.0f, 1.0f);
-                ctx.pos.y = ctx.margin + normPos.y * ctx.rangeY;
+                ctx.pos.y = ctx.margin + normPos.y * ctx.rangeY + pixelOffset.y;
             }
         }
         if (hovered || active) {
@@ -530,7 +550,7 @@ int ArmourAtlasColumn(int material) {
 // overlay's point-sampled custom pipeline. Falls back to the procedural icon
 // until the atlas texture is ready.
 void DrawArmourSprite(ImDrawList* dl, int piece, int material, bool present, const ImVec2& topLeft, float size,
-                      bool dim, bool enchanted) {
+                      bool dim, bool enchanted, int alphaOverride = -1) {
     if (g_ArmourAtlasReady) {
         const int column = ArmourAtlasColumn(material);
         const ImVec2 clipMin = dl->GetClipRectMin();
@@ -542,7 +562,7 @@ void DrawArmourSprite(ImDrawList* dl, int piece, int material, bool present, con
         cmd.h = size;
         cmd.column = std::clamp(column, 0, 5);
         cmd.row = std::clamp(piece, 0, 3);
-        const int alpha = dim ? 96 : 255;
+        const int alpha = alphaOverride >= 0 ? std::clamp(alphaOverride, 0, 255) : (dim ? 96 : 255);
         cmd.rgba = (static_cast<std::uint32_t>(alpha) << 24) | 0x00FFFFFFu;
         cmd.glint = (enchanted && !dim) ? 1.0f : 0.0f;
         cmd.clipX0 = clipMin.x;
@@ -580,76 +600,314 @@ ImU32 DurabilityColor(float ratio) {
     return Col(c);
 }
 
-// Armour HUD: vertical list matching the classic layout — "ARMOR HUD" title,
-// then helmet / chestplate / leggings / boots rows with the remaining
-// durability points on the left and the pixel-art armour sprite on the right.
-// Values come from live Bedrock memory; empty slots render a dim "--" row.
+// Armour HUD layout and artwork are authored for Aetherium. The widget uses
+// the existing original atlas plus vector-drawn hotbar cells/offhand art.
+float EaseOutCubic(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    const float inv = 1.0f - t;
+    return 1.0f - inv * inv * inv;
+}
+
+std::uint32_t ArmourRgba(int r, int g, int b, int a) {
+    return static_cast<std::uint32_t>(std::clamp(r, 0, 255)) |
+           (static_cast<std::uint32_t>(std::clamp(g, 0, 255)) << 8) |
+           (static_cast<std::uint32_t>(std::clamp(b, 0, 255)) << 16) |
+           (static_cast<std::uint32_t>(std::clamp(a, 0, 255)) << 24);
+}
+
+void DrawOffhandPixelIcon(ImDrawList* dl, int kind, const ImVec2& pos, float size, int alpha) {
+    // Original Aetherium 12x12 pixel art (0 = empty, 1..5 = palette entries).
+    static const char* const totem[12] = {
+        "...111111...", "..12222221..", ".1221111121.", ".1213333121.",
+        ".1213333121.", ".1221111121.", "..12222221..", "...122221...",
+        "..12222221..", ".1221111121.", ".121....121.", "..11....11..",
+    };
+    static const char* const shield[12] = {
+        ".1111111111.", "122222222221", "145555555541", "145555555541",
+        "145555555541", "144455555441", "..144444441..", "..144444441..",
+        "...1444441...", "...1444441...", "....1441....", ".....11.....",
+    };
+    const char* const* art = kind == 1 ? totem : shield;
+    const float px = size / 12.0f;
+    const ImU32 palette[6] = {
+        0,
+        ArmourRgba(109, 72, 26, alpha),
+        ArmourRgba(243, 193, 72, alpha),
+        ArmourRgba(62, 199, 100, alpha),
+        ArmourRgba(77, 89, 106, alpha),
+        ArmourRgba(184, 197, 213, alpha),
+    };
+    for (int y = 0; y < 12; ++y) {
+        for (int x = 0; x < 12; ++x) {
+            const char ch = art[y][x];
+            if (ch >= '1' && ch <= '5') {
+                const ImU32 color = palette[ch - '0'];
+                dl->AddRectFilled(ImVec2(pos.x + x * px, pos.y + y * px),
+                                  ImVec2(pos.x + (x + 1) * px, pos.y + (y + 1) * px), color);
+            }
+        }
+    }
+}
+
+struct ArmourHudCell {
+    int piece = 0;
+    int material = 0;
+    int remaining = 0;
+    int maxDurability = 0;
+    bool present = false;
+    bool enchanted = false;
+    bool offhand = false;
+};
+
 void DrawArmourWidget(bool menuOpen) {
     ImGuiIO& io = ImGui::GetIO();
-    if (io.DisplaySize.x < Px(280.0f) || io.DisplaySize.y < Px(260.0f)) {
+    if (io.DisplaySize.x < Px(240.0f) || io.DisplaySize.y < Px(180.0f)) {
         return;
     }
 
-    const ImVec2 size = Px2(192.0f, 214.0f);
-    DragContext ctx = BeginHudWidgetDrag("##ArmourDrag", "##armour_drag", g_ArmourPosNorm, size, menuOpen);
-    ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    ImFont* body = BodyFont();
-    ImFont* valueFont = ValueFont();
-    const ImVec2 minPos = ctx.pos;
-    const ImVec2 maxPos = Add(minPos, size);
+    ArmourHudOptions& opts = g_ArmourOptions;
+    const float scale = static_cast<float>(std::clamp(opts.scalePct, 40, 200)) / 100.0f;
+    const float cell = Px(32.0f) * scale;
+    const float gap = Px(4.0f) * scale;
+    const bool horizontal = opts.layout == ArmourLayoutHorizBg || opts.layout == ArmourLayoutHoriz;
+    const bool background = opts.layout == ArmourLayoutHorizBg || opts.layout == ArmourLayoutVertBg;
+    const float pad = background ? Px(7.0f) * scale : 0.0f;
+    const float textSize = Px(13.0f) * scale;
+    const float spacing = Px(5.0f) * scale;
 
-    DrawGlassWidgetPanel(dl, minPos, maxPos);
-    dl->AddText(body, Px(14.5f), Add(minPos, Px2(16.0f, 8.0f)), Col(kSilver), "ARMOR HUD");
-
-    const float rowH = Px(32.0f);
-    const float rowsStartY = minPos.y + Px(30.0f);
-    const float numberFont = valueFont->FontSize * 0.74f;
-    const float numberRight = minPos.x + Px(112.0f);
-    const float iconSize = Px(30.0f);
-
+    static bool initialized = false;
+    static int oldDurability[4] = { -1, -1, -1, -1 };
+    static float shown[5] = {};
+    static float hitFlash[4] = {};
+    const float dt = std::clamp(io.DeltaTime, 0.0f, 0.1f);
+    bool currentPresent[5] = {};
+    int currentDurability[4] = { -1, -1, -1, -1 };
     for (int i = 0; i < 4; ++i) {
-        const float rowY = rowsStartY + static_cast<float>(i) * rowH;
-        const ArmourHudSlot& slot = g_ArmourSlots[i];
-        char points[16] = {};
-        const bool showValue = slot.present && slot.maxDurability > 0;
-        if (showValue) {
-            std::snprintf(points, sizeof(points), "%d", slot.remaining);
+        currentPresent[i] = g_ArmourSlots[i].present;
+        currentDurability[i] = g_ArmourSlots[i].present ? g_ArmourSlots[i].remaining : -1;
+    }
+    currentPresent[4] = opts.showOffhand && (g_ArmourOffhandKind == 1 || g_ArmourOffhandKind == 2);
+    for (int i = 0; i < 5; ++i) {
+        if (!opts.animations) {
+            shown[i] = currentPresent[i] ? 1.0f : 0.0f;
         } else {
-            std::snprintf(points, sizeof(points), "--");
+            if (!initialized && currentPresent[i]) shown[i] = 1.0f;
+            const float target = currentPresent[i] ? 1.0f : 0.0f;
+            const float rate = currentPresent[i] ? 14.0f : 8.0f;
+            shown[i] += (target - shown[i]) * std::min(1.0f, dt * rate);
         }
-        const ImVec2 pointsSize = valueFont->CalcTextSizeA(numberFont, FLT_MAX, 0.0f, points);
-        const float ratio = showValue ? static_cast<float>(slot.remaining) / static_cast<float>(slot.maxDurability)
-                                      : 0.0f;
-        const ImU32 numberColor = showValue ? DurabilityColor(ratio) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.34f));
-        dl->AddText(valueFont, numberFont,
-                    ImVec2(numberRight - pointsSize.x, rowY + (rowH - pointsSize.y) * 0.5f - Px(1.0f)), numberColor,
-                    points);
+    }
+    if (opts.animations && initialized) {
+        for (int i = 0; i < 4; ++i) {
+            if (currentPresent[i] && oldDurability[i] >= 0 && currentDurability[i] >= 0 &&
+                currentDurability[i] < oldDurability[i]) {
+                hitFlash[i] = 1.0f;
+            }
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        oldDurability[i] = currentDurability[i];
+        hitFlash[i] = std::max(0.0f, hitFlash[i] - dt * 3.8f);
+    }
+    initialized = true;
 
-        DrawArmourSprite(dl, i, slot.material, slot.present,
-                         ImVec2(minPos.x + Px(136.0f), rowY + (rowH - iconSize) * 0.5f), iconSize, !slot.present,
-                         slot.enchanted);
+    ArmourHudCell cells[5] = {};
+    int count = 0;
+    static const char* const pieceNames[4] = { "Helmet", "Chestplate", "Leggings", "Boots" };
+    for (int i = 0; i < 4; ++i) {
+        const ArmourHudSlot& slot = g_ArmourSlots[i];
+        const bool fadingOut = opts.animations && !slot.present && shown[i] > 0.03f;
+        if (!slot.present && !opts.showEmpty && !fadingOut) continue;
+        ArmourHudCell& c = cells[count++];
+        c.piece = i;
+        c.present = slot.present;
+        c.material = slot.material;
+        c.remaining = slot.remaining;
+        c.maxDurability = slot.maxDurability;
+        c.enchanted = slot.enchanted && opts.animations;
+    }
+    if (currentPresent[4]) {
+        ArmourHudCell& c = cells[count++];
+        c.offhand = true;
+        c.present = true;
+        c.piece = 4;
+        c.material = g_ArmourOffhandKind;
+    }
+    if (count == 0) return;
+
+    float maxRealText = 0.0f;
+    if (opts.durability == ArmourDurLeft || opts.durability == ArmourDurRight) {
+        for (int i = 0; i < count; ++i) {
+            if (cells[i].offhand) continue;
+            char sample[32] = {};
+            if (cells[i].present && cells[i].maxDurability > 0)
+                std::snprintf(sample, sizeof(sample), "%d/%d", cells[i].remaining, cells[i].maxDurability);
+            else
+                std::snprintf(sample, sizeof(sample), "--");
+            maxRealText = std::max(maxRealText, SmallFont()->CalcTextSizeA(textSize, FLT_MAX, 0.0f, sample).x);
+        }
     }
 
-    // Footer: offhand item and potion/arrow counts from the player inventory.
-    const float footerY = minPos.y + Px(166.0f);
-    dl->AddLine(ImVec2(minPos.x + Px(14.0f), footerY), ImVec2(maxPos.x - Px(14.0f), footerY), Col(kBorder, 0.60f),
-                Px(1.0f));
-    const char* offhandText = "Offhand: --";
-    ImVec4 offhandColor(0.95f, 0.96f, 0.98f, 0.48f);
-    if (g_ArmourOffhandKind == 1) {
-        offhandText = "Offhand: Totem";
-        offhandColor = ImVec4(0.98f, 0.86f, 0.42f, 1.0f);
-    } else if (g_ArmourOffhandKind == 2) {
-        offhandText = "Offhand: Shield";
-        offhandColor = ImVec4(0.72f, 0.84f, 0.98f, 1.0f);
-    } else if (g_ArmourOffhandKind == 3) {
-        offhandText = "Offhand: Item";
+    float itemW[5] = {};
+    float itemH[5] = {};
+    const float pctH = SmallFont()->CalcTextSizeA(textSize, FLT_MAX, 0.0f, "100%").y;
+    for (int i = 0; i < count; ++i) {
+        if (cells[i].offhand) {
+            itemW[i] = cell;
+            itemH[i] = cell;
+            continue;
+        }
+        if (opts.durability == ArmourDurPercent) {
+            itemW[i] = cell;
+            itemH[i] = cell + spacing + pctH;
+        } else if (opts.durability == ArmourDurBar) {
+            itemW[i] = cell;
+            itemH[i] = cell + spacing + Px(4.0f) * scale;
+        } else if (opts.durability == ArmourDurLeft || opts.durability == ArmourDurRight) {
+            itemW[i] = cell + spacing + maxRealText;
+            itemH[i] = cell;
+        } else {
+            itemW[i] = cell;
+            itemH[i] = cell;
+        }
     }
-    dl->AddText(body, Px(12.5f), Add(minPos, Px2(16.0f, 174.0f)), Col(offhandColor), offhandText);
-    char counts[64] = {};
-    std::snprintf(counts, sizeof(counts), "Potions %d   Arrows %d", g_ArmourPotionCount, g_ArmourArrowCount);
-    dl->AddText(body, Px(12.5f), Add(minPos, Px2(16.0f, 192.0f)),
-                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), counts);
+    float contentW = 0.0f;
+    float contentH = 0.0f;
+    if (horizontal) {
+        for (int i = 0; i < count; ++i) {
+            contentW += itemW[i] + (i ? gap : 0.0f);
+            contentH = std::max(contentH, itemH[i]);
+        }
+    } else {
+        for (int i = 0; i < count; ++i) {
+            contentH += itemH[i] + (i ? gap : 0.0f);
+            contentW = std::max(contentW, itemW[i]);
+        }
+    }
+    const ImVec2 widgetSize(contentW + pad * 2.0f, contentH + pad * 2.0f);
+    const ImVec2 offset(Px(static_cast<float>(opts.offsetX)), Px(static_cast<float>(opts.offsetY)));
+    DragContext ctx = BeginHudWidgetDrag("##ArmourDrag", "##armour_drag", g_ArmourPosNorm, widgetSize,
+                                         menuOpen, offset);
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const ImVec2 minPos = ctx.pos;
+    const ImVec2 maxPos = Add(minPos, widgetSize);
+    if (background) {
+        dl->AddRectFilled(Add(minPos, ImVec2(0.0f, Px(2.0f) * scale)), Add(maxPos, ImVec2(0.0f, Px(2.0f) * scale)),
+                          IM_COL32(0, 0, 0, 44), Px(9.0f) * scale);
+        dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.04f, 0.04f, 0.05f, 0.68f)), Px(9.0f) * scale);
+        dl->AddRect(minPos, maxPos, Col(kBorder, 0.82f), Px(9.0f) * scale, 0, Px(1.0f) * scale);
+    }
+
+    float cursorX = minPos.x + pad;
+    float cursorY = minPos.y + pad;
+    int lowCount = 0;
+    char warningDetails[128] = {};
+    for (int i = 0; i < count; ++i) {
+        const ArmourHudCell& c = cells[i];
+        const float blockX = horizontal ? cursorX : minPos.x + pad;
+        const float blockY = horizontal ? minPos.y + pad : cursorY;
+        const float itemx = blockX;
+        float iconX = itemx;
+        if (!c.offhand && opts.durability == ArmourDurLeft) iconX += maxRealText + spacing;
+        const float iconY = blockY;
+        const ImVec2 boxMin(iconX, iconY);
+        const ImVec2 boxMax(iconX + cell, iconY + cell);
+        const bool dim = !c.present;
+        const float presence = c.offhand ? 1.0f : std::clamp(shown[c.piece], 0.0f, 1.0f);
+        const float pop = opts.animations && c.present ? (0.82f + 0.18f * EaseOutCubic(presence)) : 1.0f;
+        dl->AddRectFilled(boxMin, boxMax, Col(dim ? ImVec4(0.04f, 0.04f, 0.05f, 0.46f)
+                                               : ImVec4(0.04f, 0.04f, 0.05f, 0.78f)), Px(5.0f) * scale);
+        dl->AddRect(boxMin, boxMax, Col(kBorder, dim ? 0.40f : 0.64f), Px(5.0f) * scale, 0, Px(1.0f) * scale);
+
+        const float iconSize = Px(24.0f) * scale * pop;
+        const ImVec2 iconPos(iconX + (cell - iconSize) * 0.5f, iconY + (cell - iconSize) * 0.5f);
+        const float fade = opts.animations ? (c.present ? 0.50f + 0.50f * presence : presence) : 1.0f;
+        const int alpha = c.present ? static_cast<int>(255.0f * std::clamp(fade, 0.0f, 1.0f))
+                                    : (opts.showEmpty ? 88 : static_cast<int>(255.0f * std::clamp(presence, 0.0f, 1.0f)));
+        if (c.offhand) {
+            DrawOffhandPixelIcon(dl, c.material, iconPos, iconSize, alpha);
+        } else {
+            DrawArmourSprite(dl, c.piece, c.material, c.present, iconPos, iconSize, dim, c.enchanted, alpha);
+        }
+        if (!c.offhand && c.piece < 4 && hitFlash[c.piece] > 0.01f) {
+            const int a = static_cast<int>(hitFlash[c.piece] * 96.0f);
+            dl->AddRectFilled(boxMin, boxMax, ArmourRgba(255, 75, 66, a), Px(5.0f) * scale);
+        }
+
+        const bool hasDura = c.present && c.maxDurability > 0 && !c.offhand;
+        const float ratio = hasDura ? std::clamp(static_cast<float>(c.remaining) / c.maxDurability, 0.0f, 1.0f) : 0.0f;
+        const ImU32 numberColor = hasDura ? (opts.numberColored ? DurabilityColor(ratio) : Col(kSilver))
+                                          : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.42f));
+        const bool low = hasDura && ratio <= 0.20f;
+        char number[32] = {};
+        if (!c.offhand && opts.durability == ArmourDurPercent) {
+            if (hasDura) std::snprintf(number, sizeof(number), "%d%%", static_cast<int>(std::lround(ratio * 100.0f)));
+            else std::snprintf(number, sizeof(number), "--");
+            const ImVec2 ts = SmallFont()->CalcTextSizeA(textSize, FLT_MAX, 0.0f, number);
+            dl->AddText(SmallFont(), textSize, ImVec2(iconX + (cell - ts.x) * 0.5f, iconY + cell + spacing),
+                        numberColor, number);
+        } else if (!c.offhand && (opts.durability == ArmourDurLeft || opts.durability == ArmourDurRight)) {
+            if (hasDura) std::snprintf(number, sizeof(number), "%d/%d", c.remaining, c.maxDurability);
+            else std::snprintf(number, sizeof(number), "--");
+            const ImVec2 ts = SmallFont()->CalcTextSizeA(textSize, FLT_MAX, 0.0f, number);
+            const float textY = iconY + (cell - ts.y) * 0.5f;
+            const float textX = opts.durability == ArmourDurLeft ? blockX + maxRealText - ts.x
+                                                                 : iconX + cell + spacing;
+            dl->AddText(SmallFont(), textSize, ImVec2(textX, textY), numberColor, number);
+        } else if (!c.offhand && opts.durability == ArmourDurBar) {
+            const float barH = Px(4.0f) * scale;
+            const float barY = iconY + cell + spacing;
+            dl->AddRectFilled(ImVec2(iconX, barY), ImVec2(iconX + cell, barY + barH), ArmourRgba(0, 0, 0, 150), barH * 0.5f);
+            if (hasDura && ratio > 0.0f) {
+                dl->AddRectFilled(ImVec2(iconX, barY), ImVec2(iconX + cell * ratio, barY + barH), DurabilityColor(ratio), barH * 0.5f);
+            }
+        }
+
+        if (low) {
+            ++lowCount;
+            if (warningDetails[0] != '\0') std::strncat(warningDetails, "  ", sizeof(warningDetails) - std::strlen(warningDetails) - 1);
+            const std::size_t used = std::strlen(warningDetails);
+            std::snprintf(warningDetails + used, sizeof(warningDetails) - used, "%s %d%%", pieceNames[c.piece],
+                          static_cast<int>(std::lround(ratio * 100.0f)));
+            if (opts.warning == ArmourWarnIcon || opts.warning == ArmourWarnBoth) {
+                const float pulse = opts.animations ? 0.75f + 0.25f * (0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 7.0f)) : 1.0f;
+                const float rad = Px(7.0f) * scale;
+                const ImVec2 center(boxMax.x - rad * 0.25f, boxMin.y + rad * 0.35f);
+                dl->AddCircleFilled(center, rad, ArmourRgba(213, 42, 48, static_cast<int>(210.0f * pulse)), 20);
+                dl->AddText(LabelFont(), LabelFont()->FontSize, ImVec2(center.x - Px(2.0f) * scale, center.y - LabelFont()->FontSize * 0.55f),
+                            IM_COL32(255, 255, 255, 255), "!");
+            }
+        }
+
+        if (horizontal) cursorX += itemW[i] + gap;
+        else cursorY += itemH[i] + gap;
+    }
+
+    const bool cardVisible = lowCount > 0 && (opts.warning == ArmourWarnCard || opts.warning == ArmourWarnBoth);
+    static float cardAlpha = 0.0f;
+    const float targetAlpha = cardVisible ? 1.0f : 0.0f;
+    cardAlpha += (targetAlpha - cardAlpha) * std::min(1.0f, dt * 8.0f);
+    if (cardAlpha > 0.02f && lowCount > 0) {
+        const float alpha = std::clamp(cardAlpha, 0.0f, 1.0f);
+        const char* title = "LOW ARMOR DURABILITY";
+        const ImVec2 titleDim = LabelFont()->CalcTextSizeA(LabelFont()->FontSize, FLT_MAX, 0.0f, title);
+        const ImVec2 detailDim = SmallFont()->CalcTextSizeA(SmallFont()->FontSize, FLT_MAX, 0.0f, warningDetails);
+        const float w = std::max(titleDim.x, detailDim.x) + Px(62.0f);
+        const float h = titleDim.y + detailDim.y + Px(18.0f);
+        const ImVec2 p(io.DisplaySize.x * 0.5f - w * 0.5f, Px(68.0f));
+        const ImVec2 q(p.x + w, p.y + h);
+        dl->AddRectFilled(p, q, ArmourRgba(18, 12, 14, static_cast<int>(220.0f * alpha)), Px(9.0f));
+        dl->AddRect(p, q, ArmourRgba(232, 65, 66, static_cast<int>(210.0f * alpha)), Px(9.0f), 0, Px(1.2f));
+        dl->AddCircleFilled(ImVec2(p.x + Px(20.0f), p.y + h * 0.5f), Px(9.0f),
+                            ArmourRgba(211, 46, 48, static_cast<int>(235.0f * alpha)), 20);
+        dl->AddText(LabelFont(), LabelFont()->FontSize,
+                    ImVec2(p.x + Px(17.0f), p.y + h * 0.5f - LabelFont()->FontSize * 0.55f),
+                    IM_COL32(255, 255, 255, static_cast<int>(255.0f * alpha)), "!");
+        dl->AddText(LabelFont(), LabelFont()->FontSize, ImVec2(p.x + Px(38.0f), p.y + Px(5.0f)),
+                    ArmourRgba(255, 208, 208, static_cast<int>(255.0f * alpha)), title);
+        dl->AddText(SmallFont(), SmallFont()->FontSize, ImVec2(p.x + Px(38.0f), p.y + Px(6.0f) + titleDim.y),
+                    ArmourRgba(238, 238, 244, static_cast<int>(230.0f * alpha)), warningDetails);
+    }
 }
 
 void DrawKeystrokesPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec2& previewMax) {
@@ -863,6 +1121,36 @@ bool TabButton(const char* label, bool active, const ImVec2& size) {
     return pressed;
 }
 
+bool OptionChip(const char* id, const char* label, bool selected, const ImVec2& size) {
+    ImGui::PushID(id);
+    ImGui::PushID(label);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool clicked = ImGui::InvisibleButton("##option_chip", size);
+    const bool hovered = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImU32 bg = selected ? Col(kCrimson) : (hovered ? Col(ImVec4(0.17f, 0.17f, 0.20f, 0.78f))
+                                                       : Col(ImVec4(kCard.x, kCard.y, kCard.z, 0.72f)));
+    const ImU32 border = selected ? Col(ImVec4(1.0f, 0.48f, 0.48f, 0.58f)) : Col(kBorder, hovered ? 1.7f : 1.0f);
+    const ImU32 text = selected || hovered ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.72f));
+    dl->AddRectFilled(p, Add(p, size), bg, Px(7.0f));
+    dl->AddRect(p, Add(p, size), border, Px(7.0f), 0, Px(1.0f));
+    ImFont* font = LabelFont();
+    const float fs = Px(12.5f);
+    const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
+    dl->AddText(font, fs, ImVec2(p.x + (size.x - ts.x) * 0.5f, p.y + (size.y - ts.y) * 0.5f), text, label);
+    ImGui::PopID();
+    ImGui::PopID();
+    return clicked;
+}
+
+void ToggleOptionChip(const char* id, const char* label, bool* value, const ImVec2& size) {
+    char text[64] = {};
+    std::snprintf(text, sizeof(text), "%s %s", label, *value ? "ON" : "OFF");
+    if (OptionChip(id, text, *value, size)) {
+        *value = !*value;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Module cards (box grid)
 // ---------------------------------------------------------------------------
@@ -1026,7 +1314,7 @@ void DrawHudTab() {
     const bool inWorld = input::IsInWorld();
 
     DrawEyebrowAndHeading(origin, "HUD  /  ON-SCREEN DISPLAY", "HUD Modules",
-                          "Only active in a world or server. Open with L and drag widgets anywhere.");
+                          "Only active in a world or server. Scroll for Armour HUD style settings.");
 
     const float gap = Px(12.0f);
     const float cardW = (width - gap) * 0.5f;
@@ -1034,10 +1322,10 @@ void DrawHudTab() {
     const float rowGap = Px(12.0f);
     const float cardsY = y + Px(96.0f);
     const float secondRowY = cardsY + cardH + rowGap;
+    const float thirdRowY = secondRowY + cardH + rowGap;
     const ImVec4 worldOnlyColor(0.96f, 0.72f, 0.38f, 0.92f);
     const ImVec4 disabledColor(0.95f, 0.96f, 0.98f, 0.42f);
 
-    // ---- Row 1, left: Keystrokes box ---------------------------------------
     {
         const ImVec2 cardMin(x, cardsY);
         const ImVec2 cardSize(cardW, cardH);
@@ -1045,11 +1333,9 @@ void DrawHudTab() {
         DrawKeystrokesPreview(dl, geo.previewMin, geo.previewMax);
         const char* status = !g_KeystrokesEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
         const ImVec4 statusColor = !g_KeystrokesEnabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
-        DrawCardToggleRow(cardMin, cardSize, "##keystrokes_toggle", &g_KeystrokesEnabled, &g_KeystrokesAnim, status,
-                          statusColor);
+        DrawCardToggleRow(cardMin, cardSize, "##keystrokes_toggle", &g_KeystrokesEnabled, &g_KeystrokesAnim,
+                          status, statusColor);
     }
-
-    // ---- Row 1, right: CPS box ---------------------------------------------
     {
         const ImVec2 cardMin(x + cardW + gap, cardsY);
         const ImVec2 cardSize(cardW, cardH);
@@ -1062,8 +1348,6 @@ void DrawHudTab() {
         const ImVec4 statusColor = !g_CpsEnabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
         DrawCardToggleRow(cardMin, cardSize, "##cps_toggle", &g_CpsEnabled, &g_CpsAnim, status, statusColor);
     }
-
-    // ---- Row 2, left: FPS box ----------------------------------------------
     {
         const ImVec2 cardMin(x, secondRowY);
         const ImVec2 cardSize(cardW, cardH);
@@ -1075,21 +1359,16 @@ void DrawHudTab() {
         const ImVec4 statusColor = !g_FpsEnabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
         DrawCardToggleRow(cardMin, cardSize, "##fps_toggle", &g_FpsEnabled, &g_FpsAnim, status, statusColor);
     }
-
-    // ---- Row 2, right: Armour box ------------------------------------------
     {
         const ImVec2 cardMin(x + cardW + gap, secondRowY);
         const ImVec2 cardSize(cardW, cardH);
-        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "Armour HUD", "Helmet / Chest / Legs / Boots");
+        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "Armour HUD", "Live durability / enchant state");
         DrawArmourPreview(dl, geo.previewMin, geo.previewMax);
         const char* status = !g_ArmourEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
         const ImVec4 statusColor = !g_ArmourEnabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
         DrawCardToggleRow(cardMin, cardSize, "##armour_toggle", &g_ArmourEnabled, &g_ArmourAnim, status, statusColor);
     }
-
-    // ---- Row 3, left: Ping & Coordinates ------------------------------------
     {
-        const float thirdRowY = secondRowY + cardH + rowGap;
         const ImVec2 cardMin(x, thirdRowY);
         const ImVec2 cardSize(cardW, cardH);
         CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "Ping & Coordinates",
@@ -1097,29 +1376,119 @@ void DrawHudTab() {
         mc::CoordinatesSample sample = mc::GetCoordinatesSample();
         char coordText[64] = {};
         char pingText[32] = {};
-        if (sample.valid) {
-            std::snprintf(coordText, sizeof(coordText), "X %.0f  Y %.0f  Z %.0f", sample.x, sample.y, sample.z);
-        } else {
-            std::snprintf(coordText, sizeof(coordText), "X --  Y --  Z --");
-        }
-        if (sample.pingMs >= 0) {
-            std::snprintf(pingText, sizeof(pingText), "%d ms", sample.pingMs);
-        } else {
-            std::snprintf(pingText, sizeof(pingText), "-- ms");
-        }
-        DrawCenteredText(dl, valueFont, valueFont->FontSize, geo.previewMin, geo.previewMax,
-                         Col(kSilver), coordText);
-        const ImVec2 pingSize = BodyFont()->CalcTextSizeA(Px(12.5f), FLT_MAX, 0.0f, pingText);
-        dl->AddText(BodyFont(), Px(12.5f),
+        if (sample.valid) std::snprintf(coordText, sizeof(coordText), "X %.0f  Y %.0f  Z %.0f", sample.x, sample.y, sample.z);
+        else std::snprintf(coordText, sizeof(coordText), "X --  Y --  Z --");
+        if (sample.pingMs >= 0) std::snprintf(pingText, sizeof(pingText), "%d ms", sample.pingMs);
+        else std::snprintf(pingText, sizeof(pingText), "-- ms");
+        DrawCenteredText(dl, CoordFont(), CoordFont()->FontSize, geo.previewMin, geo.previewMax, Col(kSilver), coordText);
+        const ImVec2 pingSize = LabelFont()->CalcTextSizeA(LabelFont()->FontSize, FLT_MAX, 0.0f, pingText);
+        dl->AddText(LabelFont(), LabelFont()->FontSize,
                     ImVec2(geo.previewMax.x - Px(10.0f) - pingSize.x, geo.previewMax.y - Px(18.0f)),
-                    sample.pingMs >= 0 ? Col(ImVec4(0.75f, 0.90f, 0.98f, 1.0f)) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.38f)),
-                    pingText);
+                    sample.pingMs >= 0 ? Col(ImVec4(0.75f, 0.90f, 0.98f, 1.0f))
+                                       : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.38f)), pingText);
         mc::Module* module = mc::ModuleManager::Get().Find("Ping & Coordinates");
         const bool enabled = module != nullptr && module->IsEnabled();
         const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
         const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
         DrawModuleCardToggleRow(cardMin, cardSize, "##ping_coords_module", module, &g_PingCoordsAnim, status,
                                 statusColor);
+    }
+    {
+        ArmourHudOptions& o = g_ArmourOptions;
+        const float panelY = thirdRowY + cardH + rowGap;
+        const float panelH = Px(300.0f);
+        const ImVec2 p(x, panelY);
+        const ImVec2 q(x + width, panelY + panelH);
+        dl->AddRectFilled(p, q, Col(ImVec4(0.04f, 0.04f, 0.05f, 0.52f)), Px(11.0f));
+        dl->AddRect(p, q, Col(kBorder, 0.84f), Px(11.0f), 0, Px(1.0f));
+        dl->AddText(TitleFont(), TitleFont()->FontSize, Add(p, Px2(14.0f, 10.0f)), Col(kSilver),
+                    "Armour HUD Style");
+        dl->AddText(SmallFont(), SmallFont()->FontSize, Add(p, Px2(14.0f, 38.0f)),
+                    Col(ImVec4(0.95f, 0.96f, 0.98f, 0.55f)),
+                    "Choose layout, durability readout, warnings, animation, scale and position.");
+
+        const float labelX = p.x + Px(14.0f);
+        const float controlsX = p.x + Px(112.0f);
+        const float row0 = panelY + Px(66.0f);
+        const float rowGapY = Px(36.0f);
+        const float chipH = Px(28.0f);
+        const float chipGap = Px(4.0f);
+        ImFont* lab = LabelFont();
+        const ImU32 labCol = Col(ImVec4(0.95f, 0.96f, 0.98f, 0.72f));
+        auto drawLabel = [&](const char* text, float yrow) {
+            dl->AddText(lab, lab->FontSize, ImVec2(labelX, yrow + Px(6.0f)), labCol, text);
+        };
+
+        drawLabel("Layout", row0);
+        const char* layouts[4] = { "Vert BG", "Vert", "Horiz BG", "Horiz" };
+        const float layoutW = Px(98.0f);
+        for (int i = 0; i < 4; ++i) {
+            ImGui::SetCursorScreenPos(ImVec2(controlsX + i * (layoutW + chipGap), row0));
+            if (OptionChip("##armor_layout", layouts[i], o.layout == i, ImVec2(layoutW, chipH))) o.layout = i;
+        }
+
+        const float row1 = row0 + rowGapY;
+        drawLabel("Durability", row1);
+        const char* durModes[5] = { "Percent", "Bar", "Left", "Right", "Off" };
+        const float durW = Px(72.0f);
+        for (int i = 0; i < 5; ++i) {
+            ImGui::SetCursorScreenPos(ImVec2(controlsX + i * (durW + chipGap), row1));
+            if (OptionChip("##armor_durability", durModes[i], o.durability == i, ImVec2(durW, chipH))) o.durability = i;
+        }
+
+        const float row2 = row1 + rowGapY;
+        drawLabel("Numbers", row2);
+        ImGui::SetCursorScreenPos(ImVec2(controlsX, row2));
+        if (OptionChip("##number_colored", "Colored", o.numberColored, ImVec2(Px(82.0f), chipH))) o.numberColored = true;
+        ImGui::SetCursorScreenPos(ImVec2(controlsX + Px(86.0f), row2));
+        if (OptionChip("##number_white", "White", !o.numberColored, ImVec2(Px(82.0f), chipH))) o.numberColored = false;
+        const float warnX = p.x + Px(362.0f);
+        dl->AddText(lab, lab->FontSize, ImVec2(warnX - Px(76.0f), row2 + Px(6.0f)), labCol, "Warning");
+        const char* warns[4] = { "Icon", "Card", "Both", "Off" };
+        for (int i = 0; i < 4; ++i) {
+            ImGui::SetCursorScreenPos(ImVec2(warnX + i * Px(52.0f), row2));
+            if (OptionChip("##armor_warning", warns[i], o.warning == i, ImVec2(Px(49.0f), chipH))) o.warning = i;
+        }
+
+        const float row3 = row2 + rowGapY;
+        drawLabel("Display", row3);
+        const float toggleW = Px(132.0f);
+        ImGui::SetCursorScreenPos(ImVec2(controlsX, row3));
+        ToggleOptionChip("##show_empty", "Empty", &o.showEmpty, ImVec2(toggleW, chipH));
+        ImGui::SetCursorScreenPos(ImVec2(controlsX + toggleW + chipGap, row3));
+        ToggleOptionChip("##show_offhand", "Offhand", &o.showOffhand, ImVec2(toggleW, chipH));
+        ImGui::SetCursorScreenPos(ImVec2(controlsX + (toggleW + chipGap) * 2.0f, row3));
+        ToggleOptionChip("##armor_animations", "Animations", &o.animations, ImVec2(toggleW, chipH));
+
+        const float sliderLabelY = row3 + Px(39.0f);
+        const float sliderY = sliderLabelY + Px(20.0f);
+        const float sliderGap = Px(10.0f);
+        const float sliderW = (width - (controlsX - x) - Px(14.0f) - sliderGap * 2.0f) / 3.0f;
+        const char* sliderLabels[3] = { "Scale (40-200%)", "Position X", "Position Y" };
+        for (int i = 0; i < 3; ++i) {
+            const float sx = controlsX + i * (sliderW + sliderGap);
+            dl->AddText(SmallFont(), SmallFont()->FontSize, ImVec2(sx, sliderLabelY),
+                        Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), sliderLabels[i]);
+        }
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.04f, 0.04f, 0.05f, 0.68f));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.12f, 0.12f, 0.15f, 0.76f));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.16f, 0.16f, 0.20f, 0.82f));
+        ImGui::PushStyleColor(ImGuiCol_SliderGrab, kCrimson);
+        ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(1.0f, 0.4f, 0.4f, 1.0f));
+        ImGui::SetCursorScreenPos(ImVec2(controlsX, sliderY));
+        ImGui::SetNextItemWidth(sliderW);
+        ImGui::SliderInt("##armor_scale", &o.scalePct, 40, 200, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+        o.scalePct = std::clamp(((o.scalePct + 2) / 5) * 5, 40, 200);
+        ImGui::SetCursorScreenPos(ImVec2(controlsX + sliderW + sliderGap, sliderY));
+        ImGui::SetNextItemWidth(sliderW);
+        ImGui::SliderInt("##armor_offset_x", &o.offsetX, -400, 400, "%d px", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SetCursorScreenPos(ImVec2(controlsX + 2.0f * (sliderW + sliderGap), sliderY));
+        ImGui::SetNextItemWidth(sliderW);
+        ImGui::SliderInt("##armor_offset_y", &o.offsetY, -150, 150, "%d px", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::PopStyleColor(5);
+
+        ImGui::SetCursorScreenPos(ImVec2(x, panelY + panelH + Px(10.0f)));
+        ImGui::Dummy(ImVec2(width, Px(2.0f)));
     }
 }
 
