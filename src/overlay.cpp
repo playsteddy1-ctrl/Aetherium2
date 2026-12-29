@@ -1,6 +1,7 @@
 #include "overlay.h"
 
 #include "armour_icons.h"
+#include "armorhud_assets.h"
 #include "common.h"
 #include "input.h"
 #include "log.h"
@@ -14,6 +15,8 @@
 #include "imgui_impl_win32.h"
 
 #include <d3dcompiler.h>
+#include <objbase.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -78,8 +81,8 @@ struct OverlayState {
     D3D12_GPU_DESCRIPTOR_HANDLE logoSrvGpu{};
     bool logoTextureReady = false;
 
-    // Embedded 96x64 pixel-art armour atlas, sampled with a point-sampled
-    // custom sprite pipeline (ImGui's DX12 backend uses a static linear sampler).
+    // Embedded original armor art and supplied HUD textures; a point-sampled
+    // custom sprite pipeline keeps every HUD sprite crisp.
     ID3D12Resource* armourAtlasTexture = nullptr;
     D3D12_CPU_DESCRIPTOR_HANDLE armourAtlasSrvCpu{};
     D3D12_GPU_DESCRIPTOR_HANDLE armourAtlasSrvGpu{};
@@ -570,8 +573,65 @@ bool CreateLogoTexture() {
 
 
 // ---------------------------------------------------------------------------
-// Embedded 96x64 armour sprite atlas
+// Embedded Armour HUD texture atlas (vanilla armor art + supplied HUD sprites)
 // ---------------------------------------------------------------------------
+
+bool DecodeArmourHudAtlas(std::vector<unsigned char>& rgba) {
+    const DWORD resourceSize = armorhud_assets::kAtlasPngSize;
+    const auto* bytes = reinterpret_cast<const BYTE*>(armorhud_assets::kAtlasPngData);
+    if (resourceSize == 0 || bytes == nullptr) {
+        Log("Armour atlas: embedded PNG data is empty");
+        return false;
+    }
+
+    const HRESULT initResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool uninitializeCom = SUCCEEDED(initResult);
+    if (FAILED(initResult) && initResult != RPC_E_CHANGED_MODE) {
+        Log("Armour atlas: COM initialization failed: 0x%08lX", static_cast<unsigned long>(initResult));
+        return false;
+    }
+
+    HRESULT hr = E_FAIL;
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICFormatConverter> converter;
+    hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                          __uuidof(IWICImagingFactory), reinterpret_cast<void**>(factory.GetAddressOf()));
+    if (SUCCEEDED(hr)) hr = factory->CreateStream(stream.GetAddressOf());
+    if (SUCCEEDED(hr)) hr = stream->InitializeFromMemory(const_cast<BYTE*>(bytes), resourceSize);
+    if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad,
+                                                              decoder.GetAddressOf());
+    if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, frame.GetAddressOf());
+    if (SUCCEEDED(hr)) hr = factory->CreateFormatConverter(converter.GetAddressOf());
+    if (SUCCEEDED(hr)) {
+        hr = converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr,
+                                   0.0, WICBitmapPaletteTypeCustom);
+    }
+    UINT width = 0;
+    UINT height = 0;
+    if (SUCCEEDED(hr)) hr = converter->GetSize(&width, &height);
+    if (SUCCEEDED(hr) && (width != armorhud_assets::kAtlasWidth || height != armorhud_assets::kAtlasHeight)) {
+        hr = E_INVALIDARG;
+    }
+    if (SUCCEEDED(hr)) {
+        rgba.resize(static_cast<std::size_t>(width) * height * 4);
+        hr = converter->CopyPixels(nullptr, width * 4, static_cast<UINT>(rgba.size()), rgba.data());
+    }
+    converter.Reset();
+    frame.Reset();
+    decoder.Reset();
+    stream.Reset();
+    factory.Reset();
+    if (uninitializeCom) CoUninitialize();
+    if (FAILED(hr)) {
+        Log("Armour atlas: WIC PNG decode failed: 0x%08lX", static_cast<unsigned long>(hr));
+        rgba.clear();
+        return false;
+    }
+    return true;
+}
 
 void ReleaseArmourAtlasTexture() {
     ui::SetArmourAtlasTexture(0);
@@ -594,8 +654,12 @@ bool CreateArmourAtlasTexture() {
         return false;
     }
 
-    const UINT width = static_cast<UINT>(armour_icons::kWidth);
-    const UINT height = static_cast<UINT>(armour_icons::kHeight);
+    const UINT width = static_cast<UINT>(armorhud_assets::kAtlasWidth);
+    const UINT height = static_cast<UINT>(armorhud_assets::kAtlasHeight);
+    std::vector<unsigned char> atlasPixels;
+    if (!DecodeArmourHudAtlas(atlasPixels)) {
+        return false;
+    }
     const UINT rowPitch =
         ((width * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) / D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) *
         D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
@@ -652,7 +716,7 @@ bool CreateArmourAtlasTexture() {
     }
     for (UINT y = 0; y < height; ++y) {
         std::memcpy(static_cast<unsigned char*>(mapped) + static_cast<SIZE_T>(y) * rowPitch,
-                    armour_icons::kRgbaPixels + static_cast<SIZE_T>(y) * width * 4, static_cast<SIZE_T>(width) * 4);
+                    atlasPixels.data() + static_cast<SIZE_T>(y) * width * 4, static_cast<SIZE_T>(width) * 4);
     }
     upload->Unmap(0, nullptr);
 
@@ -944,10 +1008,10 @@ void RenderArmourSprites(ID3D12GraphicsCommandList* cmdList, const ImDrawData* d
         const float y1 = 1.0f - ((s.y + s.h) / displayH) * 2.0f;
         const float cellW = 1.0f / static_cast<float>(armour_icons::kMaterialCount);
         const float cellH = 1.0f / static_cast<float>(armour_icons::kPieceCount);
-        const float u0 = static_cast<float>(s.column) * cellW;
-        const float u1 = u0 + cellW;
-        const float v0 = static_cast<float>(s.row) * cellH;
-        const float v1 = v0 + cellH;
+        const float u0 = s.hasUv ? s.u0 : static_cast<float>(s.column) * cellW;
+        const float u1 = s.hasUv ? s.u1 : u0 + cellW;
+        const float v0 = s.hasUv ? s.v0 : static_cast<float>(s.row) * cellH;
+        const float v1 = s.hasUv ? s.v1 : v0 + cellH;
         const float r = static_cast<float>((s.rgba >> 0) & 0xFF) / 255.0f;
         const float g = static_cast<float>((s.rgba >> 8) & 0xFF) / 255.0f;
         const float b = static_cast<float>((s.rgba >> 16) & 0xFF) / 255.0f;

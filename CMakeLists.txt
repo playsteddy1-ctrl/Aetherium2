@@ -83,6 +83,7 @@ add_library(Aetherium SHARED
     src/ui.cpp
     src/logo_data.cpp
     src/armour_icons.cpp
+    src/armorhud_atlas.cpp
     src/mc/sdk.cpp
     src/mc/module.cpp
     src/mc/bedrock.cpp
@@ -108,6 +109,8 @@ target_link_libraries(Aetherium PRIVATE
     d3d12
     dxgi
     d3dcompiler
+    windowscodecs
+    ole32
 )
 
 set_target_properties(Aetherium PROPERTIES

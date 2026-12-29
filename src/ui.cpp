@@ -1,6 +1,7 @@
 #include "ui.h"
 
 #include "common.h"
+#include "armorhud_assets.h"
 #include "input.h"
 #include "mc/module.h"
 #include "mc/modules/modules.h"
@@ -565,6 +566,12 @@ void DrawArmourSprite(ImDrawList* dl, int piece, int material, bool present, con
         const int alpha = alphaOverride >= 0 ? std::clamp(alphaOverride, 0, 255) : (dim ? 96 : 255);
         cmd.rgba = (static_cast<std::uint32_t>(alpha) << 24) | 0x00FFFFFFu;
         cmd.glint = (enchanted && !dim) ? 1.0f : 0.0f;
+        const armorhud_assets::AtlasRect uv = armorhud_assets::ArmourIcon(column, piece);
+        cmd.hasUv = true;
+        cmd.u0 = uv.u0;
+        cmd.v0 = uv.v0;
+        cmd.u1 = uv.u1;
+        cmd.v1 = uv.v1;
         cmd.clipX0 = clipMin.x;
         cmd.clipY0 = clipMin.y;
         cmd.clipX1 = clipMax.x;
@@ -573,6 +580,32 @@ void DrawArmourSprite(ImDrawList* dl, int piece, int material, bool present, con
         return;
     }
     DrawArmourIcon(dl, piece, topLeft, size / 10.0f, dim, enchanted);
+}
+
+void QueueArmourAtlasSprite(ImDrawList* dl, const armorhud_assets::AtlasRect& uv, const ImVec2& topLeft,
+                            const ImVec2& size, int alpha = 255, float glint = 0.0f) {
+    if (!g_ArmourAtlasReady || dl == nullptr || size.x <= 0.0f || size.y <= 0.0f) {
+        return;
+    }
+    const ImVec2 clipMin = dl->GetClipRectMin();
+    const ImVec2 clipMax = dl->GetClipRectMax();
+    ArmourSpriteCommand cmd;
+    cmd.x = topLeft.x;
+    cmd.y = topLeft.y;
+    cmd.w = size.x;
+    cmd.h = size.y;
+    cmd.rgba = (static_cast<std::uint32_t>(std::clamp(alpha, 0, 255)) << 24) | 0x00FFFFFFu;
+    cmd.glint = glint;
+    cmd.hasUv = true;
+    cmd.u0 = uv.u0;
+    cmd.v0 = uv.v0;
+    cmd.u1 = uv.u1;
+    cmd.v1 = uv.v1;
+    cmd.clipX0 = clipMin.x;
+    cmd.clipY0 = clipMin.y;
+    cmd.clipX1 = clipMax.x;
+    cmd.clipY1 = clipMax.y;
+    g_ArmourSprites.push_back(cmd);
 }
 
 ImVec4 LerpColor(const ImVec4& a, const ImVec4& b, float t) {
@@ -616,7 +649,12 @@ std::uint32_t ArmourRgba(int r, int g, int b, int a) {
 }
 
 void DrawOffhandPixelIcon(ImDrawList* dl, int kind, const ImVec2& pos, float size, int alpha) {
-    // Original Aetherium 12x12 pixel art (0 = empty, 1..5 = palette entries).
+    if (kind == 2) {
+        QueueArmourAtlasSprite(dl, armorhud_assets::GetImage(armorhud_assets::Image::Shield), pos,
+                               ImVec2(size, size), alpha);
+        return;
+    }
+    // Original Aetherium 12x12 totem art (0 = empty, 1..5 = palette entries).
     static const char* const totem[12] = {
         "...111111...", "..12222221..", ".1221111121.", ".1213333121.",
         ".1213333121.", ".1221111121.", "..12222221..", "...122221...",
@@ -713,7 +751,6 @@ void DrawArmourWidget(bool menuOpen) {
 
     ArmourHudCell cells[5] = {};
     int count = 0;
-    static const char* const pieceNames[4] = { "Helmet", "Chestplate", "Leggings", "Boots" };
     for (int i = 0; i < 4; ++i) {
         const ArmourHudSlot& slot = g_ArmourSlots[i];
         const bool fadingOut = opts.animations && !slot.present && shown[i] > 0.03f;
@@ -750,7 +787,7 @@ void DrawArmourWidget(bool menuOpen) {
 
     float itemW[5] = {};
     float itemH[5] = {};
-    const float pctH = SmallFont()->CalcTextSizeA(textSize, FLT_MAX, 0.0f, "100%").y;
+    const float pctH = Px(16.0f) * scale;
     for (int i = 0; i < count; ++i) {
         if (cells[i].offhand) {
             itemW[i] = cell;
@@ -762,7 +799,7 @@ void DrawArmourWidget(bool menuOpen) {
             itemH[i] = cell + spacing + pctH;
         } else if (opts.durability == ArmourDurBar) {
             itemW[i] = cell;
-            itemH[i] = cell + spacing + Px(4.0f) * scale;
+            itemH[i] = cell + spacing + Px(5.0f) * scale;
         } else if (opts.durability == ArmourDurLeft || opts.durability == ArmourDurRight) {
             itemW[i] = cell + spacing + maxRealText;
             itemH[i] = cell;
@@ -801,7 +838,7 @@ void DrawArmourWidget(bool menuOpen) {
     float cursorX = minPos.x + pad;
     float cursorY = minPos.y + pad;
     int lowCount = 0;
-    char warningDetails[128] = {};
+    int lowPieces[4] = {};
     for (int i = 0; i < count; ++i) {
         const ArmourHudCell& c = cells[i];
         const float blockX = horizontal ? cursorX : minPos.x + pad;
@@ -841,11 +878,26 @@ void DrawArmourWidget(bool menuOpen) {
         const bool low = hasDura && ratio <= 0.20f;
         char number[32] = {};
         if (!c.offhand && opts.durability == ArmourDurPercent) {
-            if (hasDura) std::snprintf(number, sizeof(number), "%d%%", static_cast<int>(std::lround(ratio * 100.0f)));
-            else std::snprintf(number, sizeof(number), "--");
-            const ImVec2 ts = SmallFont()->CalcTextSizeA(textSize, FLT_MAX, 0.0f, number);
-            dl->AddText(SmallFont(), textSize, ImVec2(iconX + (cell - ts.x) * 0.5f, iconY + cell + spacing),
-                        numberColor, number);
+            if (hasDura) {
+                const int percent = std::clamp(static_cast<int>(std::lround(ratio * 100.0f)), 0, 100);
+                if (percent == 0) {
+                    std::snprintf(number, sizeof(number), "0%%");
+                    const ImVec2 ts = SmallFont()->CalcTextSizeA(textSize, FLT_MAX, 0.0f, number);
+                    dl->AddText(SmallFont(), textSize, ImVec2(iconX + (cell - ts.x) * 0.5f, iconY + cell + spacing),
+                                numberColor, number);
+                } else {
+                    const float numberH = Px(16.0f) * scale;
+                    const float numberW = numberH * (88.0f / 56.0f);
+                    QueueArmourAtlasSprite(dl, armorhud_assets::PercentNumber(percent, !opts.numberColored),
+                                           ImVec2(iconX + (cell - numberW) * 0.5f, iconY + cell + spacing),
+                                           ImVec2(numberW, numberH));
+                }
+            } else {
+                std::snprintf(number, sizeof(number), "--");
+                const ImVec2 ts = SmallFont()->CalcTextSizeA(textSize, FLT_MAX, 0.0f, number);
+                dl->AddText(SmallFont(), textSize, ImVec2(iconX + (cell - ts.x) * 0.5f, iconY + cell + spacing),
+                            numberColor, number);
+            }
         } else if (!c.offhand && (opts.durability == ArmourDurLeft || opts.durability == ArmourDurRight)) {
             if (hasDura) std::snprintf(number, sizeof(number), "%d/%d", c.remaining, c.maxDurability);
             else std::snprintf(number, sizeof(number), "--");
@@ -855,27 +907,28 @@ void DrawArmourWidget(bool menuOpen) {
                                                                  : iconX + cell + spacing;
             dl->AddText(SmallFont(), textSize, ImVec2(textX, textY), numberColor, number);
         } else if (!c.offhand && opts.durability == ArmourDurBar) {
-            const float barH = Px(4.0f) * scale;
+            const float barH = Px(5.0f) * scale;
             const float barY = iconY + cell + spacing;
-            dl->AddRectFilled(ImVec2(iconX, barY), ImVec2(iconX + cell, barY + barH), ArmourRgba(0, 0, 0, 150), barH * 0.5f);
+            const auto barBackground = background ? armorhud_assets::Image::DarkBar : armorhud_assets::Image::WhiteBar;
+            QueueArmourAtlasSprite(dl, armorhud_assets::GetImage(barBackground), ImVec2(iconX, barY),
+                                   ImVec2(cell, barH));
             if (hasDura && ratio > 0.0f) {
-                dl->AddRectFilled(ImVec2(iconX, barY), ImVec2(iconX + cell * ratio, barY + barH), DurabilityColor(ratio), barH * 0.5f);
+                const int percent = std::clamp(static_cast<int>(std::lround(ratio * 100.0f)), 1, 100);
+                QueueArmourAtlasSprite(dl, armorhud_assets::BarColor(percent), ImVec2(iconX, barY),
+                                       ImVec2(cell * ratio, barH));
             }
         }
 
         if (low) {
-            ++lowCount;
-            if (warningDetails[0] != '\0') std::strncat(warningDetails, "  ", sizeof(warningDetails) - std::strlen(warningDetails) - 1);
-            const std::size_t used = std::strlen(warningDetails);
-            std::snprintf(warningDetails + used, sizeof(warningDetails) - used, "%s %d%%", pieceNames[c.piece],
-                          static_cast<int>(std::lround(ratio * 100.0f)));
+            lowPieces[lowCount++] = c.piece;
             if (opts.warning == ArmourWarnIcon || opts.warning == ArmourWarnBoth) {
-                const float pulse = opts.animations ? 0.75f + 0.25f * (0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 7.0f)) : 1.0f;
-                const float rad = Px(7.0f) * scale;
-                const ImVec2 center(boxMax.x - rad * 0.25f, boxMin.y + rad * 0.35f);
-                dl->AddCircleFilled(center, rad, ArmourRgba(213, 42, 48, static_cast<int>(210.0f * pulse)), 20);
-                dl->AddText(LabelFont(), LabelFont()->FontSize, ImVec2(center.x - Px(2.0f) * scale, center.y - LabelFont()->FontSize * 0.55f),
-                            IM_COL32(255, 255, 255, 255), "!");
+                const float pulse = opts.animations
+                                        ? 0.75f + 0.25f * (0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 7.0f))
+                                        : 1.0f;
+                const float side = Px(15.0f) * scale;
+                QueueArmourAtlasSprite(dl, armorhud_assets::GetImage(armorhud_assets::Image::Exclaim),
+                                       ImVec2(boxMax.x - side, boxMin.y), ImVec2(side, side),
+                                       static_cast<int>(255.0f * pulse));
             }
         }
 
@@ -888,25 +941,18 @@ void DrawArmourWidget(bool menuOpen) {
     const float targetAlpha = cardVisible ? 1.0f : 0.0f;
     cardAlpha += (targetAlpha - cardAlpha) * std::min(1.0f, dt * 8.0f);
     if (cardAlpha > 0.02f && lowCount > 0) {
-        const float alpha = std::clamp(cardAlpha, 0.0f, 1.0f);
-        const char* title = "LOW ARMOR DURABILITY";
-        const ImVec2 titleDim = LabelFont()->CalcTextSizeA(LabelFont()->FontSize, FLT_MAX, 0.0f, title);
-        const ImVec2 detailDim = SmallFont()->CalcTextSizeA(SmallFont()->FontSize, FLT_MAX, 0.0f, warningDetails);
-        const float w = std::max(titleDim.x, detailDim.x) + Px(62.0f);
-        const float h = titleDim.y + detailDim.y + Px(18.0f);
-        const ImVec2 p(io.DisplaySize.x * 0.5f - w * 0.5f, Px(68.0f));
-        const ImVec2 q(p.x + w, p.y + h);
-        dl->AddRectFilled(p, q, ArmourRgba(18, 12, 14, static_cast<int>(220.0f * alpha)), Px(9.0f));
-        dl->AddRect(p, q, ArmourRgba(232, 65, 66, static_cast<int>(210.0f * alpha)), Px(9.0f), 0, Px(1.2f));
-        dl->AddCircleFilled(ImVec2(p.x + Px(20.0f), p.y + h * 0.5f), Px(9.0f),
-                            ArmourRgba(211, 46, 48, static_cast<int>(235.0f * alpha)), 20);
-        dl->AddText(LabelFont(), LabelFont()->FontSize,
-                    ImVec2(p.x + Px(17.0f), p.y + h * 0.5f - LabelFont()->FontSize * 0.55f),
-                    IM_COL32(255, 255, 255, static_cast<int>(255.0f * alpha)), "!");
-        dl->AddText(LabelFont(), LabelFont()->FontSize, ImVec2(p.x + Px(38.0f), p.y + Px(5.0f)),
-                    ArmourRgba(255, 208, 208, static_cast<int>(255.0f * alpha)), title);
-        dl->AddText(SmallFont(), SmallFont()->FontSize, ImVec2(p.x + Px(38.0f), p.y + Px(6.0f) + titleDim.y),
-                    ArmourRgba(238, 238, 244, static_cast<int>(230.0f * alpha)), warningDetails);
+        const int cardsToDraw = std::min(lowCount, 4);
+        const float cardW = Px(160.0f) * scale;
+        const float cardH = Px(24.0f) * scale;
+        const float cardGap = Px(4.0f) * scale;
+        const float totalH = cardsToDraw * cardH + (cardsToDraw - 1) * cardGap;
+        const float startY = Px(68.0f) - totalH * 0.5f;
+        for (int i = 0; i < cardsToDraw; ++i) {
+            const float y = startY + i * (cardH + cardGap);
+            QueueArmourAtlasSprite(dl, armorhud_assets::WarningCard(lowPieces[i]),
+                                   ImVec2(io.DisplaySize.x * 0.5f - cardW * 0.5f, y), ImVec2(cardW, cardH),
+                                   static_cast<int>(255.0f * std::clamp(cardAlpha, 0.0f, 1.0f)));
+        }
     }
 }
 

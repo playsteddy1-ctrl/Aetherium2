@@ -29,6 +29,11 @@ struct ArmourSpriteCommand {
     int row = 0;
     std::uint32_t rgba = 0xFFFFFFFFu;
     float glint = 0.0f;
+    bool hasUv = false;
+    float u0 = 0.0f;
+    float v0 = 0.0f;
+    float u1 = 0.0f;
+    float v1 = 0.0f;
     // ImGui clip rectangle (logical pixels) active when the sprite was queued.
     float clipX0 = 0.0f;
     float clipY0 = 0.0f;
@@ -66,7 +71,7 @@ void SetArmourHudState(const ArmourHudSlot slots[4]);
 // Armour HUD footer.
 void SetArmourHudInventory(int offhandKind, int potions, int arrows);
 
-// True once the overlay uploaded the 96x64 armour sprite atlas.
+// True once the overlay decoded and uploaded the embedded Armour HUD atlas.
 void SetArmourAtlasTexture(std::uint64_t textureId);
 
 // Sprite commands queued during the most recent DrawFrame() call.
