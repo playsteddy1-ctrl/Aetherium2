@@ -546,7 +546,7 @@ void DrawArmourIcon(ImDrawList* dl, int kind, const ImVec2& topLeft, float pixel
 }
 
 int ArmourAtlasColumn(int material) {
-    if (material >= 1 && material <= 6) {
+    if (material >= 1 && material <= 7) {
         return material - 1;
     }
     return 2; // fall back to the iron column
@@ -800,12 +800,8 @@ void DrawArmourWidget(bool menuOpen) {
             float desiredX = io.DisplaySize.x * 0.5f - widgetSize.x * 0.5f;
             float desiredY = io.DisplaySize.y - Px(112.0f) - widgetSize.y * 0.5f;
             if (!customPosition) {
-                const float hotbarHalfWidth = Px(180.0f);
-                const float hotbarGap = Px(8.0f);
-                desiredX = io.DisplaySize.x * 0.5f + hotbarHalfWidth + hotbarGap;
-                if (desiredX + widgetSize.x > io.DisplaySize.x - margin) {
-                    desiredX = io.DisplaySize.x * 0.5f - hotbarHalfWidth - hotbarGap - widgetSize.x;
-                }
+                // Anchor like the vanilla Minecraft hotbar: bottom-center of the screen.
+                desiredX = io.DisplaySize.x * 0.5f - widgetSize.x * 0.5f;
                 desiredY = io.DisplaySize.y - Px(12.0f) - widgetSize.y;
             }
             g_ArmourPosNorm.x = rangeX > 0.0f ? std::clamp((desiredX - margin) / rangeX, 0.0f, 1.0f) : 0.5f;

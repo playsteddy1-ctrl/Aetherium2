@@ -5,7 +5,7 @@ namespace aetherium::armorhud_assets {
 extern const unsigned char kAtlasPngData[];
 extern const unsigned int kAtlasPngSize;
 
-inline constexpr int kAtlasWidth = 4096;
+inline constexpr int kAtlasWidth = 2048;
 inline constexpr int kAtlasHeight = 1024;
 inline constexpr int kResourceId = 201;
 
@@ -45,7 +45,7 @@ inline AtlasRect ArmourIcon(int materialColumn, int pieceRow) {
 inline AtlasRect MinecraftArmourItem(int material, int pieceRow) {
     const int column = material >= 1 && material <= 7 ? material - 1 : 2;
     pieceRow = pieceRow < 0 ? 0 : (pieceRow > 3 ? 3 : pieceRow);
-    return MakeRect(1920.0f + column * 16.0f, 176.0f + pieceRow * 16.0f, 16.0f, 16.0f);
+    return MakeRect(1920.0f + column * 16.0f, 96.0f + pieceRow * 16.0f, 16.0f, 16.0f);
 }
 
 inline AtlasRect PercentNumber(int percent, bool white) {
