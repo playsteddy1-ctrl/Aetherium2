@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "armorhud_assets.h"
+#include "armour_icons.h"
 #include "input.h"
 #include "mc/module.h"
 #include "mc/modules/modules.h"
@@ -566,7 +567,7 @@ void DrawArmourSprite(ImDrawList* dl, int piece, int material, bool present, con
         cmd.y = topLeft.y;
         cmd.w = size;
         cmd.h = size;
-        cmd.column = std::clamp(column, 0, 5);
+        cmd.column = std::clamp(column, 0, armour_icons::kMaterialCount - 1);
         cmd.row = std::clamp(piece, 0, 3);
         const int alpha = alphaOverride >= 0 ? std::clamp(alphaOverride, 0, 255) : (dim ? 96 : 255);
         cmd.rgba = (static_cast<std::uint32_t>(alpha) << 24) | 0x00FFFFFFu;
