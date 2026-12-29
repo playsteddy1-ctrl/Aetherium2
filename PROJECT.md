@@ -16,7 +16,7 @@ The Armour HUD module displays real equipped armor data from Minecraft Bedrock 2
 - **Real Armor Textures**
   - Vanilla 16×16 armor item PNGs (helmet, chestplate, leggings, boots across all tiers) extracted from Bedrock resource packs and embedded in a point-sampled ID3D12Resource atlas
   - Pixel-art stays razor-sharp with point sampling
-  - Atlas includes all 25 vanilla armor item icons (7 materials × 4 pieces + 1 copper set)
+  - Atlas includes all 28 vanilla armor item icons (7 materials × 4 pieces)
 
 - **Hotbar-Style HUD Widget**
   - 4 connected square hotbar slots horizontally aligned
@@ -27,7 +27,7 @@ The Armour HUD module displays real equipped armor data from Minecraft Bedrock 2
     - Classic Minecraft color-shifting durability bar (green → yellow → red) along the bottom edge
     - Remaining durability number (Points or Percentage toggleable in HUD card)
   - Widget visibility: shown while in a world/server; preview shows during ClickGUI L open for drag positioning
-  - Draggable anywhere on screen when ClickGUI is open
+  - Default (Hotbar) position anchors bottom-center of the screen, like the actual Minecraft hotbar; Custom enables free drag
 
 - **Configurable Options** (via ClickGUI Armour HUD card)
   - **Layout**: Horizontal with background (`horiz_bg`), Vertical with background (`vert_bg`), Horizontal without background (`horiz`), Vertical without background (`vert`)
@@ -60,7 +60,7 @@ The Armour HUD module displays real equipped armor data from Minecraft Bedrock 2
 
 ### Texture Atlas (src/armorhud_atlas.cpp / src/armorhud_assets.h)
 - 2048×1024 RGBA8 point-sampled `ID3D12Resource` texture
-- Vanilla armor item icons embedded at columns 0-5 (material column × 16px offset from 1920.0f)
+- Vanilla armor item icons embedded at columns 0-6 (material column × 16px offset from 1920.0f), rows at y=96 + pieceRow×16
 - HUD sprites at column 1760+ (Shield, Exclaim, Bars, Digits, Warning icons)
 - Decoded at runtime using WIC (Windowscodecs + ole32)
 
