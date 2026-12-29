@@ -18,14 +18,11 @@ public:
 private:
     bool active_ = false;
     bool keyWasDown_ = false;
-    bool baseFovValid_ = false;
     bool prevRotationValid_ = false;
-    bool loggedFovFailure_ = false;
-    float baseFovX_ = 70.0f;
-    float baseFovY_ = 70.0f;
-    float currentFovX_ = 70.0f;
-    float currentFovY_ = 70.0f;
+    bool loggedHookWarning_ = false;
     float zoomFactor_ = 4.0f;
+    float currentScale_ = 1.0f;
+    float targetScale_ = 1.0f;
     float lastYaw_ = 0.0f;
     float lastPitch_ = 0.0f;
     unsigned long long lastTickMs_ = 0;

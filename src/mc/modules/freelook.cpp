@@ -4,7 +4,6 @@
 #include "log.h"
 #include "mc/bedrock.h"
 
-#include <algorithm>
 #include <cmath>
 
 namespace aetherium::mc {
@@ -16,6 +15,8 @@ void FreelookModule::OnEnable() {
     active_ = false;
     savedRotationValid_ = false;
     perspectiveWarned_ = false;
+    perspectiveChanged_ = false;
+    savedPerspective_ = -1;
 }
 
 void FreelookModule::OnDisable() {
@@ -35,17 +36,33 @@ void FreelookModule::BeginLook() {
     } else {
         savedRotationValid_ = false;
     }
+
+    // Automatically switch to third-person back while freelooking; remember
+    // the pre-existing mode and restore it as soon as the key is released.
+    // The perspective option component is best-effort on 26.71.
+    savedPerspective_ = ReadCameraPerspective();
+    perspectiveChanged_ = false;
+    if (savedPerspective_ != 1) {
+        if (SetCameraPerspective(1)) {
+            perspectiveChanged_ = true;
+        } else if (!perspectiveWarned_) {
+            perspectiveWarned_ = true;
+            Log("Freelook: third-person perspective switch unavailable; orbiting with locked movement");
+        }
+    }
+
     active_ = true;
     SetMovementInputLocked(true);
-    // 26.71 perspective getter/setter offsets are not yet resolved; orbit works
-    // even if the game stays in first-person. Log once for diagnostics.
-    if (!perspectiveWarned_) {
-        perspectiveWarned_ = true;
-        Log("Freelook: orbiting via locked movement input; automatic third-person perspective is best-effort pending 26.71 offset");
-    }
 }
 
 void FreelookModule::EndLook(bool restore) {
+    if (perspectiveChanged_) {
+        const int target = savedPerspective_ >= 0 && savedPerspective_ != 1 ? savedPerspective_ : 0;
+        SetCameraPerspective(target);
+    }
+    perspectiveChanged_ = false;
+    savedPerspective_ = -1;
+
     if (!active_) {
         SetMovementInputLocked(false);
         return;
@@ -74,7 +91,7 @@ void FreelookModule::OnTick() {
     if (active_) {
         // Keep movement fully locked every frame while the camera is orbited.
         SetMovementInputLocked(true);
-        // Allow a full 360-degree yaw orbit while keeping pitch sane.
+        // Allow a full 360-degree yaw orbit while keeping rotation finite.
         float yaw = 0.0f;
         float pitch = 0.0f;
         if (ReadPlayerRotation(yaw, pitch)) {

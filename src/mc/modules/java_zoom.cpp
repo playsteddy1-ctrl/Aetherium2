@@ -24,21 +24,23 @@ JavaZoomModule::JavaZoomModule()
 void JavaZoomModule::OnEnable() {
     active_ = false;
     keyWasDown_ = false;
-    baseFovValid_ = false;
     prevRotationValid_ = false;
-    loggedFovFailure_ = false;
+    loggedHookWarning_ = false;
     zoomFactor_ = 4.0f;
+    currentScale_ = 1.0f;
+    targetScale_ = 1.0f;
     lastTickMs_ = 0;
+    SetRenderFovScale(1.0f);
     input::SetSwallowWheel(false);
 }
 
 void JavaZoomModule::OnDisable() {
-    if (active_ && baseFovValid_) {
-        WriteClientFov(baseFovX_, baseFovY_);
-    }
+    SetRenderFovScale(1.0f);
     active_ = false;
     keyWasDown_ = false;
     prevRotationValid_ = false;
+    currentScale_ = 1.0f;
+    targetScale_ = 1.0f;
     input::SetSwallowWheel(false);
 }
 
@@ -55,93 +57,82 @@ void JavaZoomModule::OnTick() {
     const bool foreground = input::IsGameForeground();
     const bool gameplayInput = input::IsGameplayInputActive();
     const bool rawCDown = input::RawKeyDown('C');
-    const bool cPressed = rawCDown && !keyWasDown_ && gameplayInput;
     keyWasDown_ = rawCDown;
 
     const bool wantingZoom = rawCDown && inWorld && foreground && gameplayInput;
-    if (!wantingZoom) {
-        if (active_) {
-            // Smoothly restore the cached base FOV after releasing C.
-            const float targetX = baseFovValid_ ? baseFovX_ : currentFovX_;
-            const float targetY = baseFovValid_ ? baseFovY_ : currentFovY_;
-            const float t = 1.0f - std::exp(-dt * 14.0f);
-            currentFovX_ += (targetX - currentFovX_) * t;
-            currentFovY_ += (targetY - currentFovY_) * t;
-            if (std::fabs(currentFovX_ - targetX) < 0.05f && std::fabs(currentFovY_ - targetY) < 0.05f) {
-                currentFovX_ = targetX;
-                currentFovY_ = targetY;
-                active_ = false;
-                input::SetSwallowWheel(false);
-            }
-            if (baseFovValid_) {
-                WriteClientFov(currentFovX_, currentFovY_);
-            }
+    if (wantingZoom) {
+        if (!active_) {
+            active_ = true;
+            // Fresh press starts from the current smooth scale so there is no
+            // pop if C is tapped repeatedly.
+            targetScale_ = 1.0f / zoomFactor_;
         }
-        input::SetSwallowWheel(false);
-        prevRotationValid_ = false;
+        if (!IsRenderFovHookAvailable() && !loggedHookWarning_) {
+            loggedHookWarning_ = true;
+            Log("Java Zoom: 26.71 camera FOV hook unavailable; zoom input tracked but FOV not modified");
+        }
+        input::SetSwallowWheel(true);
+        const int wheelSteps = input::ConsumeWheelSteps();
+        if (wheelSteps != 0) {
+            // Exponential wheel control keeps each notch proportional across
+            // the 1.5x-12x range.
+            zoomFactor_ = std::clamp(zoomFactor_ * std::pow(1.15f, static_cast<float>(wheelSteps)), 1.5f, 12.0f);
+        }
+        targetScale_ = 1.0f / zoomFactor_;
+    } else if (active_) {
+        // Release: smoothly ease the projection FOV back to its unscaled value.
+        targetScale_ = 1.0f;
+        input::ConsumeWheelSteps();
+    } else {
         // Drain accumulated wheel steps so stale scrolling never changes zoom.
         input::ConsumeWheelSteps();
+        input::SetSwallowWheel(false);
+        prevRotationValid_ = false;
+        if (currentScale_ != 1.0f) {
+            currentScale_ = 1.0f;
+            SetRenderFovScale(1.0f);
+        }
         return;
     }
 
-    if (!active_) {
-        float fx = 70.0f;
-        float fy = 70.0f;
-        if (ReadClientFov(fx, fy) && fx > 10.0f && fy > 10.0f) {
-            baseFovX_ = fx;
-            baseFovY_ = fy;
-            currentFovX_ = fx;
-            currentFovY_ = fy;
-            baseFovValid_ = true;
-            loggedFovFailure_ = false;
-        } else if (!loggedFovFailure_) {
-            loggedFovFailure_ = true;
-            Log("Java Zoom: live Bedrock FOV fields unavailable; zoom input still tracked but FOV unchanged");
-        }
-        active_ = true;
+    const float t = 1.0f - std::exp(-dt * 16.0f);
+    currentScale_ += (targetScale_ - currentScale_) * t;
+    if (!wantingZoom && std::fabs(currentScale_ - 1.0f) < 0.002f) {
+        currentScale_ = 1.0f;
+        targetScale_ = 1.0f;
+        active_ = false;
+        input::SetSwallowWheel(false);
     }
-    input::SetSwallowWheel(true);
+    SetRenderFovScale(currentScale_);
 
-    const int wheelSteps = input::ConsumeWheelSteps();
-    if (wheelSteps != 0) {
-        // Exponential wheel control keeps each notch proportional across the range.
-        zoomFactor_ = std::clamp(zoomFactor_ * std::pow(1.15f, static_cast<float>(wheelSteps)), 1.5f, 12.0f);
-    }
-
-    if (baseFovValid_) {
-        const float targetX = baseFovX_ / zoomFactor_;
-        const float targetY = baseFovY_ / zoomFactor_;
-        const float t = 1.0f - std::exp(-dt * 14.0f);
-        currentFovX_ += (targetX - currentFovX_) * t;
-        currentFovY_ += (targetY - currentFovY_) * t;
-        WriteClientFov(currentFovX_, currentFovY_);
-    }
-
-    // Proportional mouse sensitivity (Java-style): scale the rotation delta
-    // the game applied this frame by the current FOV ratio.
-    float yaw = 0.0f;
-    float pitch = 0.0f;
-    if (ReadPlayerRotation(yaw, pitch)) {
-        if (!prevRotationValid_) {
-            lastYaw_ = yaw;
-            lastPitch_ = pitch;
-            prevRotationValid_ = true;
-        } else {
-            const float deltaYaw = WrapYawDelta(yaw - lastYaw_);
-            const float deltaPitch = pitch - lastPitch_;
-            const float ratio = baseFovY_ > 1.0f ? std::clamp(currentFovY_ / baseFovY_, 0.05f, 1.0f) : 1.0f;
-            const float adjustedYaw = lastYaw_ + deltaYaw * ratio;
-            const float adjustedPitch = std::clamp(lastPitch_ + deltaPitch * ratio, -90.0f, 90.0f);
-            if (std::fabs(deltaYaw) > 0.0001f || std::fabs(deltaPitch) > 0.0001f) {
-                WritePlayerRotation(adjustedYaw, adjustedPitch);
+    // Proportional mouse sensitivity (Java-style): scale the live rotation
+    // delta by the same factor applied to the projection FOV.
+    if (wantingZoom) {
+        float yaw = 0.0f;
+        float pitch = 0.0f;
+        if (ReadPlayerRotation(yaw, pitch)) {
+            if (!prevRotationValid_) {
+                lastYaw_ = yaw;
+                lastPitch_ = pitch;
+                prevRotationValid_ = true;
+            } else {
+                const float deltaYaw = WrapYawDelta(yaw - lastYaw_);
+                const float deltaPitch = pitch - lastPitch_;
+                const float ratio = std::clamp(currentScale_, 0.05f, 1.0f);
+                const float adjustedYaw = lastYaw_ + deltaYaw * ratio;
+                const float adjustedPitch = std::clamp(lastPitch_ + deltaPitch * ratio, -90.0f, 90.0f);
+                if (std::fabs(deltaYaw) > 0.0001f || std::fabs(deltaPitch) > 0.0001f) {
+                    WritePlayerRotation(adjustedYaw, adjustedPitch);
+                }
+                lastYaw_ = adjustedYaw;
+                lastPitch_ = adjustedPitch;
             }
-            lastYaw_ = adjustedYaw;
-            lastPitch_ = adjustedPitch;
+        } else {
+            prevRotationValid_ = false;
         }
     } else {
         prevRotationValid_ = false;
     }
-    (void)cPressed;
 }
 
 } // namespace aetherium::mc

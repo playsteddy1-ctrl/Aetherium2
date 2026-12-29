@@ -21,6 +21,8 @@ private:
     bool active_ = false;
     bool savedRotationValid_ = false;
     bool perspectiveWarned_ = false;
+    bool perspectiveChanged_ = false;
+    int savedPerspective_ = -1;
     float savedYaw_ = 0.0f;
     float savedPitch_ = 0.0f;
 };

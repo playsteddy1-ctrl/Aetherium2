@@ -101,6 +101,17 @@ void SetMovementInputLocked(bool locked);
 bool ReadClientFov(float& fovX, float& fovY);
 bool WriteClientFov(float fovX, float fovY);
 
+// Java Zoom: global multiplier applied to the live 26.71 CameraComponent FOV
+// for the duration of each projection matrix update (1.0 = unchanged).
+void SetRenderFovScale(float scale);
+bool IsRenderFovHookAvailable();
+
+// Best-effort camera perspective switch (0 = first person, 1 = third-person
+// back, 2 = third-person front). Returns -1 when the perspective component is
+// unavailable.
+int ReadCameraPerspective();
+bool SetCameraPerspective(int mode);
+
 // Latency to the current RakNet server in milliseconds (-1 when unavailable).
 int GetServerPingMs();
 

@@ -27,11 +27,18 @@ constexpr std::size_t kActorRotationComponentSize = 0x10;
 constexpr std::size_t kMoveInputComponentSize = 0x64;
 constexpr std::size_t kActorDataFlagComponentSize = 0x10;
 constexpr std::size_t kItemStackMinSize = 0x80;
+constexpr std::uint32_t kCameraComponentHash = 0x4F6047C7u;
+constexpr std::size_t kCameraComponentSize = 0x128;
+constexpr std::uintptr_t kCameraFovOffset = 0x58;
+constexpr std::uint32_t kCameraPerspectiveComponentHash = 0xD5B28BF2u;
+constexpr std::size_t kCameraPerspectiveComponentSize = 4;
 
 // Verified Minecraft Bedrock 1.26.71 build constants.
 constexpr std::uintptr_t kClientInstanceVtableRva2671 = 0x105DB3E0ULL;
 constexpr std::uintptr_t kItemMaxDurabilityRva2671 = 0x3504880ULL;
 constexpr std::uintptr_t kItemIsEnchantedRva2671 = 0x3250320ULL;
+constexpr std::uintptr_t kCameraProjectionRva2671 = 0x5D6ECB0ULL;
+constexpr std::uintptr_t kCameraContextHelperRva2671 = 0x175A150ULL;
 constexpr int kItemMaxDurabilityVtableSlot2671 = 35; // byte offset 0x118
 constexpr int kItemIsEnchantedVtableSlot2671 = 39;    // byte offset 0x138
 constexpr std::uintptr_t kDurabilityGlobalRva2671 = 0x13923608ULL;
@@ -86,8 +93,22 @@ using PingFn = int(__fastcall*)(void*, void*);
 using PingIntFn = int(__fastcall*)(void*);
 using ItemComponentFn = void*(__fastcall*)(void*, const HashedString26*);
 
+struct alignas(8) CameraContextOut {
+    void* world = nullptr;       // +0x00
+    void* registry = nullptr;    // +0x08
+    std::uint32_t entity = 0;    // +0x10
+    std::uint32_t reserved = 0;  // +0x14
+    unsigned char valid = 0;     // +0x18
+    unsigned char padding[7] = {};
+};
+static_assert(sizeof(CameraContextOut) == 0x20);
+
+using CameraContextFn = void*(__fastcall*)(CameraContextOut*, void*);
+using CameraProjectionFn = void(__fastcall*)(void*, void*);
+
 ScreenViewSetupAndRenderFn oSetupAndRender = nullptr;
 ClientInstanceUpdateFn oClientInstanceUpdate = nullptr;
+CameraProjectionFn oCameraProjection = nullptr;
 
 std::atomic<void*> g_ClientInstance{nullptr};
 std::atomic<bool> g_SignaturesAttempted{false};
@@ -106,6 +127,9 @@ std::uintptr_t g_DamageValue26 = 0;
 std::uintptr_t g_DamageValueLegacy = 0;
 std::uintptr_t g_MaxDamageFn = 0;
 std::uintptr_t g_IsEnchantedFn = 0;
+std::uintptr_t g_CameraContextFn = 0;
+std::atomic<float> g_RenderFovScale{1.0f};
+std::atomic<bool> g_CameraFovHookReady{false};
 HashedString26 g_Durability26{};
 bool g_Durability26Valid = false;
 std::int32_t g_GuiDataOffset = 0x668;
@@ -477,6 +501,54 @@ bool SehCallItemComponent(void* fn, void* self, const HashedString26* name, void
 #else
     if (out != nullptr) {
         *out = reinterpret_cast<ItemComponentFn>(fn)(self, name);
+    }
+    return true;
+#endif
+}
+
+bool SehCallCameraContext(void* fn, CameraContextOut* out, void* rendererCtxOut) {
+    if (out != nullptr) {
+        *out = CameraContextOut{};
+    }
+    if (fn == nullptr || out == nullptr) {
+        return false;
+    }
+#if defined(_MSC_VER)
+    __try {
+        reinterpret_cast<CameraContextFn>(fn)(out, rendererCtxOut);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out = CameraContextOut{};
+        return false;
+    }
+#else
+    reinterpret_cast<CameraContextFn>(fn)(out, rendererCtxOut);
+    return true;
+#endif
+}
+
+bool SehCallStackIsValid(void* fn, void* stack, bool* out) {
+    if (out != nullptr) {
+        *out = false;
+    }
+    if (fn == nullptr || stack == nullptr) {
+        return false;
+    }
+#if defined(_MSC_VER)
+    __try {
+        if (out != nullptr) {
+            *out = reinterpret_cast<StackBoolFn>(fn)(stack);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out != nullptr) {
+            *out = false;
+        }
+        return false;
+    }
+#else
+    if (out != nullptr) {
+        *out = reinterpret_cast<StackBoolFn>(fn)(stack);
     }
     return true;
 #endif
@@ -1056,6 +1128,58 @@ void* LookupComponent(void* storage, std::uint32_t entity, std::size_t stride) {
     return reinterpret_cast<void*>(chunk + stride * (cell & 0x7Fu));
 }
 
+bool WriteBytesSafe(void* dst, const void* src, std::size_t size);
+
+// 26.71 projection/camera update (RVA 0x5D6ECB0) builds the projection matrix
+// from CameraComponent::fov at +0x58. While Java Zoom is active we temporarily
+// scale that field around the original call so the game's own camera/FOV
+// pipeline stays untouched, then restore it immediately.
+void __fastcall Hook_CameraProjection(void* rendererCtx, void* outStruct) {
+    void* cameraComponent = nullptr;
+    float originalFov = 0.0f;
+    bool patched = false;
+
+    const float scale = g_RenderFovScale.load(std::memory_order_relaxed);
+    if (g_CameraContextFn != 0 && rendererCtx != nullptr && std::fabs(scale - 1.0f) > 0.0005f &&
+        IsReadableMemory(static_cast<unsigned char*>(rendererCtx) + 0x1168, sizeof(void*))) {
+        void* renderContext = SafeReadPointer(static_cast<unsigned char*>(rendererCtx) + 0x1168);
+        if (renderContext != nullptr) {
+            CameraContextOut context{};
+            if (SehCallCameraContext(reinterpret_cast<void*>(g_CameraContextFn), &context, renderContext) &&
+                context.valid == 1 && context.registry != nullptr) {
+                void* storage = FindComponentStorageRaw(context.registry, kCameraComponentHash);
+                if (storage != nullptr) {
+                    void* component = LookupComponent(storage, context.entity, kCameraComponentSize);
+                    if (component != nullptr &&
+                        IsReadableMemory(static_cast<unsigned char*>(component) + kCameraFovOffset, sizeof(float))) {
+                        float fov = 0.0f;
+                        if (SafeReadBytes(static_cast<unsigned char*>(component) + kCameraFovOffset, &fov,
+                                          sizeof(fov)) &&
+                            std::isfinite(fov) && fov > 0.03f && fov < 2.5f) {
+                            const float scaled = std::clamp(fov * scale, 0.02f, 2.4f);
+                            if (scaled != fov &&
+                                WriteBytesSafe(static_cast<unsigned char*>(component) + kCameraFovOffset, &scaled,
+                                               sizeof(scaled))) {
+                                cameraComponent = component;
+                                originalFov = fov;
+                                patched = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (oCameraProjection != nullptr) {
+        oCameraProjection(rendererCtx, outStruct);
+    }
+    if (patched && cameraComponent != nullptr) {
+        WriteBytesSafe(static_cast<unsigned char*>(cameraComponent) + kCameraFovOffset, &originalFov,
+                       sizeof(originalFov));
+    }
+}
+
 struct EquipmentLookup {
     void* registry = nullptr;
     std::uint32_t entity = 0;
@@ -1096,26 +1220,65 @@ EquipmentLookup ResolveEquipmentForActor(void* player) {
     return result;
 }
 
+bool LooksLikeItem(void* item) {
+    if (item == nullptr || !IsReadableMemory(item, sizeof(void*))) {
+        return false;
+    }
+    void** vtable = static_cast<void**>(SafeReadPointer(item));
+    if (vtable == nullptr || !IsReadableMemory(vtable, sizeof(void*) * 2)) {
+        return false;
+    }
+    return LooksLikeGameCode(SafeReadPointer(&vtable[0]));
+}
+
 void* ResolveItem(void* stack) {
     if (stack == nullptr || !IsReadableMemory(stack, 0x18)) {
         return nullptr;
     }
-    // ItemStackBase::mItem is a shared counter at +0x8; its first qword is the
-    // Item* (matches ItemStackBase::getDamageValue: [stack+8] -> [counter]).
-    void* counter = SafeReadPointer(static_cast<unsigned char*>(stack) + 0x08);
-    if (counter == nullptr || !IsReadableMemory(counter, sizeof(void*))) {
-        return nullptr;
+    // 26.71 ItemStackBase layout: [stack+0x00] is the ItemStack vtable and
+    // [stack+0x08] is the Item* directly (verified in ItemStackBase::
+    // getDamageValue @ 0x3246E70). Older reference code treated +0x08 as a
+    // shared-counter pointer, which double-dereferenced and always failed.
+    void* item = SafeReadPointer(static_cast<unsigned char*>(stack) + 0x08);
+    if (LooksLikeItem(item)) {
+        return item;
     }
-    void* item = SafeReadPointer(counter);
-    if (item == nullptr || !IsReadableMemory(item, sizeof(void*))) {
-        return nullptr;
+    // Compatibility fallback for builds where +0x08 holds a holder/counter
+    // whose first word points at the Item.
+    if (item != nullptr && IsReadableMemory(item, sizeof(void*))) {
+        void* nested = SafeReadPointer(item);
+        if (LooksLikeItem(nested)) {
+            return nested;
+        }
     }
-    void** vtable = static_cast<void**>(SafeReadPointer(item));
-    if (vtable == nullptr || !IsReadableMemory(vtable, sizeof(void*) * 2) ||
-        !LooksLikeGameCode(SafeReadPointer(&vtable[0]))) {
-        return nullptr;
+    return nullptr;
+}
+
+bool IsItemStackValid(void* stack) {
+    if (stack == nullptr || !IsReadableMemory(stack, 0x28)) {
+        return false;
     }
-    return item;
+    // 26.71 calls the ItemStack vtable slot 5 ([vtable+0x28]) to test whether
+    // a stack is present/valid (seen at 0x208D509 before reading [stack+8]).
+    void** vtable = static_cast<void**>(SafeReadPointer(stack));
+    if (vtable != nullptr && IsReadableMemory(vtable, sizeof(void*) * 6)) {
+        void* fn = SafeReadPointer(&vtable[5]);
+        if (fn != nullptr && LooksLikeGameCode(fn)) {
+            bool valid = false;
+            if (SehCallStackIsValid(fn, stack, &valid)) {
+                if (valid) {
+                    return true;
+                }
+                // Slot 5 returned false: fall back to the validity byte for
+                // builds where slot 5 means something else.
+            }
+        }
+    }
+    unsigned char validByte = 0;
+    if (SafeReadBytes(static_cast<unsigned char*>(stack) + 0x23, &validByte, 1)) {
+        return validByte != 0;
+    }
+    return false;
 }
 
 int ReadMaxDurability(void* stack, void* item) {
@@ -1304,8 +1467,9 @@ bool ReadItemNameLower(void* item, char* out, std::size_t capacity) {
     if (item == nullptr || out == nullptr || capacity < 2) {
         return false;
     }
-    // 26.x Item::name is an MSVC std::string at +0xD0 (older builds +0xD8).
-    static const std::uintptr_t kNameOffsets[] = { 0xD0, 0xD8 };
+    // Newer 26.x Item::name is an MSVC std::string at +0xD8; older 1.20.x
+    // builds use +0xD0. Try the newer layout first and validate printable text.
+    static const std::uintptr_t kNameOffsets[] = { 0xD8, 0xD0 };
     char raw[128] = {};
     for (std::uintptr_t offset : kNameOffsets) {
         if (!IsReadableMemory(static_cast<unsigned char*>(item) + offset, 0x20)) {
@@ -1650,6 +1814,26 @@ bool InstallGameHooks() {
                   reinterpret_cast<void**>(&oClientInstanceUpdate));
     }
 
+    // 26.71 Java Zoom: hook the camera projection update and scale the live
+    // CameraComponent FOV only for the duration of the original call.
+    if (IsVersion2671(info) && info.base != 0) {
+        void* contextHelper = reinterpret_cast<void*>(info.base + kCameraContextHelperRva2671);
+        void* projectionTarget = reinterpret_cast<void*>(info.base + kCameraProjectionRva2671);
+        if (LooksLikeGameCode(contextHelper) && LooksLikeGameCode(projectionTarget)) {
+            const int before = queuedCount;
+            queueHook("MinecraftCamera::CameraComponent projection (26.71)", projectionTarget,
+                      reinterpret_cast<void*>(&Hook_CameraProjection),
+                      reinterpret_cast<void**>(&oCameraProjection));
+            if (queuedCount > before) {
+                g_CameraContextFn = reinterpret_cast<std::uintptr_t>(contextHelper);
+                g_CameraFovHookReady.store(true, std::memory_order_release);
+                Log("MC: 26.71 camera FOV hook ready (projection=%p helper=%p)", projectionTarget, contextHelper);
+            }
+        } else {
+            Log("MC: 26.71 camera FOV hook skipped (projection=%p helper=%p)", projectionTarget, contextHelper);
+        }
+    }
+
     LogSdkStatus();
     if (queuedCount == 0) {
         Log("MC: no Bedrock ClientInstance capture hook queued; relying on Platform_GameCore fallback (anchor=%s)",
@@ -1844,6 +2028,9 @@ bool ReadArmourState(ArmourState& out) {
                 continue;
             }
             ++stackCount;
+            if (!IsItemStackValid(stack)) {
+                continue;
+            }
             void* item = ResolveItem(stack);
             if (item == nullptr) {
                 continue;
@@ -1883,13 +2070,11 @@ bool ReadArmourState(ArmourState& out) {
             if (offGetItem != nullptr && LooksLikeGameCode(offGetItem)) {
                 void* offStack = nullptr;
                 if (SehCallGetItem(offGetItem, offhandContainer, 1, &offStack) && offStack != nullptr &&
-                    IsReadableMemory(offStack, kItemStackMinSize)) {
+                    IsReadableMemory(offStack, kItemStackMinSize) && IsItemStackValid(offStack)) {
                     void* offItem = ResolveItem(offStack);
                     char offName[128] = {};
                     if (offItem != nullptr && ReadItemNameLower(offItem, offName, sizeof(offName))) {
                         out.offhandKind = ClassifyOffhandItem(offName);
-                    } else {
-                        out.offhandKind = static_cast<int>(OffhandKind::Other);
                     }
                 }
             }
@@ -1914,7 +2099,8 @@ bool ReadArmourState(ArmourState& out) {
     if (mask == 0 && stackCount > 0 && itemCount == 0) {
         static ULONGLONG lastItemResolveLog = 0;
         if (ThrottleLog(lastItemResolveLog)) {
-            Log("MC Armour: %d armor stacks found but Item* resolution failed (container=%p)", stackCount, container);
+            Log("MC Armour: %d armor stacks found but Item*/validity resolution failed (container=%p)", stackCount,
+                container);
         }
     } else if (mask == 0 && maxDurabilityFailures > 0) {
         static ULONGLONG lastDurabilityLog = 0;
@@ -2202,6 +2388,54 @@ bool WriteClientFov(float fovX, float fovY) {
     const float y = std::clamp(fovY, 1.0f, 180.0f) * kDegToRad;
     return WriteBytesSafe(static_cast<unsigned char*>(client) + g_FovFields.offsetX, &x, sizeof(x)) &&
            WriteBytesSafe(static_cast<unsigned char*>(client) + g_FovFields.offsetY, &y, sizeof(y));
+}
+
+void SetRenderFovScale(float scale) {
+    if (!std::isfinite(scale)) {
+        scale = 1.0f;
+    }
+    g_RenderFovScale.store(std::clamp(scale, 0.04f, 1.25f), std::memory_order_relaxed);
+}
+
+bool IsRenderFovHookAvailable() {
+    return g_CameraFovHookReady.load(std::memory_order_acquire);
+}
+
+int ReadCameraPerspective() {
+    if (!IsMinecraftProcess()) {
+        return -1;
+    }
+    EnsureSignatures();
+    void* player = ResolveLocalPlayerForModule();
+    if (player == nullptr) {
+        return -1;
+    }
+    void* component = LookupActorComponent(player, kCameraPerspectiveComponentHash, kCameraPerspectiveComponentSize);
+    if (component == nullptr) {
+        return -1;
+    }
+    int value = -1;
+    if (!SafeReadBytes(component, &value, sizeof(value)) || value < 0 || value > 2) {
+        return -1;
+    }
+    return value;
+}
+
+bool SetCameraPerspective(int mode) {
+    if (!IsMinecraftProcess() || mode < 0 || mode > 2) {
+        return false;
+    }
+    EnsureSignatures();
+    void* player = ResolveLocalPlayerForModule();
+    if (player == nullptr) {
+        return false;
+    }
+    void* component = LookupActorComponent(player, kCameraPerspectiveComponentHash, kCameraPerspectiveComponentSize);
+    if (component == nullptr) {
+        return false;
+    }
+    const std::int32_t value = mode;
+    return WriteBytesSafe(component, &value, sizeof(value));
 }
 
 int GetServerPingMs() {
