@@ -850,9 +850,9 @@ void DrawArmourWidget(bool menuOpen) {
             }
         }
         const float iconX = blockX;
-        const float iconY = blockY;
-        const ImVec2 boxMin(iconX, iconY);
-        const ImVec2 boxMax(iconX + cell, iconY + cell);
+        const float iconYBase = blockY;
+        const ImVec2 boxMin(iconX, iconYBase);
+        const ImVec2 boxMax(iconX + cell, iconYBase + cell);
         const bool dim = !c.present;
         const float presence = c.offhand ? 1.0f : std::clamp(shown[c.piece], 0.0f, 1.0f);
         const float pop = opts.animations && c.present ? (0.82f + 0.18f * EaseOutCubic(presence)) : 1.0f;
@@ -877,8 +877,8 @@ void DrawArmourWidget(bool menuOpen) {
                                  opts.durability == ArmourDurRight);
         const bool showBar = hasDura && opts.durability != ArmourDurOff;
         const float reserve = (showMetric ? metricH + spacing : 0.0f) + (showBar ? barH + Px(1.0f) * scale : 0.0f);
-        const float iconY = boxMin.y + std::max(0.0f, (cell - reserve - iconSize) * 0.5f);
-        const ImVec2 iconPos(iconX + (cell - iconSize) * 0.5f, iconY);
+        const float iconDrawY = boxMin.y + std::max(0.0f, (cell - reserve - iconSize) * 0.5f);
+        const ImVec2 iconPos(iconX + (cell - iconSize) * 0.5f, iconDrawY);
         const float fade = opts.animations ? (c.present ? 0.50f + 0.50f * presence : presence) : 1.0f;
         const int alpha = c.present ? static_cast<int>(255.0f * std::clamp(fade, 0.0f, 1.0f))
                                     : (opts.showEmpty ? 88 : static_cast<int>(255.0f * std::clamp(presence, 0.0f, 1.0f)));
