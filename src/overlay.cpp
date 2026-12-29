@@ -415,25 +415,17 @@ bool CreateLogoTexture() {
                            static_cast<float>(logo::kWidth) / static_cast<float>(logo::kHeight));
         return true;
     }
-        if (g_Ov.device == nullptr || g_Ov.queue == nullptr || g_Ov.srvHeap == nullptr ||
-        g_Ov.cmdAllocator == nullptr || g_Ov.cmdList == nullptr || g_Ov.fence == nullptr) {
+    if (g_Ov.device == nullptr || g_Ov.queue == nullptr || g_Ov.srvHeap == nullptr || g_Ov.cmdAllocator == nullptr ||
+        g_Ov.cmdList == nullptr || g_Ov.fence == nullptr) {
         return false;
     }
 
-    const UINT width = static_cast<UINT>(armorhud_assets::kAtlasWidth);
-    const UINT height = static_cast<UINT>(armorhud_assets::kAtlasHeight);
-    std::vector<unsigned char> atlasPixels;
-    if (!DecodeArmourHudAtlas(atlasPixels)) {
-        return false;
-    }
-    if (atlasPixels.size() != static_cast<std::size_t>(width) * height * 4) {
-        Log("Armour atlas: decoded pixel count %zu does not match %ux%u", atlasPixels.size(), width, height);
-        return false;
-    }
+    const UINT width = logo::kWidth;
+    const UINT height = logo::kHeight;
     const UINT rowPitch =
         ((width * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) / D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) *
         D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-    const UINT64 uploadSize = static_cast<std::uint64_t>(rowPitch) * height;
+    const UINT64 uploadSize = static_cast<UINT64>(rowPitch) * height;
 
     D3D12_HEAP_PROPERTIES defaultHeap = {};
     defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
