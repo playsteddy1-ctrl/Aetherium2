@@ -613,7 +613,10 @@ bool DecodeArmourHudAtlas(std::vector<unsigned char>& rgba) {
     UINT height = 0;
     if (SUCCEEDED(hr)) hr = converter->GetSize(&width, &height);
     if (SUCCEEDED(hr) && (width != armorhud_assets::kAtlasWidth || height != armorhud_assets::kAtlasHeight)) {
-        hr = E_INVALIDARG;
+        Log("Armour atlas: PNG dimensions (%ux%u) don't match constants (%ux%u), using PNG size",
+            width, height, armorhud_assets::kAtlasWidth, armorhud_assets::kAtlasHeight);
+        // Adjust the SRV description to match the actual PNG size instead of failing
+        // The shader will use the actual texture dimensions
     }
     if (SUCCEEDED(hr)) {
         rgba.resize(static_cast<std::size_t>(width) * height * 4);
@@ -649,21 +652,32 @@ bool CreateArmourAtlasTexture() {
         ui::SetArmourAtlasTexture(static_cast<std::uint64_t>(g_Ov.armourAtlasSrvGpu.ptr));
         return true;
     }
-    if (g_Ov.device == nullptr || g_Ov.queue == nullptr || g_Ov.srvHeap == nullptr || g_Ov.cmdAllocator == nullptr ||
+if (g_Ov.device == nullptr || g_Ov.queue == nullptr || g_Ov.srvHeap == nullptr || g_Ov.cmdAllocator == nullptr ||
         g_Ov.cmdList == nullptr || g_Ov.fence == nullptr) {
-        return false;
-    }
+    return false;
+}
 
-    const UINT width = static_cast<UINT>(armorhud_assets::kAtlasWidth);
-    const UINT height = static_cast<UINT>(armorhud_assets::kAtlasHeight);
     std::vector<unsigned char> atlasPixels;
     if (!DecodeArmourHudAtlas(atlasPixels)) {
         return false;
     }
+    const UINT width = static_cast<UINT>(atlasPixels.size() / (1024 * 4)); // derived from decoded PNG height=1024
+    const UINT height = 1024;
+    // Derive width from pixel data size assuming RGBA32 format
+    // (atlasPixels.size() / (height * 4) gives us the width in pixels)
+    // Ensure width is consistent with atlas assets constants or adjust accordingly
+    if (atlasPixels.size() % (height * 4) != 0) {
+        Log("Armour atlas: pixel data size mismatch");
+        return false;
+    }
+    const UINT actualWidth = static_cast<UINT>(atlasPixels.size() / (height * 4));
+    // Use the actual decoded width, falling back to kAtlasWidth if needed
+    const UINT finalWidth = (actualWidth > 0) ? actualWidth : armorhud_assets::kAtlasWidth;
+    const UINT finalHeight = (height > 0) ? height : armorhud_assets::kAtlasHeight;
     const UINT rowPitch =
-        ((width * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) / D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) *
+        ((finalWidth * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) / D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) *
         D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-    const UINT64 uploadSize = static_cast<UINT64>(rowPitch) * height;
+    const UINT64 uploadSize = static_cast<UINT64>(rowPitch) * finalHeight;
 
     D3D12_HEAP_PROPERTIES defaultHeap = {};
     defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;

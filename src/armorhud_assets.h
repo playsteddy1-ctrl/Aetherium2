@@ -5,7 +5,7 @@ namespace aetherium::armorhud_assets {
 extern const unsigned char kAtlasPngData[];
 extern const unsigned int kAtlasPngSize;
 
-inline constexpr int kAtlasWidth = 2048;
+inline constexpr int kAtlasWidth = 4096;
 inline constexpr int kAtlasHeight = 1024;
 inline constexpr int kResourceId = 201;
 

@@ -872,7 +872,7 @@ void DrawArmourWidget(bool menuOpen) {
                         (low ? Px(1.5f) : Px(1.0f)) * scale);
         }
 
-        const float iconSize = Px(20.0f) * scale * pop;
+        const float iconSize = Px(32.0f) * scale * pop;
         const float barH = Px(3.0f) * scale;
         const float metricH = Px(11.0f) * scale;
         const bool showMetric = !c.offhand &&
@@ -988,7 +988,7 @@ void DrawKeystrokesPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec
 
 void DrawArmourPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec2& previewMax) {
     const float cellSize = Px(36.0f);
-    const float iconSize = Px(24.0f);
+    const float iconSize = Px(36.0f);
     const float gap = Px(12.0f);
     const float totalW = cellSize * 4.0f + gap * 3.0f;
     const float x0 = previewMin.x + (previewMax.x - previewMin.x - totalW) * 0.5f;
