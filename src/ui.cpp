@@ -1433,45 +1433,45 @@ float GetUiScale() { return g_UiScale; }
 void LoadFonts() {
     ImFontAtlas* atlas = ImGui::GetIO().Fonts;
 
-    ImFont* body = TryLoadFont("C:\Windows\Fonts\segoeui.ttf", 17.0f);
+    ImFont* body = TryLoadFont("C:/Windows/Fonts/segoeui.ttf", 17.0f);
     if (body == nullptr) {
         body = AddScaledDefaultFont(atlas);
     }
-    ImFont* title = TryLoadFont("C:\Windows\Fonts\seguisb.ttf", 21.0f);
+    ImFont* title = TryLoadFont("C:/Windows/Fonts/seguisb.ttf", 21.0f);
     if (title == nullptr) {
-        title = TryLoadFont("C:\Windows\Fonts\segoeui.ttf", 21.0f);
+        title = TryLoadFont("C:/Windows/Fonts/segoeui.ttf", 21.0f);
     }
     if (title == nullptr) {
         title = AddScaledDefaultFont(atlas);
     }
-    ImFont* value = TryLoadFont("C:\Windows\Fonts\seguisb.ttf", 38.0f);
+    ImFont* value = TryLoadFont("C:/Windows/Fonts/seguisb.ttf", 38.0f);
     if (value == nullptr) {
-        value = TryLoadFont("C:\Windows\Fonts\segoeui.ttf", 38.0f);
+        value = TryLoadFont("C:/Windows/Fonts/segoeui.ttf", 38.0f);
     }
     if (value == nullptr) {
         value = title;
     }
-    ImFont* small = TryLoadFont("C:\Windows\Fonts\segoeui.ttf", 12.5f);
+    ImFont* small = TryLoadFont("C:/Windows/Fonts/segoeui.ttf", 12.5f);
     if (small == nullptr) {
         small = body;
     }
-    ImFont* label = TryLoadFont("C:\Windows\Fonts\seguisb.ttf", 13.0f);
+    ImFont* label = TryLoadFont("C:/Windows/Fonts/seguisb.ttf", 13.0f);
     if (label == nullptr) {
-        label = TryLoadFont("C:\Windows\Fonts\segoeui.ttf", 13.0f);
+        label = TryLoadFont("C:/Windows/Fonts/segoeui.ttf", 13.0f);
     }
     if (label == nullptr) {
         label = small;
     }
-    ImFont* coord = TryLoadFont("C:\Windows\Fonts\seguisb.ttf", 27.0f);
+    ImFont* coord = TryLoadFont("C:/Windows/Fonts/seguisb.ttf", 27.0f);
     if (coord == nullptr) {
-        coord = TryLoadFont("C:\Windows\Fonts\segoeui.ttf", 27.0f);
+        coord = TryLoadFont("C:/Windows/Fonts/segoeui.ttf", 27.0f);
     }
     if (coord == nullptr) {
         coord = value;
     }
-    ImFont* ping = TryLoadFont("C:\Windows\Fonts\seguisb.ttf", 34.0f);
+    ImFont* ping = TryLoadFont("C:/Windows/Fonts/seguisb.ttf", 34.0f);
     if (ping == nullptr) {
-        ping = TryLoadFont("C:\Windows\Fonts\segoeui.ttf", 34.0f);
+        ping = TryLoadFont("C:/Windows/Fonts/segoeui.ttf", 34.0f);
     }
     if (ping == nullptr) {
         ping = value;
