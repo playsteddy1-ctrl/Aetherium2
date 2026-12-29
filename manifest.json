@@ -1,0 +1,17 @@
+{
+  "name": "Aetherium Client",
+  "version": "0.1.0",
+  "options": {
+    "os:show_armor": {"type": "toggle", "default": true},
+    "os:armor_layout": {"type": "select", "default": "horiz_bg", "values": ["vert_bg","vert","horiz_bg","horiz"]},
+    "os:armor_dur": {"type": "select", "default": "percent", "values": ["percent","bar","left","right","off"]},
+    "os:armor_numcolor": {"type": "select", "default": "colored", "values": ["colored","white"]},
+    "os:show_empty": {"type": "toggle", "default": true},
+    "os:show_offhand": {"type": "toggle", "default": true},
+    "os:armor_warn": {"type": "select", "default": "icon", "values": ["icon","card","both","off"]},
+    "os:anim": {"type": "toggle", "default": true},
+    "os:armor_scale": {"type": "slider", "default": 100, "min": 40, "max": 200, "step": 5},
+    "os:armor_offx": {"type": "slider", "default": 0, "min": -400, "max": 400, "step": 1},
+    "os:armor_offy": {"type": "slider", "default": 0, "min": -150, "max": 150, "step": 1}
+  }
+}

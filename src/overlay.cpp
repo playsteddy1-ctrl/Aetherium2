@@ -146,8 +146,9 @@ float ComputeUiScale(UINT width, UINT height, HWND hwnd) {
         width = 1920;
         height = 1080;
     }
+    // 1600x900 baseline gives 1728x944 displays a crisp, slightly larger UI.
     const float resolutionScale =
-        std::min(static_cast<float>(width) / 1920.0f, static_cast<float>(height) / 1080.0f);
+        std::min(static_cast<float>(width) / 1600.0f, static_cast<float>(height) / 900.0f);
     float dpiScale = 1.0f;
     if (hwnd != nullptr) {
         const UINT dpi = GetDpiForWindow(hwnd);

@@ -38,6 +38,10 @@ ImVec2 Px2(float x, float y) { return ImVec2(x * g_UiScale, y * g_UiScale); }
 ImFont* g_BodyFont = nullptr;
 ImFont* g_TitleFont = nullptr;
 ImFont* g_ValueFont = nullptr;
+ImFont* g_SmallFont = nullptr;
+ImFont* g_LabelFont = nullptr;
+ImFont* g_CoordFont = nullptr;
+ImFont* g_PingFont = nullptr;
 
 // Embedded Aetherium logo texture; 0 until overlay.cpp uploads it.
 ImTextureID g_LogoTexture = 0;
@@ -95,6 +99,10 @@ ImVec2 Sub(const ImVec2& a, const ImVec2& b) { return ImVec2(a.x - b.x, a.y - b.
 ImFont* BodyFont() { return g_BodyFont != nullptr ? g_BodyFont : ImGui::GetFont(); }
 ImFont* TitleFont() { return g_TitleFont != nullptr ? g_TitleFont : BodyFont(); }
 ImFont* ValueFont() { return g_ValueFont != nullptr ? g_ValueFont : TitleFont(); }
+ImFont* SmallFont() { return g_SmallFont != nullptr ? g_SmallFont : BodyFont(); }
+ImFont* LabelFont() { return g_LabelFont != nullptr ? g_LabelFont : SmallFont(); }
+ImFont* CoordFont() { return g_CoordFont != nullptr ? g_CoordFont : ValueFont(); }
+ImFont* PingFont() { return g_PingFont != nullptr ? g_PingFont : ValueFont(); }
 
 ImFont* TryLoadFont(const char* path, float basePixelSize) {
     if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
@@ -248,8 +256,8 @@ DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec
         }
         if (hovered || active) {
             ImDrawList* dragDl = ImGui::GetWindowDrawList();
-            dragDl->AddRect(ctx.pos, ImVec2(ctx.pos.x + size.x, ctx.pos.y + size.y), Col(kCrimson, 0.90f), Px(12.0f), 0,
-                            Px(1.5f));
+            dragDl->AddRect(ctx.pos, ImVec2(ctx.pos.x + size.x, ctx.pos.y + size.y), Col(kBorder, 0.72f), Px(12.0f), 0,
+                            Px(1.0f));
         }
     }
     ImGui::End();
@@ -354,9 +362,6 @@ void DrawGlassWidgetPanel(ImDrawList* dl, const ImVec2& minPos, const ImVec2& ma
     dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)), ImVec2(maxPos.x - Px(1.0f), minPos.y + Px(24.0f)),
                       IM_COL32(255, 255, 255, 6), Px(10.0f), ImDrawFlags_RoundCornersTop);
     dl->AddRect(minPos, maxPos, Col(kBorder, 0.86f), Px(11.0f), 0, Px(1.0f));
-    // Small crimson accent bar on the left edge.
-    dl->AddRectFilled(ImVec2(minPos.x + Px(1.0f), minPos.y + Px(12.0f)),
-                      ImVec2(minPos.x + Px(3.5f), maxPos.y - Px(12.0f)), Col(kCrimson, 0.90f), Px(2.0f));
 }
 
 void DrawFpsWidget(bool menuOpen) {
@@ -369,7 +374,7 @@ void DrawFpsWidget(bool menuOpen) {
     DragContext ctx = BeginHudWidgetDrag("##FpsDrag", "##fps_drag", g_FpsPosNorm, size, menuOpen);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
-    ImFont* valueFont = ValueFont();
+    ImFont* valueFont = CoordFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
 
@@ -391,7 +396,7 @@ void DrawCpsWidget(bool menuOpen) {
     DragContext ctx = BeginHudWidgetDrag("##CpsDrag", "##cps_drag", g_CpsPosNorm, size, menuOpen);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
-    ImFont* valueFont = ValueFont();
+    ImFont* valueFont = PingFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
 
@@ -681,15 +686,15 @@ void DrawCoordinatesWidget(bool menuOpen) {
         return;
     }
     const mc::CoordinatesSample sample = mc::GetCoordinatesSample();
-    const ImVec2 size = Px2(268.0f, 86.0f);
+    const ImVec2 size = Px2(372.0f, 116.0f);
     DragContext ctx = BeginHudWidgetDrag("##CoordsDrag", "##coords_drag", g_CoordsPosNorm, size, menuOpen);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
-    ImFont* valueFont = ValueFont();
+    ImFont* valueFont = CoordFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
     DrawGlassWidgetPanel(dl, minPos, maxPos);
-    dl->AddText(body, Px(14.5f), Add(minPos, Px2(16.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)),
+    dl->AddText(body, body->FontSize, Add(minPos, Px2(16.0f, 10.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.68f)),
                 "COORDINATES");
     char text[96] = {};
     if (sample.valid) {
@@ -697,7 +702,7 @@ void DrawCoordinatesWidget(bool menuOpen) {
     } else {
         std::snprintf(text, sizeof(text), "X --  Y --  Z --");
     }
-    dl->AddText(valueFont, valueFont->FontSize * 0.50f, Add(minPos, Px2(16.0f, 34.0f)),
+    dl->AddText(valueFont, valueFont->FontSize, Add(minPos, Px2(16.0f, 46.0f)),
                 sample.valid ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.40f)), text);
 }
 
@@ -707,15 +712,15 @@ void DrawPingWidget(bool menuOpen) {
         return;
     }
     const mc::CoordinatesSample sample = mc::GetCoordinatesSample();
-    const ImVec2 size = Px2(160.0f, 86.0f);
+    const ImVec2 size = Px2(204.0f, 116.0f);
     DragContext ctx = BeginHudWidgetDrag("##PingDrag", "##ping_drag", g_PingPosNorm, size, menuOpen);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
-    ImFont* valueFont = ValueFont();
+    ImFont* valueFont = PingFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
     DrawGlassWidgetPanel(dl, minPos, maxPos);
-    dl->AddText(body, Px(14.5f), Add(minPos, Px2(16.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "PING");
+    dl->AddText(body, body->FontSize, Add(minPos, Px2(16.0f, 10.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.68f)), "PING");
     char text[32] = {};
     if (sample.pingMs >= 0) {
         std::snprintf(text, sizeof(text), "%d ms", sample.pingMs);
@@ -727,78 +732,7 @@ void DrawPingWidget(bool menuOpen) {
                                                                 : (sample.pingMs < 160
                                                                        ? Col(ImVec4(0.98f, 0.86f, 0.42f, 1.0f))
                                                                        : Col(kCrimson)));
-    dl->AddText(valueFont, valueFont->FontSize * 0.62f, Add(minPos, Px2(16.0f, 30.0f)), color, text);
-}
-
-void DrawSprintIndicatorPill() {
-    ImGuiIO& io = ImGui::GetIO();
-    if (!mc::IsToggleSprintEngaged() || io.DisplaySize.x < Px(200.0f) || io.DisplaySize.y < Px(120.0f)) {
-        return;
-    }
-    ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    ImFont* body = BodyFont();
-    const char* label = "SPRINTING";
-    const float fontSize = Px(12.5f);
-    const ImVec2 textSize = body->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label);
-    const float h = Px(26.0f);
-    const float w = textSize.x + Px(34.0f);
-    const ImVec2 minPos(io.DisplaySize.x * 0.5f - w * 0.5f, Px(52.0f));
-    const ImVec2 maxPos(minPos.x + w, minPos.y + h);
-    dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.04f, 0.04f, 0.05f, 0.68f)), h * 0.5f);
-    dl->AddRect(minPos, maxPos, Col(kCrimson, 0.72f), h * 0.5f, 0, Px(1.0f));
-    const float pulse = 0.55f + 0.45f * std::sin(static_cast<float>(ImGui::GetTime()) * 6.0f);
-    dl->AddCircleFilled(ImVec2(minPos.x + Px(14.0f), minPos.y + h * 0.5f), Px(3.5f),
-                        Col(ImVec4(kCrimson.x, kCrimson.y, kCrimson.z, 0.55f + 0.45f * pulse)), 16);
-    dl->AddText(body, fontSize, ImVec2(minPos.x + Px(24.0f), minPos.y + (h - textSize.y) * 0.5f), Col(kSilver),
-                label);
-}
-
-// Small translucent pill shown for the first 8 seconds after injection.
-void DrawPillBadge(ULONGLONG injectTickMs, ULONGLONG durationMs) {
-    const ULONGLONG now = GetTickCount64();
-    if (now < injectTickMs) {
-        return;
-    }
-    const double elapsed = static_cast<double>(now - injectTickMs) / 1000.0;
-    const double total = static_cast<double>(durationMs) / 1000.0;
-    if (elapsed >= total) {
-        return;
-    }
-
-    const double fadeStart = total - 0.75;
-    float alpha = 1.0f;
-    if (elapsed > fadeStart) {
-        alpha = static_cast<float>(std::clamp((total - elapsed) / (total - fadeStart), 0.0, 1.0));
-    }
-
-    ImFont* font = BodyFont();
-    const char* label = "Aetherium Client [Press L]";
-    const float fontSize = font->FontSize;
-    const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label);
-
-    const float padX = Px(14.0f);
-    const float padY = Px(8.0f);
-    const float markH = Px(20.0f);
-    const float markW = markH * g_LogoAspect;
-    const float gap = Px(8.0f);
-    const float width = padX + markW + gap + textSize.x + padX;
-    const float height = textSize.y + padY * 2.0f;
-    const ImVec2 minPos = Px2(16.0f, 16.0f);
-    const ImVec2 maxPos(minPos.x + width, minPos.y + height);
-    const float rounding = height * 0.5f;
-
-    ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    const ImU32 bg = IM_COL32(10, 10, 13, static_cast<int>(0.64f * 255.0f * alpha + 0.5f));
-    const ImU32 border = IM_COL32(242, 245, 250, static_cast<int>(kBorder.w * 255.0f * alpha + 0.5f));
-    const ImU32 textCol = IM_COL32(242, 245, 250, static_cast<int>(255.0f * alpha + 0.5f));
-
-    dl->AddRectFilled(minPos, maxPos, bg, rounding);
-    dl->AddRect(minPos, maxPos, border, rounding, 0, Px(1.0f));
-
-    const ImVec2 markCenter(minPos.x + padX + markW * 0.5f, minPos.y + height * 0.5f);
-    DrawLogo(dl, markCenter, markH, alpha);
-
-    dl->AddText(font, fontSize, ImVec2(minPos.x + padX + markW + gap, minPos.y + padY), textCol, label);
+    dl->AddText(valueFont, valueFont->FontSize, Add(minPos, Px2(16.0f, 52.0f)), color, text);
 }
 
 // ---------------------------------------------------------------------------
@@ -897,7 +831,7 @@ CardGeometry DrawModuleCardShell(ImDrawList* dl, const ImVec2& minPos, const ImV
     const ImVec2 maxPos = Add(minPos, size);
     const bool hovered = ImGui::IsMouseHoveringRect(minPos, maxPos);
     const ImU32 bg = hovered ? Col(ImVec4(0.10f, 0.10f, 0.13f, 0.62f)) : Col(ImVec4(0.04f, 0.04f, 0.05f, 0.50f));
-    const ImU32 border = hovered ? Col(kCrimson, 0.62f) : Col(kBorder, 0.84f);
+    const ImU32 border = hovered ? Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)) : Col(kBorder, 0.84f);
 
     dl->AddRectFilled(minPos, maxPos, bg, Px(12.0f));
     dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)), ImVec2(maxPos.x - Px(1.0f), minPos.y + Px(30.0f)),
@@ -1125,7 +1059,7 @@ void DrawHudTab() {
         } else {
             std::snprintf(pingText, sizeof(pingText), "-- ms");
         }
-        DrawCenteredText(dl, valueFont, previewValueFont * 0.62f, geo.previewMin, geo.previewMax,
+        DrawCenteredText(dl, valueFont, valueFont->FontSize, geo.previewMin, geo.previewMax,
                          Col(kSilver), coordText);
         const ImVec2 pingSize = BodyFont()->CalcTextSizeA(Px(12.5f), FLT_MAX, 0.0f, pingText);
         dl->AddText(BodyFont(), Px(12.5f),
@@ -1469,9 +1403,25 @@ void LoadFonts() {
     if (value == nullptr) {
         value = title;
     }
+    ImFont* small = TryLoadFont("C:\\Windows\\Fonts\\segoeui.ttf", 12.5f);
+    if (small == nullptr) small = body;
+    ImFont* label = TryLoadFont("C:\\Windows\\Fonts\\seguisb.ttf", 13.0f);
+    if (label == nullptr) label = TryLoadFont("C:\\Windows\\Fonts\\segoeui.ttf", 13.0f);
+    if (label == nullptr) label = small;
+    ImFont* coord = TryLoadFont("C:\\Windows\\Fonts\\seguisb.ttf", 27.0f);
+    if (coord == nullptr) coord = TryLoadFont("C:\\Windows\\Fonts\\segoeui.ttf", 27.0f);
+    if (coord == nullptr) coord = value;
+    ImFont* ping = TryLoadFont("C:\\Windows\\Fonts\\seguisb.ttf", 34.0f);
+    if (ping == nullptr) ping = TryLoadFont("C:\\Windows\\Fonts\\segoeui.ttf", 34.0f);
+    if (ping == nullptr) ping = value;
+
     g_BodyFont = body;
     g_TitleFont = title != nullptr ? title : body;
     g_ValueFont = value != nullptr ? value : g_TitleFont;
+    g_SmallFont = small;
+    g_LabelFont = label;
+    g_CoordFont = coord;
+    g_PingFont = ping;
 }
 
 void ReloadFonts() {
@@ -1619,10 +1569,6 @@ bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs)
         if (pingCoords != nullptr && pingCoords->IsEnabled()) {
             DrawCoordinatesWidget(menuOpen);
             DrawPingWidget(menuOpen);
-        }
-        mc::Module* sprint = mc::ModuleManager::Get().Find("Toggle Sprint");
-        if (sprint != nullptr && sprint->IsEnabled()) {
-            DrawSprintIndicatorPill();
         }
     }
 
