@@ -113,6 +113,14 @@ int g_ArmourArrowCount = 0;
 bool g_ArmourAtlasReady = false;
 std::vector<ArmourSpriteCommand> g_ArmourSprites;
 
+// Per-widget HUD scales (resizable by dragging each widget's bottom-right
+// corner while the ClickGUI is open, or from its module card's settings).
+float g_KeystrokesScale = 1.0f;
+float g_CpsScale = 1.0f;
+float g_FpsScale = 1.0f;
+float g_CoordsScale = 1.0f;
+float g_PingScale = 1.0f;
+
 enum ArmourLayoutMode { ArmourLayoutVertBg = 0, ArmourLayoutVert = 1, ArmourLayoutHorizBg = 2, ArmourLayoutHoriz = 3 };
 enum ArmourPositionMode { ArmourPositionHotbar = 0, ArmourPositionHotbarSides = 1, ArmourPositionSides = 2, ArmourPositionCustom = 3 };
 enum ArmourDurabilityMode { ArmourDurPercent = 0, ArmourDurBar = 1, ArmourDurLeft = 2, ArmourDurRight = 3, ArmourDurOff = 4 };
@@ -126,7 +134,7 @@ struct ArmourHudOptions {
     bool showOffhand = true;
     int warning = ArmourWarnIcon;
     bool animations = true;
-    int scalePct = 100;
+    float scale = 1.0f;
     int offsetX = 0;
     int offsetY = 0;
 };
@@ -151,13 +159,15 @@ char g_OpenSettingsCard[48] = {};
 
 // Shared card layout constants (logical pixels, scaled by Px()).
 constexpr float kCardHeight = 180.0f;
-constexpr float kCardPreviewTop = 62.0f;
+constexpr float kCardPreviewTop = 58.0f;
 constexpr float kCardPreviewBottom = 126.0f;
 constexpr float kCardSettingsTop = 132.0f;
 constexpr float kCardSettingsBottomGap = 10.0f;
 constexpr float kCardSwitchHeight = 28.0f;
 constexpr float kCardBottomPad = 14.0f;
 constexpr float kInfoPanelH = 70.0f;
+constexpr float kScalePanelH = 104.0f;
+constexpr float kDualScalePanelH = 152.0f;
 constexpr float kGlassPanelH = 70.0f;
 constexpr float kArmourPanelH = 583.0f;
 
@@ -301,12 +311,15 @@ struct DragContext {
 };
 
 // Computes the widget position from its normalized stored position and, while
-// the ClickGUI is open, creates a transparent drag handle over it. The drag
-// window is created before the ClickGUI so the ClickGUI stays on top when they
-// overlap. The normalized position scales with resolution / fullscreen changes.
+// the ClickGUI is open, creates transparent drag and bottom-right resize
+// handles over it. The drag window is created before the ClickGUI so the
+// ClickGUI stays on top when they overlap. The normalized position scales with
+// resolution / fullscreen changes. When `scale` is non-null, the bottom-right
+// corner resizes the widget between `minScale` and `maxScale`.
 DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec2& normPos, const ImVec2& size,
                                bool menuOpen, const ImVec2& pixelOffset = ImVec2(0.0f, 0.0f),
-                               bool* userMoved = nullptr) {
+                               bool* userMoved = nullptr, float* scale = nullptr, float minScale = 0.5f,
+                               float maxScale = 2.0f) {
     ImGuiIO& io = ImGui::GetIO();
     DragContext ctx;
     ctx.margin = Px(22.0f);
@@ -327,6 +340,10 @@ DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec
         return ctx;
     }
 
+    const float handleSize = Px(18.0f);
+    const float dragWidth = std::max(1.0f, size.x - handleSize);
+    const ImVec2 handleMin(ctx.pos.x + size.x - handleSize, ctx.pos.y + size.y - handleSize);
+
     ImGui::SetNextWindowPos(ctx.pos);
     ImGui::SetNextWindowSize(size);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
@@ -338,7 +355,7 @@ DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec
                                        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus;
     if (ImGui::Begin(windowId, nullptr, dragFlags)) {
         ImGui::SetCursorScreenPos(ctx.pos);
-        ImGui::InvisibleButton(buttonId, size);
+        ImGui::InvisibleButton(buttonId, ImVec2(dragWidth, size.y));
         const bool hovered = ImGui::IsItemHovered();
         const bool active = ImGui::IsItemActive();
         if (hovered || active) {
@@ -357,10 +374,56 @@ DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec
                 ctx.pos.y = ctx.margin + normPos.y * ctx.rangeY + pixelOffset.y;
             }
         }
-        if (hovered || active) {
+
+        bool resizeHovered = false;
+        bool resizeActive = false;
+        if (scale != nullptr) {
+            ImGui::SetCursorScreenPos(handleMin);
+            ImGui::InvisibleButton("##resize_handle", ImVec2(handleSize, handleSize));
+            resizeHovered = ImGui::IsItemHovered();
+            resizeActive = ImGui::IsItemActive();
+            if (resizeHovered || resizeActive) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNWSE);
+            }
+            struct ResizeDragState {
+                const char* owner = nullptr;
+                float startScale = 1.0f;
+                ImVec2 startSize{1.0f, 1.0f};
+                ImVec2 startMouse{};
+            };
+            static ResizeDragState resizeState;
+            if (ImGui::IsItemActivated()) {
+                resizeState.owner = windowId;
+                resizeState.startScale = *scale;
+                resizeState.startSize = ImVec2(std::max(1.0f, size.x), std::max(1.0f, size.y));
+                resizeState.startMouse = io.MousePos;
+            }
+            if (resizeActive && resizeState.owner == windowId && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                const ImVec2 delta(io.MousePos.x - resizeState.startMouse.x,
+                                   io.MousePos.y - resizeState.startMouse.y);
+                const float fx = 1.0f + delta.x / resizeState.startSize.x;
+                const float fy = 1.0f + delta.y / resizeState.startSize.y;
+                const float factor = std::clamp(0.5f * (fx + fy), 0.05f, 10.0f);
+                *scale = std::clamp(resizeState.startScale * factor, minScale, maxScale);
+            }
+            if (!resizeActive && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                resizeState.owner = nullptr;
+            }
+        }
+
+        if (hovered || active || resizeHovered || resizeActive) {
             ImDrawList* dragDl = ImGui::GetWindowDrawList();
             dragDl->AddRect(ctx.pos, ImVec2(ctx.pos.x + size.x, ctx.pos.y + size.y), Col(kBorder, 0.72f), Px(12.0f), 0,
                             Px(1.0f));
+        }
+        if (scale != nullptr) {
+            ImDrawList* dragDl = ImGui::GetWindowDrawList();
+            const float x1 = ctx.pos.x + size.x - Px(5.0f);
+            const float y1 = ctx.pos.y + size.y - Px(5.0f);
+            const ImU32 gripCol = (resizeHovered || resizeActive) ? Col(Accent(), 0.98f) : Col(kBorder, 0.86f);
+            const float thickness = Px(1.6f);
+            dragDl->AddLine(ImVec2(x1 - Px(10.0f), y1), ImVec2(x1, y1 - Px(10.0f)), gripCol, thickness);
+            dragDl->AddLine(ImVec2(x1 - Px(5.0f), y1), ImVec2(x1, y1 - Px(5.0f)), gripCol, thickness);
         }
     }
     ImGui::End();
@@ -373,8 +436,8 @@ DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec
 // ---------------------------------------------------------------------------
 
 void DrawKeyBox(ImDrawList* dl, ImFont* font, const ImVec2& minPos, const ImVec2& maxPos, const char* label,
-                bool pressed) {
-    const float rounding = Px(12.0f);
+                bool pressed, float scale = 1.0f) {
+    const float rounding = Px(12.0f) * scale;
     const ImVec4 accent = Accent();
     const ImU32 fill = pressed ? Col(accent, 0.88f) : Col(ImVec4(0.055f, 0.065f, 0.082f, 0.72f));
     const ImU32 border = pressed ? Col(AccentHover(), 0.90f) : Col(kBorder, 0.85f);
@@ -388,10 +451,11 @@ void DrawKeyBox(ImDrawList* dl, ImFont* font, const ImVec2& minPos, const ImVec2
                       IM_COL32(255, 255, 255, pressed ? 18 : 7), rounding, ImDrawFlags_RoundCornersTop);
     dl->AddRect(minPos, maxPos, border, rounding, 0, Px(1.0f));
 
-    const ImVec2 textSize = font->CalcTextSizeA(font->FontSize, FLT_MAX, 0.0f, label);
+    const float fontSize = font->FontSize * scale;
+    const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label);
     const ImVec2 textPos(minPos.x + (maxPos.x - minPos.x - textSize.x) * 0.5f,
                          minPos.y + (maxPos.y - minPos.y - textSize.y) * 0.5f - Px(0.5f));
-    dl->AddText(font, font->FontSize, textPos, pressed ? Col(OnAccent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.84f)),
+    dl->AddText(font, fontSize, textPos, pressed ? Col(OnAccent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.84f)),
                 label);
 }
 
@@ -417,13 +481,15 @@ void DrawKeystrokes(bool menuOpen) {
         return;
     }
 
-    const float keySize = Px(42.0f);
-    const float gap = Px(6.0f);
-    const float totalW = keySize * 3.0f + gap * 2.0f; // 138 * scale
-    const float totalH = keySize * 3.0f + gap * 2.0f; // 138 * scale
+    const float widgetScale = std::clamp(g_KeystrokesScale, 0.5f, 2.0f);
+    const float keySize = Px(42.0f) * widgetScale;
+    const float gap = Px(6.0f) * widgetScale;
+    const float totalW = keySize * 3.0f + gap * 2.0f;
+    const float totalH = keySize * 3.0f + gap * 2.0f;
 
     DragContext ctx = BeginHudWidgetDrag("##KeystrokesDrag", "##keystrokes_drag", g_KeystrokesPosNorm,
-                                         ImVec2(totalW, totalH), menuOpen);
+                                         ImVec2(totalW, totalH), menuOpen, ImVec2(0.0f, 0.0f), nullptr,
+                                         &g_KeystrokesScale, 0.5f, 2.0f);
     const float x0 = ctx.pos.x;
     const float y0 = ctx.pos.y;
 
@@ -439,32 +505,36 @@ void DrawKeystrokes(bool menuOpen) {
 
     // Row 1: W centered above S.
     const float wX = x0 + keySize + gap;
-    DrawKeyBox(dl, font, ImVec2(wX, y0), ImVec2(wX + keySize, y0 + keySize), "W", wDown);
+    DrawKeyBox(dl, font, ImVec2(wX, y0), ImVec2(wX + keySize, y0 + keySize), "W", wDown, widgetScale);
 
     // Row 2: A S D.
     const float row1Y = y0 + keySize + gap;
-    DrawKeyBox(dl, font, ImVec2(x0, row1Y), ImVec2(x0 + keySize, row1Y + keySize), "A", aDown);
+    DrawKeyBox(dl, font, ImVec2(x0, row1Y), ImVec2(x0 + keySize, row1Y + keySize), "A", aDown, widgetScale);
     DrawKeyBox(dl, font, ImVec2(x0 + keySize + gap, row1Y), ImVec2(x0 + keySize * 2.0f + gap, row1Y + keySize), "S",
-               sDown);
+               sDown, widgetScale);
     DrawKeyBox(dl, font, ImVec2(x0 + (keySize + gap) * 2.0f, row1Y),
-               ImVec2(x0 + (keySize + gap) * 2.0f + keySize, row1Y + keySize), "D", dDown);
+               ImVec2(x0 + (keySize + gap) * 2.0f + keySize, row1Y + keySize), "D", dDown, widgetScale);
 
     // Row 3: Shift + Space.
     const float row2Y = row1Y + keySize + gap;
-    const float shiftW = Px(58.0f);
-    DrawKeyBox(dl, font, ImVec2(x0, row2Y), ImVec2(x0 + shiftW, row2Y + keySize), "Shift", shiftDown);
-    DrawKeyBox(dl, font, ImVec2(x0 + shiftW + gap, row2Y), ImVec2(x0 + totalW, row2Y + keySize), "Space", spaceDown);
+    const float shiftW = Px(58.0f) * widgetScale;
+    DrawKeyBox(dl, font, ImVec2(x0, row2Y), ImVec2(x0 + shiftW, row2Y + keySize), "Shift", shiftDown, widgetScale);
+    DrawKeyBox(dl, font, ImVec2(x0 + shiftW + gap, row2Y), ImVec2(x0 + totalW, row2Y + keySize), "Space", spaceDown,
+               widgetScale);
 }
 
 // ---------------------------------------------------------------------------
 // CPS and FPS HUD widgets
 // ---------------------------------------------------------------------------
 
-void DrawGlassWidgetPanel(ImDrawList* dl, const ImVec2& minPos, const ImVec2& maxPos) {
-    const float rounding = Px(16.0f);
-    dl->AddRectFilled(Add(minPos, Px2(0.0f, 4.0f)), Add(maxPos, Px2(0.0f, 5.0f)), IM_COL32(0, 0, 0, 46), rounding);
+void DrawGlassWidgetPanel(ImDrawList* dl, const ImVec2& minPos, const ImVec2& maxPos, float scale = 1.0f) {
+    const float rounding = Px(16.0f) * scale;
+    const float shadow = Px(4.0f) * scale;
+    dl->AddRectFilled(Add(minPos, ImVec2(0.0f, shadow)), Add(maxPos, ImVec2(0.0f, shadow + Px(1.0f) * scale)),
+                      IM_COL32(0, 0, 0, 46), rounding);
     dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.045f, 0.055f, 0.070f, 0.78f)), rounding);
-    dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)), ImVec2(maxPos.x - Px(1.0f), minPos.y + Px(26.0f)),
+    dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)),
+                      ImVec2(maxPos.x - Px(1.0f), minPos.y + Px(26.0f) * scale),
                       IM_COL32(255, 255, 255, 6), rounding, ImDrawFlags_RoundCornersTop);
     dl->AddRect(minPos, maxPos, Col(kBorder, 0.82f), rounding, 0, Px(1.0f));
 }
@@ -475,21 +545,24 @@ void DrawFpsWidget(bool menuOpen) {
         return;
     }
 
-    const ImVec2 size = Px2(168.0f, 92.0f);
-    DragContext ctx = BeginHudWidgetDrag("##FpsDrag", "##fps_drag", g_FpsPosNorm, size, menuOpen);
+    const float widgetScale = std::clamp(g_FpsScale, 0.5f, 2.0f);
+    const ImVec2 size = Px2(168.0f * widgetScale, 92.0f * widgetScale);
+    DragContext ctx = BeginHudWidgetDrag("##FpsDrag", "##fps_drag", g_FpsPosNorm, size, menuOpen, ImVec2(0.0f, 0.0f),
+                                         nullptr, &g_FpsScale, 0.5f, 2.0f);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
     ImFont* valueFont = CoordFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
 
-    DrawGlassWidgetPanel(dl, minPos, maxPos);
-    dl->AddText(body, body->FontSize, Add(minPos, Px2(16.0f, 8.0f)),
+    DrawGlassWidgetPanel(dl, minPos, maxPos, widgetScale);
+    dl->AddText(body, body->FontSize * widgetScale, Add(minPos, Px2(16.0f * widgetScale, 8.0f * widgetScale)),
                 Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "FPS");
 
     char value[16] = {};
     std::snprintf(value, sizeof(value), "%d", g_DisplayFps);
-    dl->AddText(valueFont, valueFont->FontSize, Add(minPos, Px2(16.0f, 28.0f)), Col(kSilver), value);
+    dl->AddText(valueFont, valueFont->FontSize * widgetScale,
+                Add(minPos, Px2(16.0f * widgetScale, 28.0f * widgetScale)), Col(kSilver), value);
 }
 
 void DrawCpsWidget(bool menuOpen) {
@@ -498,33 +571,37 @@ void DrawCpsWidget(bool menuOpen) {
         return;
     }
 
-    const ImVec2 size = Px2(188.0f, 92.0f);
-    DragContext ctx = BeginHudWidgetDrag("##CpsDrag", "##cps_drag", g_CpsPosNorm, size, menuOpen);
+    const float widgetScale = std::clamp(g_CpsScale, 0.5f, 2.0f);
+    const ImVec2 size = Px2(188.0f * widgetScale, 92.0f * widgetScale);
+    DragContext ctx = BeginHudWidgetDrag("##CpsDrag", "##cps_drag", g_CpsPosNorm, size, menuOpen, ImVec2(0.0f, 0.0f),
+                                         nullptr, &g_CpsScale, 0.5f, 2.0f);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
     ImFont* valueFont = PingFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
 
-    DrawGlassWidgetPanel(dl, minPos, maxPos);
-    dl->AddText(body, body->FontSize, Add(minPos, Px2(16.0f, 8.0f)),
+    DrawGlassWidgetPanel(dl, minPos, maxPos, widgetScale);
+    dl->AddText(body, body->FontSize * widgetScale,
+                Add(minPos, Px2(16.0f * widgetScale, 8.0f * widgetScale)),
                 Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "CPS");
 
     char total[16] = {};
     std::snprintf(total, sizeof(total), "%d", g_CpsTotal);
-    dl->AddText(valueFont, valueFont->FontSize, Add(minPos, Px2(16.0f, 28.0f)), Col(kSilver), total);
+    dl->AddText(valueFont, valueFont->FontSize * widgetScale,
+                Add(minPos, Px2(16.0f * widgetScale, 28.0f * widgetScale)), Col(kSilver), total);
 
-    const float smallFont = body->FontSize;
+    const float smallFont = body->FontSize * widgetScale;
     char leftText[24] = {};
     char rightText[24] = {};
     std::snprintf(leftText, sizeof(leftText), "LMB %d", g_CpsLeft);
     std::snprintf(rightText, sizeof(rightText), "RMB %d", g_CpsRight);
     const ImVec2 leftSize = body->CalcTextSizeA(smallFont, FLT_MAX, 0.0f, leftText);
     const ImVec2 rightSize = body->CalcTextSizeA(smallFont, FLT_MAX, 0.0f, rightText);
-    const float rightEdge = maxPos.x - Px(14.0f);
-    dl->AddText(body, smallFont, ImVec2(rightEdge - leftSize.x, minPos.y + Px(31.0f)),
+    const float rightEdge = maxPos.x - Px(14.0f * widgetScale);
+    dl->AddText(body, smallFont, ImVec2(rightEdge - leftSize.x, minPos.y + Px(31.0f * widgetScale)),
                 g_CpsLeft > 0 ? Col(Accent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), leftText);
-    dl->AddText(body, smallFont, ImVec2(rightEdge - rightSize.x, minPos.y + Px(54.0f)),
+    dl->AddText(body, smallFont, ImVec2(rightEdge - rightSize.x, minPos.y + Px(54.0f * widgetScale)),
                 g_CpsRight > 0 ? Col(Accent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), rightText);
 }
 
@@ -634,8 +711,8 @@ int ArmourAtlasColumn(int material) {
 }
 
 // Draws a 16x16 vanilla armour sprite from the uploaded atlas via the
-// overlay's bicubic sprite pipeline. Falls back to the procedural icon until
-// the atlas texture is ready.
+// overlay's point-sampled sprite pipeline. Falls back to the procedural icon
+// until the atlas texture is ready.
 void DrawArmourSprite(ImDrawList* dl, int piece, int material, bool present, const ImVec2& topLeft, float size,
                       bool dim, bool enchanted, int alphaOverride = -1) {
     if (g_ArmourAtlasReady) {
@@ -727,7 +804,7 @@ std::uint32_t ArmourRgba(int r, int g, int b, int a) {
 
 void DrawOffhandItemIcon(ImDrawList* dl, int kind, const ImVec2& pos, float size, int alpha) {
     // Real vanilla textures: totem.png (kind 1) and the vanilla shield front
-    // face (kind 2), both embedded in the atlas and drawn with bicubic filtering.
+    // face (kind 2), both embedded in the atlas and drawn with point sampling.
     if (!g_ArmourAtlasReady) {
         return;
     }
@@ -751,7 +828,7 @@ void DrawArmourWidget(bool menuOpen) {
     }
 
     ArmourHudOptions& opts = g_ArmourOptions;
-    const float scale = static_cast<float>(std::clamp(opts.scalePct, 40, 200)) / 100.0f;
+    const float scale = std::clamp(opts.scale, 0.4f, 2.0f);
     // The vanilla hotbar slot texture is 20x22 with a 16x16 item interior at
     // (+2,+3). Render it at 4x (80x88) so the vanilla 16x16 icon reads clearly
     // while the durability bar and metric still fit inside the slot.
@@ -864,7 +941,7 @@ void DrawArmourWidget(bool menuOpen) {
             g_ArmourPosNorm.y = rangeY > 0.0f ? std::clamp((desiredY - margin) / rangeY, 0.0f, 1.0f) : 1.0f;
         }
         ctx = BeginHudWidgetDrag("##ArmourDrag", "##armour_drag", g_ArmourPosNorm, widgetSize,
-                                 menuOpen, offset, &g_ArmourPositionUserMoved);
+                                 menuOpen, offset, &g_ArmourPositionUserMoved, &opts.scale, 0.4f, 2.0f);
         minPos = ctx.pos;
     }
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
@@ -924,7 +1001,7 @@ void DrawArmourWidget(bool menuOpen) {
                                  opts.durability == ArmourDurRight);
         const bool showBar = hasDura && opts.durability != ArmourDurOff;
         const bool showFooter = showMetric || showBar;
-        const float iconSize = (showFooter ? Px(46.0f) : Px(56.0f)) * scale * pop;
+        const float iconSize = (showFooter ? Px(48.0f) : Px(64.0f)) * scale * pop;
         const float barH = Px(4.0f) * scale;
 
         if (drawCell) {
@@ -951,7 +1028,7 @@ void DrawArmourWidget(bool menuOpen) {
 
         // Icons sit in the upper part of the interior when a footer (metric /
         // bar) is shown, otherwise centred in the interior.
-        const float iconCenterY = boxMin.y + (showFooter ? Px(35.0f) : Px(44.0f)) * scale;
+        const float iconCenterY = boxMin.y + (showFooter ? Px(36.0f) : Px(44.0f)) * scale;
         const ImVec2 iconPos(boxMin.x + (cellW - iconSize) * 0.5f, iconCenterY - iconSize * 0.5f);
         const float fade = opts.animations ? (c.present ? 0.50f + 0.50f * presence : presence) : 1.0f;
         const int alpha = c.present ? static_cast<int>(255.0f * std::clamp(fade, 0.0f, 1.0f))
@@ -1058,8 +1135,9 @@ void DrawKeystrokesPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec
 }
 
 void DrawArmourPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec2& previewMax) {
-    const float slotH = Px(58.0f);
-    const float slotW = slotH * (20.0f / 22.0f);
+    // 3x integer scale of the 20x22 slot texture keeps the preview crisp.
+    const float slotH = Px(66.0f);
+    const float slotW = Px(60.0f);
     const float totalW = slotW * 4.0f;
     const float x0 = previewMin.x + (previewMax.x - previewMin.x - totalW) * 0.5f;
     const float y0 = previewMin.y + (previewMax.y - previewMin.y - slotH) * 0.5f;
@@ -1090,23 +1168,27 @@ void DrawCoordinatesWidget(bool menuOpen) {
         return;
     }
     const mc::CoordinatesSample sample = mc::GetCoordinatesSample();
-    const ImVec2 size = Px2(372.0f, 116.0f);
-    DragContext ctx = BeginHudWidgetDrag("##CoordsDrag", "##coords_drag", g_CoordsPosNorm, size, menuOpen);
+    const float widgetScale = std::clamp(g_CoordsScale, 0.5f, 2.0f);
+    const ImVec2 size = Px2(372.0f * widgetScale, 116.0f * widgetScale);
+    DragContext ctx = BeginHudWidgetDrag("##CoordsDrag", "##coords_drag", g_CoordsPosNorm, size, menuOpen,
+                                         ImVec2(0.0f, 0.0f), nullptr, &g_CoordsScale, 0.5f, 2.0f);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
     ImFont* valueFont = CoordFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
-    DrawGlassWidgetPanel(dl, minPos, maxPos);
-    dl->AddText(body, body->FontSize, Add(minPos, Px2(16.0f, 10.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.68f)),
-                "COORDINATES");
+    DrawGlassWidgetPanel(dl, minPos, maxPos, widgetScale);
+    dl->AddText(body, body->FontSize * widgetScale,
+                Add(minPos, Px2(16.0f * widgetScale, 10.0f * widgetScale)),
+                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.68f)), "COORDINATES");
     char text[96] = {};
     if (sample.valid) {
         std::snprintf(text, sizeof(text), "X %.1f  Y %.1f  Z %.1f", sample.x, sample.y, sample.z);
     } else {
         std::snprintf(text, sizeof(text), "X --  Y --  Z --");
     }
-    dl->AddText(valueFont, valueFont->FontSize, Add(minPos, Px2(16.0f, 46.0f)),
+    dl->AddText(valueFont, valueFont->FontSize * widgetScale,
+                Add(minPos, Px2(16.0f * widgetScale, 46.0f * widgetScale)),
                 sample.valid ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.40f)), text);
 }
 
@@ -1116,15 +1198,19 @@ void DrawPingWidget(bool menuOpen) {
         return;
     }
     const mc::CoordinatesSample sample = mc::GetCoordinatesSample();
-    const ImVec2 size = Px2(204.0f, 116.0f);
-    DragContext ctx = BeginHudWidgetDrag("##PingDrag", "##ping_drag", g_PingPosNorm, size, menuOpen);
+    const float widgetScale = std::clamp(g_PingScale, 0.5f, 2.0f);
+    const ImVec2 size = Px2(204.0f * widgetScale, 116.0f * widgetScale);
+    DragContext ctx = BeginHudWidgetDrag("##PingDrag", "##ping_drag", g_PingPosNorm, size, menuOpen,
+                                         ImVec2(0.0f, 0.0f), nullptr, &g_PingScale, 0.5f, 2.0f);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
     ImFont* valueFont = PingFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
-    DrawGlassWidgetPanel(dl, minPos, maxPos);
-    dl->AddText(body, body->FontSize, Add(minPos, Px2(16.0f, 10.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.68f)), "PING");
+    DrawGlassWidgetPanel(dl, minPos, maxPos, widgetScale);
+    dl->AddText(body, body->FontSize * widgetScale,
+                Add(minPos, Px2(16.0f * widgetScale, 10.0f * widgetScale)),
+                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.68f)), "PING");
     char text[32] = {};
     if (sample.pingMs >= 0) {
         std::snprintf(text, sizeof(text), "%d ms", sample.pingMs);
@@ -1136,7 +1222,8 @@ void DrawPingWidget(bool menuOpen) {
                                                                 : (sample.pingMs < 160
                                                                        ? Col(ImVec4(0.98f, 0.86f, 0.42f, 1.0f))
                                                                        : Col(kDanger)));
-    dl->AddText(valueFont, valueFont->FontSize, Add(minPos, Px2(16.0f, 52.0f)), color, text);
+    dl->AddText(valueFont, valueFont->FontSize * widgetScale,
+                Add(minPos, Px2(16.0f * widgetScale, 52.0f * widgetScale)), color, text);
 }
 
 // Small translucent pill shown for the first 8 seconds after injection.
@@ -1536,6 +1623,8 @@ CardGeometry DrawModuleCardShell(ImDrawList* dl, const ImVec2& minPos, const ImV
     return geo;
 }
 
+void DrawSettingLabel(ImDrawList* dl, const ImVec2& pos, float width, const char* label, const char* value = nullptr);
+
 void DrawInfoSettingsContent(const CardGeometry& geo, const char* body) {
     if (!geo.settingsOpen || body == nullptr) {
         return;
@@ -1549,6 +1638,56 @@ void DrawInfoSettingsContent(const CardGeometry& geo, const char* body) {
     y += Px(18.0f);
     const float wrapWidth = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
     dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted), body, nullptr, wrapWidth);
+}
+
+void DrawHudScaleSettings(const CardGeometry& geo, const char* body, float* scale, const char* sliderId) {
+    if (!geo.settingsOpen || scale == nullptr) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* labelFont = LabelFont();
+    ImFont* smallFont = SmallFont();
+    const float x = geo.settingsMin.x + Px(12.0f);
+    const float width = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
+    float y = geo.settingsMin.y + Px(12.0f);
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
+    y += Px(20.0f);
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted), body, nullptr, width);
+    y += Px(22.0f);
+    char value[16] = {};
+    std::snprintf(value, sizeof(value), "%d%%",
+                  static_cast<int>(std::lround(std::clamp(*scale, 0.5f, 2.0f) * 100.0f)));
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Scale", value);
+    y += Px(17.0f);
+    PillSliderFloat(sliderId, ImVec2(x, y), width, scale, 0.5f, 2.0f);
+}
+
+void DrawHudDualScaleSettings(const CardGeometry& geo, float* coordsScale, float* pingScale) {
+    if (!geo.settingsOpen || coordsScale == nullptr || pingScale == nullptr) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* labelFont = LabelFont();
+    ImFont* smallFont = SmallFont();
+    const float x = geo.settingsMin.x + Px(12.0f);
+    const float width = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
+    float y = geo.settingsMin.y + Px(12.0f);
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
+    y += Px(20.0f);
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted), "Resize the coordinates and ping HUD widgets.",
+                nullptr, width);
+    y += Px(22.0f);
+    auto slider = [&](const char* label, float* scale, const char* id) {
+        char value[16] = {};
+        std::snprintf(value, sizeof(value), "%d%%",
+                      static_cast<int>(std::lround(std::clamp(*scale, 0.5f, 2.0f) * 100.0f)));
+        DrawSettingLabel(dl, ImVec2(x, y), width, label, value);
+        y += Px(17.0f);
+        PillSliderFloat(id, ImVec2(x, y), width, scale, 0.5f, 2.0f);
+        y += Px(28.0f);
+    };
+    slider("Coordinates scale", coordsScale, "##coords_scale");
+    slider("Ping scale", pingScale, "##ping_scale");
 }
 
 void DrawCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, const char* id, bool* value, float* animation,
@@ -1627,7 +1766,7 @@ void DrawEyebrowAndHeading(const ImVec2& origin, const char* eyebrow, const char
     dl->AddText(smallFont, smallFont->FontSize, ImVec2(origin.x, origin.y + Px(55.0f)), Col(kMuted), subtitle);
 }
 
-void DrawSettingLabel(ImDrawList* dl, const ImVec2& pos, float width, const char* label, const char* value = nullptr) {
+void DrawSettingLabel(ImDrawList* dl, const ImVec2& pos, float width, const char* label, const char* value) {
     ImFont* font = LabelFont();
     const float fs = font->FontSize;
     dl->AddText(font, fs, pos, Col(kMuted), label);
@@ -1734,9 +1873,12 @@ void DrawArmourHudSettings(const CardGeometry& geo, ArmourHudOptions& o) {
     // Sliders
     {
         char val[32] = {};
-        std::snprintf(val, sizeof(val), "%d%%", o.scalePct);
+        int scalePct = std::clamp(static_cast<int>(std::lround(o.scale * 100.0f)), 40, 200);
+        std::snprintf(val, sizeof(val), "%d%%", scalePct);
         label("Scale", val);
-        PillSliderInt("##armor_scale", ImVec2(sx, py(y)), width, &o.scalePct, 40, 200, 5);
+        if (PillSliderInt("##armor_scale", ImVec2(sx, py(y)), width, &scalePct, 40, 200, 5)) {
+            o.scale = static_cast<float>(scalePct) / 100.0f;
+        }
         y += 24.0f + 6.0f;
 
         std::snprintf(val, sizeof(val), "%d px", o.offsetX);
@@ -1834,11 +1976,11 @@ void DrawHudTab() {
     // ---- Row 1: Keystrokes / CPS -------------------------------------------
     const char* keysKey = "keystrokes";
     const ImVec2 keysMin(x, cardsY);
-    const ImVec2 keysSize(cardW, CardHeightForSettings(keysKey, kInfoPanelH));
+    const ImVec2 keysSize(cardW, CardHeightForSettings(keysKey, kScalePanelH));
     CardGeometry keysGeo = DrawModuleCardShell(dl, keysMin, keysSize, keysKey, "Keystrokes", "WASD / Shift / Space",
-                                               kInfoPanelH);
+                                               kScalePanelH);
     if (keysGeo.settingsOpen) {
-        DrawInfoSettingsContent(keysGeo, "Live WASD, Shift and Space display. No extra settings.");
+        DrawHudScaleSettings(keysGeo, "Resize the keystrokes HUD widget.", &g_KeystrokesScale, "##keystrokes_scale");
     }
     DrawKeystrokesPreview(dl, keysGeo.previewMin, keysGeo.previewMax);
     {
@@ -1850,11 +1992,11 @@ void DrawHudTab() {
 
     const char* cpsKey = "cps";
     const ImVec2 cpsMin(x + cardW + gap, cardsY);
-    const ImVec2 cpsSize(cardW, CardHeightForSettings(cpsKey, kInfoPanelH));
+    const ImVec2 cpsSize(cardW, CardHeightForSettings(cpsKey, kScalePanelH));
     CardGeometry cpsGeo =
-        DrawModuleCardShell(dl, cpsMin, cpsSize, cpsKey, "CPS", "Clicks per second", kInfoPanelH);
+        DrawModuleCardShell(dl, cpsMin, cpsSize, cpsKey, "CPS", "Clicks per second", kScalePanelH);
     if (cpsGeo.settingsOpen) {
-        DrawInfoSettingsContent(cpsGeo, "Left and right clicks per second. No extra settings.");
+        DrawHudScaleSettings(cpsGeo, "Resize the CPS HUD widget.", &g_CpsScale, "##cps_scale");
     }
     {
         char cpsText[48] = {};
@@ -1871,11 +2013,11 @@ void DrawHudTab() {
     // ---- Row 2: FPS / Armour HUD -------------------------------------------
     const char* fpsKey = "fps";
     const ImVec2 fpsMin(x, row2Y);
-    const ImVec2 fpsSize(cardW, CardHeightForSettings(fpsKey, kInfoPanelH));
+    const ImVec2 fpsSize(cardW, CardHeightForSettings(fpsKey, kScalePanelH));
     CardGeometry fpsGeo =
-        DrawModuleCardShell(dl, fpsMin, fpsSize, fpsKey, "FPS", "Frames per second", kInfoPanelH);
+        DrawModuleCardShell(dl, fpsMin, fpsSize, fpsKey, "FPS", "Frames per second", kScalePanelH);
     if (fpsGeo.settingsOpen) {
-        DrawInfoSettingsContent(fpsGeo, "Live overlay framerate. No extra settings.");
+        DrawHudScaleSettings(fpsGeo, "Resize the FPS HUD widget.", &g_FpsScale, "##fps_scale");
     }
     {
         char fpsText[32] = {};
@@ -1906,11 +2048,11 @@ void DrawHudTab() {
     // ---- Row 3: Ping & Coordinates -----------------------------------------
     const char* pingKey = "ping_coords";
     const ImVec2 pingMin(x, row3Y);
-    const ImVec2 pingSize(cardW, CardHeightForSettings(pingKey, kInfoPanelH));
+    const ImVec2 pingSize(cardW, CardHeightForSettings(pingKey, kDualScalePanelH));
     CardGeometry pingGeo = DrawModuleCardShell(dl, pingMin, pingSize, pingKey, "Ping & Coordinates",
-                                               "Draggable XYZ and RakNet ping widgets", kInfoPanelH);
+                                               "Draggable XYZ and RakNet ping widgets", kDualScalePanelH);
     if (pingGeo.settingsOpen) {
-        DrawInfoSettingsContent(pingGeo, "Drag the HUD widgets in-world. No extra settings.");
+        DrawHudDualScaleSettings(pingGeo, &g_CoordsScale, &g_PingScale);
     }
     {
         mc::CoordinatesSample sample = mc::GetCoordinatesSample();

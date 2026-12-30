@@ -18,8 +18,8 @@ struct ArmourHudSlot {
     int material = 0; // mc::ArmourMaterial value (0 = unknown)
 };
 
-// One atlas sprite queued by the UI and drawn by the overlay with smooth
-// bicubic filtering (vanilla armour/totem/shield art and hotbar slot frames).
+// One point-sampled pixel-art sprite queued by the UI and drawn by the overlay
+// (vanilla armour/totem/shield art and hotbar slot frames).
 struct ArmourSpriteCommand {
     float x = 0.0f;
     float y = 0.0f;

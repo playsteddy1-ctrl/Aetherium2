@@ -82,7 +82,7 @@ struct OverlayState {
     bool logoTextureReady = false;
 
     // Embedded original armor art and supplied HUD textures; a point-sampled
-    // custom sprite pipeline keeps every HUD sprite crisp.
+    // point-sampled sprite pipeline keeps vanilla pixel art crisp.
     ID3D12Resource* armourAtlasTexture = nullptr;
     D3D12_CPU_DESCRIPTOR_HANDLE armourAtlasSrvCpu{};
     D3D12_GPU_DESCRIPTOR_HANDLE armourAtlasSrvGpu{};
@@ -826,7 +826,6 @@ struct VSOut {
     float4 pos : SV_POSITION;
     float2 uv : TEXCOORD0;
     float2 local : TEXCOORD1;
-    float4 uvBounds : TEXCOORD2;
 };
 VSOut VSMain(uint id : SV_VertexID) {
     float2 c = float2((id == 1 || id == 3) ? 1.0 : 0.0, (id >= 2) ? 1.0 : 0.0);
@@ -834,46 +833,12 @@ VSOut VSMain(uint id : SV_VertexID) {
     o.pos = float4(lerp(rect.x, rect.z, c.x), lerp(rect.y, rect.w, c.y), 0.0, 1.0);
     o.uv = float2(lerp(uvRect.x, uvRect.z, c.x), lerp(uvRect.y, uvRect.w, c.y));
     o.local = c;
-    o.uvBounds = uvRect;
     return o;
 }
 Texture2D atlasTex : register(t0);
 SamplerState pointSampler : register(s0);
-float4 CubicWeights(float x) {
-    float x2 = x * x;
-    float x3 = x2 * x;
-    return float4(
-        -0.5 * x3 + x2 - 0.5 * x,
-         1.5 * x3 - 2.5 * x2 + 1.0,
-        -1.5 * x3 + 2.0 * x2 + 0.5 * x,
-         0.5 * x3 - 0.5 * x2);
-}
 float4 PSMain(VSOut i) : SV_TARGET {
-    uint texWidth = 1;
-    uint texHeight = 1;
-    atlasTex.GetDimensions(texWidth, texHeight);
-    float2 texSize = float2((float)texWidth, (float)texHeight);
-    float2 halfTexel = 0.5 / texSize;
-    float2 minUv = i.uvBounds.xy + halfTexel;
-    float2 maxUv = i.uvBounds.zw - halfTexel;
-    float2 texel = clamp(i.uv, minUv, maxUv) * texSize - 0.5;
-    float2 texelBase = floor(texel);
-    float2 f = texel - texelBase;
-    float4 wx = CubicWeights(f.x);
-    float4 wy = CubicWeights(f.y);
-    float4 accum = float4(0.0, 0.0, 0.0, 0.0);
-    [unroll] for (int sy = 0; sy < 4; ++sy) {
-        [unroll] for (int sx = 0; sx < 4; ++sx) {
-            float2 sampleTexel = texelBase + float2((float)(sx - 1), (float)(sy - 1));
-            float2 sampleUv = (clamp(sampleTexel, float2(0.0, 0.0), texSize - 1.0) + 0.5) / texSize;
-            sampleUv = clamp(sampleUv, minUv, maxUv);
-            float4 s = atlasTex.SampleLevel(pointSampler, sampleUv, 0);
-            float w = wx[sx] * wy[sy];
-            accum += float4(s.rgb * s.a, s.a) * w;
-        }
-    }
-    float4 c = accum.a > 0.0001 ? float4(accum.rgb / accum.a, clamp(accum.a, 0.0, 1.0)) : float4(0.0, 0.0, 0.0, 0.0);
-    c *= tint;
+    float4 c = atlasTex.Sample(pointSampler, i.uv) * tint;
     if (fx.x > 0.5 && c.a > 0.001) {
         float diag = i.local.x + i.local.y;
         float wave = 0.5 + 0.5 * sin(diag * 6.5 - fx.y * 4.5);
@@ -1006,10 +971,9 @@ float4 PSMain(VSOut i) : SV_TARGET {
     return true;
 }
 
-// Draws queued atlas sprites with Catmull-Rom bicubic filtering (manual
-// premultiplied-alpha taps clamped to each sprite's UV rect). Background
-// sprites (hotbar slot frames) run before the Dear ImGui draw data; foreground
-// sprites run after it.
+// Draws queued pixel-art atlas sprites with point sampling so vanilla armour,
+// hotbar frames and item icons stay crisp. Background sprites (hotbar slot
+// frames) run before the Dear ImGui draw data; foreground sprites run after it.
 void RenderArmourSprites(ID3D12GraphicsCommandList* cmdList, const ImDrawData* drawData,
                          const D3D12_CPU_DESCRIPTOR_HANDLE& rtv, bool backgroundPass) {
     if (cmdList == nullptr || drawData == nullptr || !g_Ov.armourAtlasReady || !EnsureSpritePipeline()) {
