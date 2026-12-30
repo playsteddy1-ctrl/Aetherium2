@@ -969,9 +969,10 @@ float4 PSMain(VSOut i) : SV_TARGET {
     return true;
 }
 
-// Draws queued pixel-art sprites after the Dear ImGui draw data.
+// Draws queued pixel-art sprites. Background sprites (hotbar slot frames) run
+// before the Dear ImGui draw data; foreground sprites run after it.
 void RenderArmourSprites(ID3D12GraphicsCommandList* cmdList, const ImDrawData* drawData,
-                         const D3D12_CPU_DESCRIPTOR_HANDLE& rtv) {
+                         const D3D12_CPU_DESCRIPTOR_HANDLE& rtv, bool backgroundPass) {
     if (cmdList == nullptr || drawData == nullptr || !g_Ov.armourAtlasReady || !EnsureSpritePipeline()) {
         return;
     }
@@ -1005,6 +1006,9 @@ void RenderArmourSprites(ID3D12GraphicsCommandList* cmdList, const ImDrawData* d
 
     const double nowSeconds = ImGui::GetTime();
     for (const auto& s : sprites) {
+        if (s.underUi != backgroundPass) {
+            continue;
+        }
         if (s.w <= 0.0f || s.h <= 0.0f || s.column < 0 || s.column >= armour_icons::kMaterialCount || s.row < 0 ||
             s.row >= armour_icons::kPieceCount) {
             continue;
@@ -1614,8 +1618,9 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
     // Bind the shader-visible CBV/SRV/UAV heap explicitly right before the draw data.
     ID3D12DescriptorHeap* descriptorHeaps[] = { g_Ov.srvHeap };
     g_Ov.cmdList->SetDescriptorHeaps(1, descriptorHeaps);
+    RenderArmourSprites(g_Ov.cmdList, drawData, rtv, true);
     ImGui_ImplDX12_RenderDrawData(drawData, g_Ov.cmdList);
-    RenderArmourSprites(g_Ov.cmdList, drawData, rtv);
+    RenderArmourSprites(g_Ov.cmdList, drawData, rtv, false);
 
     // Back buffer: RENDER_TARGET -> PRESENT.
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;

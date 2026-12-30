@@ -19,15 +19,15 @@ The Armour HUD module displays real equipped armor data from Minecraft Bedrock 2
   - Atlas includes all 28 vanilla armor item icons (7 materials × 4 pieces)
 
 - **Hotbar-Style HUD Widget**
-  - 4 connected square hotbar slots horizontally aligned
-  - Smoked Obsidian glass tint with crisp 1px Silver-White slot borders
+  - 4 connected vanilla hotbar slot frames horizontally aligned (tiled `hotbar_0.png`, 20×22 cells with 16×16 interiors)
+  - Optional Smoked Obsidian background panel for the `horiz_bg` / `vert_bg` layouts
   - Origami Crimson #EF4444 highlight border on active/low-durability slots
   - Each occupied slot displays:
     - Crisp 16×16 armor icon centered (with subtle animated purple glint if enchanted)
     - Classic Minecraft color-shifting durability bar (green → yellow → red) along the bottom edge
     - Remaining durability number (Points or Percentage toggleable in HUD card)
   - Widget visibility: shown while in a world/server; preview shows during ClickGUI L open for drag positioning
-  - Default (Hotbar) position anchors bottom-center of the screen, like the actual Minecraft hotbar; Custom enables free drag
+  - Horizontal layout (default) anchors bottom-center of the screen, like the actual Minecraft hotbar; Custom enables free drag
 
 - **Configurable Options** (via ClickGUI Armour HUD card)
   - **Layout**: Horizontal with background (`horiz_bg`), Vertical with background (`vert_bg`), Horizontal without background (`horiz`), Vertical without background (`vert`)
@@ -61,6 +61,7 @@ The Armour HUD module displays real equipped armor data from Minecraft Bedrock 2
 ### Texture Atlas (src/armorhud_atlas.cpp / src/armorhud_assets.h)
 - 2048×1024 RGBA8 point-sampled `ID3D12Resource` texture
 - Vanilla armor item icons embedded at columns 0-6 (material column × 16px offset from 1920.0f), rows at y=96 + pieceRow×16
+- Vanilla hotbar slot frame (`hotbar_0.png`, 20×22) embedded at (1920, 0) and used for every HUD/preview slot cell
 - HUD sprites at column 1760+ (Shield, Exclaim, Bars, Digits, Warning icons)
 - Decoded at runtime using WIC (Windowscodecs + ole32)
 

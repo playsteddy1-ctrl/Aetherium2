@@ -83,7 +83,7 @@ enum ArmourPositionMode { ArmourPositionHotbar = 0, ArmourPositionHotbarSides = 
 enum ArmourDurabilityMode { ArmourDurPercent = 0, ArmourDurBar = 1, ArmourDurLeft = 2, ArmourDurRight = 3, ArmourDurOff = 4 };
 enum ArmourWarningMode { ArmourWarnIcon = 0, ArmourWarnCard = 1, ArmourWarnBoth = 2, ArmourWarnOff = 3 };
 struct ArmourHudOptions {
-    int layout = ArmourLayoutHorizBg;
+    int layout = ArmourLayoutHoriz;
     int position = ArmourPositionHotbar;
     int durability = ArmourDurPercent;
     bool numberColored = true;
@@ -589,7 +589,7 @@ void DrawArmourSprite(ImDrawList* dl, int piece, int material, bool present, con
 }
 
 void QueueArmourAtlasSprite(ImDrawList* dl, const armorhud_assets::AtlasRect& uv, const ImVec2& topLeft,
-                            const ImVec2& size, int alpha = 255, float glint = 0.0f) {
+                            const ImVec2& size, int alpha = 255, float glint = 0.0f, bool underUi = false) {
     if (!g_ArmourAtlasReady || dl == nullptr || size.x <= 0.0f || size.y <= 0.0f) {
         return;
     }
@@ -602,6 +602,7 @@ void QueueArmourAtlasSprite(ImDrawList* dl, const armorhud_assets::AtlasRect& uv
     cmd.h = size.y;
     cmd.rgba = (static_cast<std::uint32_t>(std::clamp(alpha, 0, 255)) << 24) | 0x00FFFFFFu;
     cmd.glint = glint;
+    cmd.underUi = underUi;
     cmd.hasUv = true;
     cmd.u0 = uv.u0;
     cmd.v0 = uv.v0;
@@ -629,8 +630,8 @@ ImU32 DurabilityColor(float ratio) {
     return Col(c);
 }
 
-// Armour HUD layout and artwork are authored for Aetherium. The widget uses
-// the existing original atlas plus vector-drawn hotbar cells/offhand art.
+// Armour HUD layout uses the vanilla hotbar slot frame as its cell artwork;
+// only the metrics, warnings and low-durability highlight are Aetherium UI.
 float EaseOutCubic(float t) {
     t = std::clamp(t, 0.0f, 1.0f);
     const float inv = 1.0f - t;
@@ -701,14 +702,18 @@ void DrawArmourWidget(bool menuOpen) {
 
     ArmourHudOptions& opts = g_ArmourOptions;
     const float scale = static_cast<float>(std::clamp(opts.scalePct, 40, 200)) / 100.0f;
-    const float cell = Px(40.0f) * scale;
+    // The vanilla hotbar slot texture is 20x22 with a 16x16 item interior at
+    // (+2,+3). Render it at 3x (60x66) so the 16x16 icon stays large while the
+    // durability bar and metric still fit inside the slot.
+    const float cellW = Px(60.0f) * scale;
+    const float cellH = Px(66.0f) * scale;
+    const float slotTexel = Px(3.0f) * scale;
     const bool horizontal = opts.layout == ArmourLayoutHorizBg || opts.layout == ArmourLayoutHoriz;
     const bool sideMode = opts.position == ArmourPositionHotbarSides || opts.position == ArmourPositionSides;
     const bool background = !sideMode && (opts.layout == ArmourLayoutHorizBg || opts.layout == ArmourLayoutVertBg);
-    const float gap = horizontal ? 0.0f : Px(4.0f) * scale;
+    const float gap = 0.0f;
     const float pad = background ? Px(6.0f) * scale : 0.0f;
     const float textSize = Px(10.0f) * scale;
-    const float spacing = Px(2.0f) * scale;
 
     static bool initialized = false;
     static int oldDurability[4] = { -1, -1, -1, -1 };
@@ -772,8 +777,8 @@ void DrawArmourWidget(bool menuOpen) {
     float itemW[5] = {};
     float itemH[5] = {};
     for (int i = 0; i < count; ++i) {
-        itemW[i] = cell;
-        itemH[i] = cell;
+        itemW[i] = cellW;
+        itemH[i] = cellH;
     }
     float contentW = 0.0f;
     float contentH = 0.0f;
@@ -825,10 +830,12 @@ void DrawArmourWidget(bool menuOpen) {
     const float hotbarCenterY = io.DisplaySize.y - Px(52.0f);
     const float hotbarHalfWidth = Px(180.0f);
     const float sideGap = Px(8.0f);
-    const float leftSideX = hotbarCenterX - hotbarHalfWidth - sideGap - cell + offset.x;
+    const float leftSideX = hotbarCenterX - hotbarHalfWidth - sideGap - cellW + offset.x;
     const float rightSideX = hotbarCenterX + hotbarHalfWidth + sideGap + offset.x;
-    const float upperSideY = hotbarCenterY - cell - gap * 0.5f + offset.y;
-    const float lowerSideY = hotbarCenterY + gap * 0.5f + offset.y;
+    const float pairStartY =
+        std::min(hotbarCenterY - cellH, io.DisplaySize.y - Px(12.0f) - cellH * 2.0f) + offset.y;
+    const float upperSideY = pairStartY;
+    const float lowerSideY = pairStartY + cellH;
     float cursorX = minPos.x + pad;
     float cursorY = minPos.y + pad;
     int lowCount = 0;
@@ -839,8 +846,9 @@ void DrawArmourWidget(bool menuOpen) {
         float blockY = horizontal ? minPos.y + pad : cursorY;
         if (sideMode) {
             if (c.offhand) {
-                blockX = rightSideX + cell + sideGap;
-                blockY = hotbarCenterY - cell * 0.5f + offset.y;
+                blockX = rightSideX + cellW + sideGap;
+                blockY = std::clamp(hotbarCenterY - cellH * 0.5f, Px(22.0f),
+                                    io.DisplaySize.y - Px(12.0f) - cellH) + offset.y;
             } else if (c.piece == 0 || c.piece == 1) {
                 blockX = leftSideX;
                 blockY = c.piece == 0 ? upperSideY : lowerSideY;
@@ -849,10 +857,11 @@ void DrawArmourWidget(bool menuOpen) {
                 blockY = c.piece == 2 ? upperSideY : lowerSideY;
             }
         }
-        const float iconX = blockX;
-        const float iconYBase = blockY;
-        const ImVec2 boxMin(iconX, iconYBase);
-        const ImVec2 boxMax(iconX + cell, iconYBase + cell);
+        const ImVec2 boxMin(blockX, blockY);
+        const ImVec2 boxMax(blockX + cellW, blockY + cellH);
+        // Interior of the 20x22 hotbar slot texture: 16x16 starting at +2,+3.
+        const ImVec2 innerMin(boxMin.x + 2.0f * slotTexel, boxMin.y + 3.0f * slotTexel);
+        const ImVec2 innerMax(innerMin.x + 16.0f * slotTexel, innerMin.y + 16.0f * slotTexel);
         const bool dim = !c.present;
         const float presence = c.offhand ? 1.0f : std::clamp(shown[c.piece], 0.0f, 1.0f);
         const float pop = opts.animations && c.present ? (0.82f + 0.18f * EaseOutCubic(presence)) : 1.0f;
@@ -860,25 +869,40 @@ void DrawArmourWidget(bool menuOpen) {
         const float ratio = hasDura ? std::clamp(static_cast<float>(c.remaining) / c.maxDurability, 0.0f, 1.0f) : 0.0f;
         const bool low = hasDura && ratio <= 0.20f;
         const bool drawCell = opts.position != ArmourPositionSides;
-        if (drawCell) {
-            const ImU32 slotFill = c.present ? ArmourRgba(20, 22, 27, 238) : ArmourRgba(15, 16, 20, 210);
-            const ImU32 slotBorder = low ? Col(kCrimson, 0.95f)
-                                         : Col(kBorder, c.present ? 0.92f : 0.42f);
-            dl->AddRectFilled(boxMin, boxMax, slotFill, Px(4.0f) * scale);
-            dl->AddRect(boxMin, boxMax, slotBorder, Px(4.0f) * scale, 0,
-                        (low ? Px(1.5f) : Px(1.0f)) * scale);
-        }
 
         const float iconSize = Px(32.0f) * scale * pop;
         const float barH = Px(3.0f) * scale;
-        const float metricH = Px(11.0f) * scale;
         const bool showMetric = !c.offhand &&
                                 (opts.durability == ArmourDurPercent || opts.durability == ArmourDurLeft ||
                                  opts.durability == ArmourDurRight);
         const bool showBar = hasDura && opts.durability != ArmourDurOff;
-        const float reserve = (showMetric ? metricH + spacing : 0.0f) + (showBar ? barH + Px(1.0f) * scale : 0.0f);
-        const float iconDrawY = boxMin.y + std::max(0.0f, (cell - reserve - iconSize) * 0.5f);
-        const ImVec2 iconPos(iconX + (cell - iconSize) * 0.5f, iconDrawY);
+
+        if (drawCell) {
+            if (g_ArmourAtlasReady) {
+                QueueArmourAtlasSprite(dl, armorhud_assets::HotbarSlot(0), boxMin, ImVec2(cellW, cellH), 255, 0.0f,
+                                       true);
+            } else {
+                const ImU32 slotFill = c.present ? ArmourRgba(20, 22, 27, 238) : ArmourRgba(15, 16, 20, 210);
+                const ImU32 slotBorder = low ? Col(kCrimson, 0.95f) : Col(kBorder, c.present ? 0.92f : 0.42f);
+                dl->AddRectFilled(boxMin, boxMax, slotFill, Px(4.0f) * scale);
+                dl->AddRect(boxMin, boxMax, slotBorder, Px(4.0f) * scale, 0,
+                            (low ? Px(1.5f) : Px(1.0f)) * scale);
+            }
+            if (low && g_ArmourAtlasReady) {
+                dl->AddRect(ImVec2(boxMin.x - Px(1.0f) * scale, boxMin.y - Px(1.0f) * scale),
+                            ImVec2(boxMax.x + Px(1.0f) * scale, boxMax.y + Px(1.0f) * scale),
+                            Col(kCrimson, 0.95f), 0.0f, 0, Px(1.5f) * scale);
+            }
+            if (!c.offhand && c.piece < 4 && hitFlash[c.piece] > 0.01f) {
+                const int a = static_cast<int>(hitFlash[c.piece] * 96.0f);
+                dl->AddRectFilled(innerMin, innerMax, ArmourRgba(255, 75, 66, a));
+            }
+        }
+
+        // Icons sit in the upper part of the interior when a footer (metric /
+        // bar) is shown, otherwise centred in the interior.
+        const float iconCenterY = boxMin.y + (showMetric || showBar ? Px(26.0f) : Px(33.0f)) * scale;
+        const ImVec2 iconPos(boxMin.x + (cellW - iconSize) * 0.5f, iconCenterY - iconSize * 0.5f);
         const float fade = opts.animations ? (c.present ? 0.50f + 0.50f * presence : presence) : 1.0f;
         const int alpha = c.present ? static_cast<int>(255.0f * std::clamp(fade, 0.0f, 1.0f))
                                     : (opts.showEmpty ? 88 : static_cast<int>(255.0f * std::clamp(presence, 0.0f, 1.0f)));
@@ -887,47 +911,52 @@ void DrawArmourWidget(bool menuOpen) {
         } else if (c.present || (!opts.showEmpty && presence > 0.03f)) {
             DrawArmourSprite(dl, c.piece, c.material, c.present, iconPos, iconSize, dim, c.enchanted, alpha);
         }
-        if (!c.offhand && c.piece < 4 && hitFlash[c.piece] > 0.01f && drawCell) {
-            const int a = static_cast<int>(hitFlash[c.piece] * 96.0f);
-            dl->AddRectFilled(boxMin, boxMax, ArmourRgba(255, 75, 66, a), Px(4.0f) * scale);
-        }
 
         const ImU32 numberColor = hasDura ? (opts.numberColored ? DurabilityColor(ratio) : Col(kSilver))
                                           : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.42f));
         if (showMetric) {
-            const float metricY = boxMax.y - (showBar ? barH + Px(1.0f) * scale : 0.0f) - metricH;
+            const float metricCenterY = boxMin.y + Px(46.5f) * scale;
             if (opts.durability == ArmourDurPercent && hasDura) {
                 const int percent = std::clamp(static_cast<int>(std::lround(ratio * 100.0f)), 0, 100);
                 if (percent > 0) {
-                    const float numberH = metricH;
+                    // Tile is 88x56 with the glyph occupying rows 19..39; render
+                    // it at 24px tall so the visible digits match the HUD font.
+                    const float numberH = Px(24.0f) * scale;
                     const float numberW = numberH * (88.0f / 56.0f);
                     QueueArmourAtlasSprite(dl, armorhud_assets::PercentNumber(percent, !opts.numberColored),
-                                           ImVec2(iconX + (cell - numberW) * 0.5f, metricY),
+                                           ImVec2(boxMin.x + (cellW - numberW) * 0.5f, metricCenterY - numberH * 0.5f),
                                            ImVec2(numberW, numberH));
                 } else {
                     const char* zero = "0%";
                     const ImVec2 ts = SmallFont()->CalcTextSizeA(textSize, FLT_MAX, 0.0f, zero);
-                    dl->AddText(SmallFont(), textSize, ImVec2(iconX + (cell - ts.x) * 0.5f, metricY), numberColor, zero);
+                    dl->AddText(SmallFont(), textSize,
+                                ImVec2(boxMin.x + (cellW - ts.x) * 0.5f, metricCenterY - ts.y * 0.5f), numberColor,
+                                zero);
                 }
             } else if (opts.durability == ArmourDurLeft || opts.durability == ArmourDurRight) {
                 char points[16] = {};
                 if (hasDura) std::snprintf(points, sizeof(points), "%d", c.remaining);
                 else std::snprintf(points, sizeof(points), "--");
                 const ImVec2 ts = SmallFont()->CalcTextSizeA(textSize, FLT_MAX, 0.0f, points);
-                const float textX = opts.durability == ArmourDurLeft ? iconX + Px(2.0f) * scale
-                                                                     : boxMax.x - Px(2.0f) * scale - ts.x;
-                dl->AddText(SmallFont(), textSize, ImVec2(textX, metricY), numberColor, points);
+                const float textX = opts.durability == ArmourDurLeft
+                                        ? innerMin.x + 1.0f * slotTexel
+                                        : innerMax.x - 1.0f * slotTexel - ts.x;
+                dl->AddText(SmallFont(), textSize, ImVec2(textX, metricCenterY - ts.y * 0.5f), numberColor, points);
             }
         }
         if (showBar) {
-            const float barY = boxMax.y - barH;
-            const auto barBackground = background ? armorhud_assets::Image::DarkBar : armorhud_assets::Image::WhiteBar;
-            QueueArmourAtlasSprite(dl, armorhud_assets::GetImage(barBackground), ImVec2(iconX, barY),
-                                   ImVec2(cell, barH));
+            const float barX = innerMin.x + 1.0f * slotTexel;
+            const float barW = 14.0f * slotTexel;
+            const float barY = innerMin.y + (14.0f * slotTexel + 0.5f * slotTexel);
+            dl->AddRectFilled(ImVec2(barX - Px(1.0f) * scale, barY - Px(1.0f) * scale),
+                              ImVec2(barX + barW + Px(1.0f) * scale, barY + barH + Px(1.0f) * scale),
+                              IM_COL32(0, 0, 0, 190));
+            QueueArmourAtlasSprite(dl, armorhud_assets::GetImage(armorhud_assets::Image::DarkBar),
+                                   ImVec2(barX, barY), ImVec2(barW, barH));
             if (ratio > 0.0f) {
                 const int percent = std::clamp(static_cast<int>(std::lround(ratio * 100.0f)), 1, 100);
-                QueueArmourAtlasSprite(dl, armorhud_assets::BarColor(percent), ImVec2(iconX, barY),
-                                       ImVec2(cell * ratio, barH));
+                QueueArmourAtlasSprite(dl, armorhud_assets::BarColor(percent), ImVec2(barX, barY),
+                                       ImVec2(barW * ratio, barH));
             }
         }
         if (low) {
@@ -938,8 +967,8 @@ void DrawArmourWidget(bool menuOpen) {
                                         : 1.0f;
                 const float side = Px(15.0f) * scale;
                 QueueArmourAtlasSprite(dl, armorhud_assets::GetImage(armorhud_assets::Image::Exclaim),
-                                       ImVec2(boxMax.x - side, boxMin.y), ImVec2(side, side),
-                                       static_cast<int>(255.0f * pulse));
+                                       ImVec2(boxMax.x - side - Px(1.0f) * scale, boxMin.y + Px(1.0f) * scale),
+                                       ImVec2(side, side), static_cast<int>(255.0f * pulse));
             }
         }
 
@@ -984,20 +1013,26 @@ void DrawKeystrokesPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec
 }
 
 void DrawArmourPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec2& previewMax) {
-    const float cellSize = Px(36.0f);
-    const float iconSize = Px(36.0f);
-    const float gap = Px(12.0f);
-    const float totalW = cellSize * 4.0f + gap * 3.0f;
+    const float slotH = Px(42.0f);
+    const float slotW = slotH * (20.0f / 22.0f);
+    const float totalW = slotW * 4.0f;
     const float x0 = previewMin.x + (previewMax.x - previewMin.x - totalW) * 0.5f;
-    const float y0 = previewMin.y + (previewMax.y - previewMin.y - cellSize) * 0.5f;
+    const float y0 = previewMin.y + (previewMax.y - previewMin.y - slotH) * 0.5f;
     for (int i = 0; i < 4; ++i) {
+        const ImVec2 cellMin(x0 + static_cast<float>(i) * slotW, y0);
         const bool present = g_ArmourSlots[i].present;
-        const ImVec2 cellMin(x0 + static_cast<float>(i) * (cellSize + gap), y0);
-        dl->AddRectFilled(cellMin, ImVec2(cellMin.x + cellSize, cellMin.y + cellSize),
-                          ArmourRgba(18, 19, 23, 205), Px(4.0f));
-        dl->AddRect(cellMin, ImVec2(cellMin.x + cellSize, cellMin.y + cellSize), Col(kBorder, 0.62f), Px(4.0f));
+        if (g_ArmourAtlasReady) {
+            // Queued before the icon so the preview renders frame then icon.
+            QueueArmourAtlasSprite(dl, armorhud_assets::HotbarSlot(0), cellMin, ImVec2(slotW, slotH));
+        } else {
+            dl->AddRectFilled(cellMin, ImVec2(cellMin.x + slotW, cellMin.y + slotH),
+                              ArmourRgba(18, 19, 23, 205), Px(4.0f));
+            dl->AddRect(cellMin, ImVec2(cellMin.x + slotW, cellMin.y + slotH), Col(kBorder, 0.62f), Px(4.0f));
+        }
         if (present) {
-            const ImVec2 iconPos(cellMin.x + (cellSize - iconSize) * 0.5f, cellMin.y + (cellSize - iconSize) * 0.5f);
+            // 16x16 interior of the 20x22 hotbar slot at +2,+3.
+            const float iconSize = slotW * (16.0f / 20.0f);
+            const ImVec2 iconPos(cellMin.x + slotW * (2.0f / 20.0f), cellMin.y + slotH * (3.0f / 22.0f));
             DrawArmourSprite(dl, i, g_ArmourSlots[i].material, true, iconPos, iconSize, false,
                              g_ArmourSlots[i].enchanted);
         }

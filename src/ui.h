@@ -34,6 +34,9 @@ struct ArmourSpriteCommand {
     float v0 = 0.0f;
     float u1 = 0.0f;
     float v1 = 0.0f;
+    // Background sprites (hotbar slot frames) render beneath ImGui draw data
+    // so text and durability readouts stay on top of them.
+    bool underUi = false;
     // ImGui clip rectangle (logical pixels) active when the sprite was queued.
     float clipX0 = 0.0f;
     float clipY0 = 0.0f;

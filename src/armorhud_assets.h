@@ -48,6 +48,12 @@ inline AtlasRect MinecraftArmourItem(int material, int pieceRow) {
     return MakeRect(1920.0f + column * 16.0f, 96.0f + pieceRow * 16.0f, 16.0f, 16.0f);
 }
 
+// Vanilla hotbar slot frame (20x22, 16x16 interior at +2,+3).
+inline AtlasRect HotbarSlot(int index) {
+    (void)index;
+    return MakeRect(1920.0f, 0.0f, 20.0f, 22.0f);
+}
+
 inline AtlasRect PercentNumber(int percent, bool white) {
     percent = percent < 1 ? 1 : (percent > 100 ? 100 : percent);
     const int index = percent - 1;

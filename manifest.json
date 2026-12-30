@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "options": {
     "os:show_armor": {"type": "toggle", "default": true},
-    "os:armor_layout": {"type": "select", "default": "horiz_bg", "values": ["vert_bg","vert","horiz_bg","horiz"]},
+    "os:armor_layout": {"type": "select", "default": "horiz", "values": ["vert_bg","vert","horiz_bg","horiz"]},
     "os:armor_dur": {"type": "select", "default": "percent", "values": ["percent","bar","left","right","off"]},
     "os:armor_numcolor": {"type": "select", "default": "colored", "values": ["colored","white"]},
     "os:show_empty": {"type": "toggle", "default": true},
