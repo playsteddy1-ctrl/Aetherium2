@@ -1497,7 +1497,6 @@ CardGeometry DrawModuleCardShell(ImDrawList* dl, const ImVec2& minPos, const ImV
                               : (hovered ? Col(accent, 0.36f) : Col(kBorder, 0.88f));
     dl->AddRect(minPos, maxPos, border, Px(18.0f), 0, Px(open ? 1.5f : 1.0f));
 
-    ImFont* body = BodyFont();
     ImFont* titleFont = TitleFont();
     dl->AddText(titleFont, titleFont->FontSize, Add(minPos, Px2(16.0f, 10.0f)), Col(kSilver), title);
     dl->AddText(SmallFont(), SmallFont()->FontSize, Add(minPos, Px2(16.0f, 38.0f)), Col(kMuted), subtitle);
@@ -1543,13 +1542,13 @@ void DrawInfoSettingsContent(const CardGeometry& geo, const char* body) {
     }
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImFont* label = LabelFont();
-    ImFont* small = SmallFont();
+    ImFont* smallFont = SmallFont();
     const float x = geo.settingsMin.x + Px(12.0f);
     float y = geo.settingsMin.y + Px(10.0f);
     dl->AddText(label, label->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
     y += Px(18.0f);
     const float wrapWidth = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
-    dl->AddText(small, small->FontSize, ImVec2(x, y), Col(kMuted), body, nullptr, wrapWidth);
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted), body, nullptr, wrapWidth);
 }
 
 void DrawCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, const char* id, bool* value, float* animation,
@@ -1619,13 +1618,13 @@ void DrawCenteredText(ImDrawList* dl, ImFont* font, float fontSize, const ImVec2
 
 void DrawEyebrowAndHeading(const ImVec2& origin, const char* eyebrow, const char* heading, const char* subtitle) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImFont* small = SmallFont();
+    ImFont* smallFont = SmallFont();
     ImFont* label = LabelFont();
     ImFont* title = TitleFont();
 
     dl->AddText(label, label->FontSize, origin, Col(Accent(), 0.90f), eyebrow);
     dl->AddText(title, title->FontSize, ImVec2(origin.x, origin.y + Px(24.0f)), Col(kSilver), heading);
-    dl->AddText(small, small->FontSize, ImVec2(origin.x, origin.y + Px(55.0f)), Col(kMuted), subtitle);
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(origin.x, origin.y + Px(55.0f)), Col(kMuted), subtitle);
 }
 
 void DrawSettingLabel(ImDrawList* dl, const ImVec2& pos, float width, const char* label, const char* value = nullptr) {
@@ -2365,7 +2364,7 @@ void LoadFonts() {
     };
 
     ImFont* body = load(font_data::kDmSansRegular, font_data::kDmSansRegularSize, 16.0f);
-    ImFont* small = load(font_data::kDmSansRegular, font_data::kDmSansRegularSize, 13.5f);
+    ImFont* smallFont = load(font_data::kDmSansRegular, font_data::kDmSansRegularSize, 13.5f);
     ImFont* tiny = load(font_data::kDmSansRegular, font_data::kDmSansRegularSize, 11.5f);
     ImFont* label = load(font_data::kDmSansSemiBold, font_data::kDmSansSemiBoldSize, 13.0f);
     ImFont* previewTitle = load(font_data::kDmSansSemiBold, font_data::kDmSansSemiBoldSize, 15.0f);
@@ -2377,7 +2376,7 @@ void LoadFonts() {
     g_TitleFont = title;
     g_ValueFont = value;
     g_ValueMidFont = valueMid;
-    g_SmallFont = small;
+    g_SmallFont = smallFont;
     g_LabelFont = label;
     g_PreviewTitleFont = previewTitle;
     g_TinyFont = tiny;
