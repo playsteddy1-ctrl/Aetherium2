@@ -132,9 +132,9 @@ bool GetBackBufferSize(UINT& width, UINT& height) {
     return false;
 }
 
-// Resolution/DPI-aware UI scale: 1.0 is the 1080p base layout. Higher
+// Resolution/DPI-aware UI scale: 1.0 is the 1600x900 base layout. Higher
 // resolutions and high-DPI displays get proportionally larger UI and fonts
-// rasterized at the scaled pixel size (crisper text, no blurry upscaling).
+// rasterized at the scaled pixel size (crisp 1:1 glyphs, no blurry upscaling).
 float ComputeUiScale(UINT width, UINT height, HWND hwnd) {
     if (width == 0 || height == 0) {
         if (hwnd != nullptr) {
@@ -149,7 +149,8 @@ float ComputeUiScale(UINT width, UINT height, HWND hwnd) {
         width = 1920;
         height = 1080;
     }
-    // 1600x900 baseline gives 1728x944 displays a crisp, slightly larger UI.
+    // 1600x900 baseline: the 940x850 logical ClickGUI covers ~59% of the
+    // width and ~94% of the height at 16:9 and scales up with the display.
     const float resolutionScale =
         std::min(static_cast<float>(width) / 1600.0f, static_cast<float>(height) / 900.0f);
     float dpiScale = 1.0f;
@@ -159,9 +160,10 @@ float ComputeUiScale(UINT width, UINT height, HWND hwnd) {
             dpiScale = static_cast<float>(dpi) / 96.0f;
         }
     }
-    // Never let the ClickGUI exceed the client area at very high DPI scalings.
-    const float maxWidthScale = static_cast<float>(width) / 672.0f;
-    const float maxHeightScale = static_cast<float>(height) / 680.0f;
+    // Never let the ClickGUI exceed the client area at very high DPI scalings
+    // (base window plus a small margin on each axis).
+    const float maxWidthScale = static_cast<float>(width) / (ui::kBaseWindowWidth + 32.0f);
+    const float maxHeightScale = static_cast<float>(height) / (ui::kBaseWindowHeight + 32.0f);
     const float fitScale = std::max(0.75f, std::min(maxWidthScale, maxHeightScale));
     const float scale = std::min(std::max(resolutionScale, dpiScale), fitScale);
     return std::clamp(scale, 0.75f, 3.0f);
@@ -824,6 +826,7 @@ struct VSOut {
     float4 pos : SV_POSITION;
     float2 uv : TEXCOORD0;
     float2 local : TEXCOORD1;
+    float4 uvBounds : TEXCOORD2;
 };
 VSOut VSMain(uint id : SV_VertexID) {
     float2 c = float2((id == 1 || id == 3) ? 1.0 : 0.0, (id >= 2) ? 1.0 : 0.0);
@@ -831,12 +834,46 @@ VSOut VSMain(uint id : SV_VertexID) {
     o.pos = float4(lerp(rect.x, rect.z, c.x), lerp(rect.y, rect.w, c.y), 0.0, 1.0);
     o.uv = float2(lerp(uvRect.x, uvRect.z, c.x), lerp(uvRect.y, uvRect.w, c.y));
     o.local = c;
+    o.uvBounds = uvRect;
     return o;
 }
 Texture2D atlasTex : register(t0);
 SamplerState pointSampler : register(s0);
+float4 CubicWeights(float x) {
+    float x2 = x * x;
+    float x3 = x2 * x;
+    return float4(
+        -0.5 * x3 + x2 - 0.5 * x,
+         1.5 * x3 - 2.5 * x2 + 1.0,
+        -1.5 * x3 + 2.0 * x2 + 0.5 * x,
+         0.5 * x3 - 0.5 * x2);
+}
 float4 PSMain(VSOut i) : SV_TARGET {
-    float4 c = atlasTex.Sample(pointSampler, i.uv) * tint;
+    uint texWidth = 1;
+    uint texHeight = 1;
+    atlasTex.GetDimensions(texWidth, texHeight);
+    float2 texSize = float2((float)texWidth, (float)texHeight);
+    float2 halfTexel = 0.5 / texSize;
+    float2 minUv = i.uvBounds.xy + halfTexel;
+    float2 maxUv = i.uvBounds.zw - halfTexel;
+    float2 texel = clamp(i.uv, minUv, maxUv) * texSize - 0.5;
+    float2 texelBase = floor(texel);
+    float2 f = texel - texelBase;
+    float4 wx = CubicWeights(f.x);
+    float4 wy = CubicWeights(f.y);
+    float4 accum = float4(0.0, 0.0, 0.0, 0.0);
+    [unroll] for (int sy = 0; sy < 4; ++sy) {
+        [unroll] for (int sx = 0; sx < 4; ++sx) {
+            float2 sampleTexel = texelBase + float2((float)(sx - 1), (float)(sy - 1));
+            float2 sampleUv = (clamp(sampleTexel, float2(0.0, 0.0), texSize - 1.0) + 0.5) / texSize;
+            sampleUv = clamp(sampleUv, minUv, maxUv);
+            float4 s = atlasTex.SampleLevel(pointSampler, sampleUv, 0);
+            float w = wx[sx] * wy[sy];
+            accum += float4(s.rgb * s.a, s.a) * w;
+        }
+    }
+    float4 c = accum.a > 0.0001 ? float4(accum.rgb / accum.a, clamp(accum.a, 0.0, 1.0)) : float4(0.0, 0.0, 0.0, 0.0);
+    c *= tint;
     if (fx.x > 0.5 && c.a > 0.001) {
         float diag = i.local.x + i.local.y;
         float wave = 0.5 + 0.5 * sin(diag * 6.5 - fx.y * 4.5);
@@ -969,8 +1006,10 @@ float4 PSMain(VSOut i) : SV_TARGET {
     return true;
 }
 
-// Draws queued pixel-art sprites. Background sprites (hotbar slot frames) run
-// before the Dear ImGui draw data; foreground sprites run after it.
+// Draws queued atlas sprites with Catmull-Rom bicubic filtering (manual
+// premultiplied-alpha taps clamped to each sprite's UV rect). Background
+// sprites (hotbar slot frames) run before the Dear ImGui draw data; foreground
+// sprites run after it.
 void RenderArmourSprites(ID3D12GraphicsCommandList* cmdList, const ImDrawData* drawData,
                          const D3D12_CPU_DESCRIPTOR_HANDLE& rtv, bool backgroundPass) {
     if (cmdList == nullptr || drawData == nullptr || !g_Ov.armourAtlasReady || !EnsureSpritePipeline()) {

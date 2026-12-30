@@ -18,8 +18,8 @@ struct ArmourHudSlot {
     int material = 0; // mc::ArmourMaterial value (0 = unknown)
 };
 
-// One point-sampled pixel-art sprite queued by the UI and drawn by the overlay
-// after the Dear ImGui draw data (16x16 atlas cell -> screen rectangle).
+// One atlas sprite queued by the UI and drawn by the overlay with smooth
+// bicubic filtering (vanilla armour/totem/shield art and hotbar slot frames).
 struct ArmourSpriteCommand {
     float x = 0.0f;
     float y = 0.0f;
@@ -44,13 +44,18 @@ struct ArmourSpriteCommand {
     float clipY1 = 0.0f;
 };
 
-// Loads fonts and applies the Aetherium soft "Glacier & Graphite" glass theme.
-// Must be called once after ImGui::CreateContext() and before the first frame.
-// Fonts are rasterized at the current UI scale (see SetUiScale).
+// Base ClickGUI logical size (multiplied by the UI scale).
+inline constexpr float kBaseWindowWidth = 940.0f;
+inline constexpr float kBaseWindowHeight = 850.0f;
+
+// Loads embedded DM Sans fonts and applies the Aetherium soft "Glacier &
+// Graphite" glass theme. Must be called once after ImGui::CreateContext() and
+// before the first frame. Fonts are rasterized at the current UI scale (see
+// SetUiScale).
 void LoadFonts();
 void ApplyTheme();
 
-// Resolution/DPI-aware UI scale (1.0 = 1080p base layout). Call SetUiScale
+// Resolution/DPI-aware UI scale (1.0 = 1600x900 base layout). Call SetUiScale
 // before LoadFonts to bake fonts at the desired size; all custom ClickGUI/HUD
 // metrics are multiplied by the scale.
 void SetUiScale(float scale);

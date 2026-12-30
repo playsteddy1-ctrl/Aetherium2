@@ -1,6 +1,7 @@
 #include "ui.h"
 
 #include "common.h"
+#include "ui_font_data.h"
 #include "armorhud_assets.h"
 #include "armour_icons.h"
 #include "input.h"
@@ -72,14 +73,17 @@ ImVec2 Px2(float x, float y) { return ImVec2(x * g_UiScale, y * g_UiScale); }
 ImFont* g_BodyFont = nullptr;
 ImFont* g_TitleFont = nullptr;
 ImFont* g_ValueFont = nullptr;
+ImFont* g_ValueMidFont = nullptr;
 ImFont* g_SmallFont = nullptr;
 ImFont* g_LabelFont = nullptr;
+ImFont* g_PreviewTitleFont = nullptr;
+ImFont* g_TinyFont = nullptr;
 ImFont* g_CoordFont = nullptr;
 ImFont* g_PingFont = nullptr;
 
 // Embedded Aetherium logo texture; 0 until overlay.cpp uploads it.
 ImTextureID g_LogoTexture = 0;
-float g_LogoAspect = 512.0f / 381.0f;
+float g_LogoAspect = 81.0f / 60.0f;
 
 // Render-thread UI state (always touched under g_ImGuiMutex).
 int g_ActiveTab = 0;
@@ -189,26 +193,31 @@ ImVec2 Sub(const ImVec2& a, const ImVec2& b) { return ImVec2(a.x - b.x, a.y - b.
 ImFont* BodyFont() { return g_BodyFont != nullptr ? g_BodyFont : ImGui::GetFont(); }
 ImFont* TitleFont() { return g_TitleFont != nullptr ? g_TitleFont : BodyFont(); }
 ImFont* ValueFont() { return g_ValueFont != nullptr ? g_ValueFont : TitleFont(); }
+ImFont* ValueMidFont() { return g_ValueMidFont != nullptr ? g_ValueMidFont : ValueFont(); }
 ImFont* SmallFont() { return g_SmallFont != nullptr ? g_SmallFont : BodyFont(); }
 ImFont* LabelFont() { return g_LabelFont != nullptr ? g_LabelFont : SmallFont(); }
-ImFont* CoordFont() { return g_CoordFont != nullptr ? g_CoordFont : ValueFont(); }
+ImFont* PreviewTitleFont() { return g_PreviewTitleFont != nullptr ? g_PreviewTitleFont : LabelFont(); }
+ImFont* TinyFont() { return g_TinyFont != nullptr ? g_TinyFont : SmallFont(); }
+ImFont* CoordFont() { return g_CoordFont != nullptr ? g_CoordFont : ValueMidFont(); }
 ImFont* PingFont() { return g_PingFont != nullptr ? g_PingFont : ValueFont(); }
 
-ImFont* TryLoadFont(const char* path, float basePixelSize) {
-    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
-        return nullptr;
-    }
+// Rasterizes a font at an exact (rounded) pixel height for its display scale so
+// every glyph is sampled 1:1 instead of rescaled from a differently sized atlas.
+ImFont* LoadEmbeddedFont(const unsigned char* data, int dataSize, float basePixelSize) {
     ImFontConfig config;
     config.OversampleH = 2;
     config.OversampleV = 1;
     config.PixelSnapH = true;
     config.RasterizerDensity = 1.0f;
-    return ImGui::GetIO().Fonts->AddFontFromFileTTF(path, Px(basePixelSize), &config);
+    config.FontDataOwnedByAtlas = false; // static embedded font data
+    const float pixelSize = std::max(8.0f, std::round(Px(basePixelSize)));
+    return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(data), dataSize, pixelSize,
+                                                      &config);
 }
 
 ImFont* AddScaledDefaultFont(ImFontAtlas* atlas) {
     ImFontConfig config;
-    config.SizePixels = Px(13.0f);
+    config.SizePixels = std::max(8.0f, std::round(Px(13.0f)));
     config.RasterizerDensity = 1.0f;
     return atlas->AddFontDefault(&config);
 }
@@ -393,7 +402,7 @@ void DrawMiniKey(ImDrawList* dl, ImFont* font, const ImVec2& minPos, float size,
     dl->AddRectFilled(minPos, maxPos,
                       pressed ? Col(accent, 0.90f) : Col(ImVec4(0.10f, 0.12f, 0.15f, 0.82f)), rounding);
     dl->AddRect(minPos, maxPos, pressed ? Col(AccentHover(), 0.90f) : Col(kBorder, 0.78f), rounding, 0, Px(1.0f));
-    const float fontSize = Px(11.0f);
+    const float fontSize = font->FontSize;
     const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label);
     dl->AddText(font, fontSize,
                 ImVec2(minPos.x + (size - textSize.x) * 0.5f, minPos.y + (size - textSize.y) * 0.5f - Px(0.5f)),
@@ -475,7 +484,8 @@ void DrawFpsWidget(bool menuOpen) {
     const ImVec2 maxPos = Add(minPos, size);
 
     DrawGlassWidgetPanel(dl, minPos, maxPos);
-    dl->AddText(body, Px(14.5f), Add(minPos, Px2(16.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "FPS");
+    dl->AddText(body, body->FontSize, Add(minPos, Px2(16.0f, 8.0f)),
+                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "FPS");
 
     char value[16] = {};
     std::snprintf(value, sizeof(value), "%d", g_DisplayFps);
@@ -497,13 +507,14 @@ void DrawCpsWidget(bool menuOpen) {
     const ImVec2 maxPos = Add(minPos, size);
 
     DrawGlassWidgetPanel(dl, minPos, maxPos);
-    dl->AddText(body, Px(14.5f), Add(minPos, Px2(16.0f, 8.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "CPS");
+    dl->AddText(body, body->FontSize, Add(minPos, Px2(16.0f, 8.0f)),
+                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "CPS");
 
     char total[16] = {};
     std::snprintf(total, sizeof(total), "%d", g_CpsTotal);
     dl->AddText(valueFont, valueFont->FontSize, Add(minPos, Px2(16.0f, 28.0f)), Col(kSilver), total);
 
-    const float smallFont = Px(14.5f);
+    const float smallFont = body->FontSize;
     char leftText[24] = {};
     char rightText[24] = {};
     std::snprintf(leftText, sizeof(leftText), "LMB %d", g_CpsLeft);
@@ -622,9 +633,9 @@ int ArmourAtlasColumn(int material) {
     return 2; // fall back to the iron column
 }
 
-// Draws a 16x16 pixel-art armour sprite from the uploaded atlas via the
-// overlay's point-sampled custom pipeline. Falls back to the procedural icon
-// until the atlas texture is ready.
+// Draws a 16x16 vanilla armour sprite from the uploaded atlas via the
+// overlay's bicubic sprite pipeline. Falls back to the procedural icon until
+// the atlas texture is ready.
 void DrawArmourSprite(ImDrawList* dl, int piece, int material, bool present, const ImVec2& topLeft, float size,
                       bool dim, bool enchanted, int alphaOverride = -1) {
     if (g_ArmourAtlasReady) {
@@ -716,7 +727,7 @@ std::uint32_t ArmourRgba(int r, int g, int b, int a) {
 
 void DrawOffhandItemIcon(ImDrawList* dl, int kind, const ImVec2& pos, float size, int alpha) {
     // Real vanilla textures: totem.png (kind 1) and the vanilla shield front
-    // face (kind 2), both embedded in the point-sampled atlas.
+    // face (kind 2), both embedded in the atlas and drawn with bicubic filtering.
     if (!g_ArmourAtlasReady) {
         return;
     }
@@ -752,7 +763,7 @@ void DrawArmourWidget(bool menuOpen) {
     const bool background = !sideMode && (opts.layout == ArmourLayoutHorizBg || opts.layout == ArmourLayoutVertBg);
     const float gap = 0.0f;
     const float pad = background ? Px(6.0f) * scale : 0.0f;
-    const float textSize = Px(10.5f) * scale;
+    const float textSize = TinyFont()->FontSize * scale;
 
     static bool initialized = false;
     static int oldDurability[4] = { -1, -1, -1, -1 };
@@ -955,32 +966,27 @@ void DrawArmourWidget(bool menuOpen) {
                                           : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.42f));
         if (showMetric) {
             const float metricCenterY = boxMin.y + Px(63.5f) * scale;
-            if (opts.durability == ArmourDurPercent && hasDura) {
-                const int percent = std::clamp(static_cast<int>(std::lround(ratio * 100.0f)), 0, 100);
-                if (percent > 0) {
-                    // Tile is 88x56 with the glyph occupying rows 19..39; render
-                    // it at 24px tall so the visible digits match the HUD font.
-                    const float numberH = Px(28.0f) * scale;
-                    const float numberW = numberH * (88.0f / 56.0f);
-                    QueueArmourAtlasSprite(dl, armorhud_assets::PercentNumber(percent, !opts.numberColored),
-                                           ImVec2(boxMin.x + (cellW - numberW) * 0.5f, metricCenterY - numberH * 0.5f),
-                                           ImVec2(numberW, numberH));
+            if (opts.durability == ArmourDurPercent) {
+                char percentText[16] = {};
+                if (hasDura) {
+                    const int percent = std::clamp(static_cast<int>(std::lround(ratio * 100.0f)), 0, 100);
+                    std::snprintf(percentText, sizeof(percentText), "%d%%", percent);
                 } else {
-                    const char* zero = "0%";
-                    const ImVec2 ts = SmallFont()->CalcTextSizeA(textSize, FLT_MAX, 0.0f, zero);
-                    dl->AddText(SmallFont(), textSize,
-                                ImVec2(boxMin.x + (cellW - ts.x) * 0.5f, metricCenterY - ts.y * 0.5f), numberColor,
-                                zero);
+                    std::snprintf(percentText, sizeof(percentText), "--");
                 }
+                const ImVec2 ts = TinyFont()->CalcTextSizeA(textSize, FLT_MAX, 0.0f, percentText);
+                dl->AddText(TinyFont(), textSize,
+                            ImVec2(boxMin.x + (cellW - ts.x) * 0.5f, metricCenterY - ts.y * 0.5f), numberColor,
+                            percentText);
             } else if (opts.durability == ArmourDurLeft || opts.durability == ArmourDurRight) {
                 char points[16] = {};
                 if (hasDura) std::snprintf(points, sizeof(points), "%d", c.remaining);
                 else std::snprintf(points, sizeof(points), "--");
-                const ImVec2 ts = SmallFont()->CalcTextSizeA(textSize, FLT_MAX, 0.0f, points);
+                const ImVec2 ts = TinyFont()->CalcTextSizeA(textSize, FLT_MAX, 0.0f, points);
                 const float textX = opts.durability == ArmourDurLeft
                                         ? innerMin.x + 1.0f * slotTexel
                                         : innerMax.x - 1.0f * slotTexel - ts.x;
-                dl->AddText(SmallFont(), textSize, ImVec2(textX, metricCenterY - ts.y * 0.5f), numberColor, points);
+                dl->AddText(TinyFont(), textSize, ImVec2(textX, metricCenterY - ts.y * 0.5f), numberColor, points);
             }
         }
         if (showBar) {
@@ -1044,7 +1050,7 @@ void DrawKeystrokesPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec
     const float totalH = key * 2.0f + gap;
     const float x0 = previewMin.x + (previewMax.x - previewMin.x - totalW) * 0.5f;
     const float y0 = previewMin.y + (previewMax.y - previewMin.y - totalH) * 0.5f;
-    ImFont* font = BodyFont();
+    ImFont* font = LabelFont();
     DrawMiniKey(dl, font, ImVec2(x0 + key + gap, y0), key, "W", input::RawKeyDown('W'));
     DrawMiniKey(dl, font, ImVec2(x0, y0 + key + gap), key, "A", input::RawKeyDown('A'));
     DrawMiniKey(dl, font, ImVec2(x0 + key + gap, y0 + key + gap), key, "S", input::RawKeyDown('S'));
@@ -1226,7 +1232,7 @@ bool ToggleSwitch(const char* id, bool* value, float* animation) {
 
     // On/Off label on the side opposite the knob.
     ImFont* font = LabelFont();
-    const float labelSize = Px(11.5f);
+    const float labelSize = font->FontSize;
     const char* label = t >= 0.5f ? "On" : "Off";
     const ImVec2 labelTs = font->CalcTextSizeA(labelSize, FLT_MAX, 0.0f, label);
     const float labelCenterX = mix(p.x + width - Px(18.0f), p.x + Px(18.0f), t);
@@ -1310,7 +1316,7 @@ bool OptionChip(const char* id, const char* label, bool selected, const ImVec2& 
     dl->AddRectFilled(p, Add(p, size), bg, rounding);
     dl->AddRect(p, Add(p, size), border, rounding, 0, Px(1.0f));
     ImFont* font = LabelFont();
-    const float fs = Px(12.0f);
+    const float fs = font->FontSize;
     const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
     dl->AddText(font, fs, ImVec2(p.x + (size.x - ts.x) * 0.5f, p.y + (size.y - ts.y) * 0.5f - Px(0.5f)), text,
                 label);
@@ -1494,7 +1500,7 @@ CardGeometry DrawModuleCardShell(ImDrawList* dl, const ImVec2& minPos, const ImV
     ImFont* body = BodyFont();
     ImFont* titleFont = TitleFont();
     dl->AddText(titleFont, titleFont->FontSize, Add(minPos, Px2(16.0f, 10.0f)), Col(kSilver), title);
-    dl->AddText(body, Px(13.5f), Add(minPos, Px2(16.0f, 38.0f)), Col(kMuted), subtitle);
+    dl->AddText(SmallFont(), SmallFont()->FontSize, Add(minPos, Px2(16.0f, 38.0f)), Col(kMuted), subtitle);
 
     CardGeometry geo;
     geo.min = minPos;
@@ -1536,13 +1542,14 @@ void DrawInfoSettingsContent(const CardGeometry& geo, const char* body) {
         return;
     }
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImFont* font = LabelFont();
+    ImFont* label = LabelFont();
+    ImFont* small = SmallFont();
     const float x = geo.settingsMin.x + Px(12.0f);
-    float y = geo.settingsMin.y + Px(11.0f);
-    dl->AddText(font, Px(11.0f), ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
-    y += Px(16.0f);
+    float y = geo.settingsMin.y + Px(10.0f);
+    dl->AddText(label, label->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
+    y += Px(18.0f);
     const float wrapWidth = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
-    dl->AddText(font, Px(12.5f), ImVec2(x, y), Col(kMuted), body, nullptr, wrapWidth);
+    dl->AddText(small, small->FontSize, ImVec2(x, y), Col(kMuted), body, nullptr, wrapWidth);
 }
 
 void DrawCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, const char* id, bool* value, float* animation,
@@ -1551,8 +1558,8 @@ void DrawCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, const char
     const ImVec2 switchPos(cardMin.x + Px(14.0f), cardMin.y + cardSize.y - Px(kCardBottomPad) - switchH);
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImFont* body = BodyFont();
-    const float statusFont = Px(13.0f);
+    ImFont* body = SmallFont();
+    const float statusFont = body->FontSize;
     const ImVec2 statusSize = body->CalcTextSizeA(statusFont, FLT_MAX, 0.0f, status);
     dl->AddText(body, statusFont,
                 ImVec2(cardMin.x + cardSize.x - Px(14.0f) - statusSize.x,
@@ -1568,8 +1575,8 @@ void DrawModuleCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, cons
     const float switchH = Px(kCardSwitchHeight);
     const ImVec2 switchPos(cardMin.x + Px(14.0f), cardMin.y + cardSize.y - Px(kCardBottomPad) - switchH);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImFont* body = BodyFont();
-    const float statusFont = Px(13.0f);
+    ImFont* body = SmallFont();
+    const float statusFont = body->FontSize;
     const ImVec2 statusSize = body->CalcTextSizeA(statusFont, FLT_MAX, 0.0f, status);
     dl->AddText(body, statusFont,
                 ImVec2(cardMin.x + cardSize.x - Px(14.0f) - statusSize.x,
@@ -1585,8 +1592,8 @@ void DrawModuleCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, cons
 
 void DrawCardBottomNote(const ImVec2& cardMin, const ImVec2& cardSize, const char* left, const char* right) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImFont* body = BodyFont();
-    const float fontSize = Px(13.0f);
+    ImFont* body = SmallFont();
+    const float fontSize = body->FontSize;
     const float rowH = Px(kCardSwitchHeight);
     const float y = cardMin.y + cardSize.y - Px(kCardBottomPad) - rowH;
     const ImVec2 leftSize = body->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, left);
@@ -1612,17 +1619,18 @@ void DrawCenteredText(ImDrawList* dl, ImFont* font, float fontSize, const ImVec2
 
 void DrawEyebrowAndHeading(const ImVec2& origin, const char* eyebrow, const char* heading, const char* subtitle) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImFont* body = BodyFont();
+    ImFont* small = SmallFont();
+    ImFont* label = LabelFont();
     ImFont* title = TitleFont();
 
-    dl->AddText(body, Px(12.0f), origin, Col(Accent(), 0.90f), eyebrow);
+    dl->AddText(label, label->FontSize, origin, Col(Accent(), 0.90f), eyebrow);
     dl->AddText(title, title->FontSize, ImVec2(origin.x, origin.y + Px(24.0f)), Col(kSilver), heading);
-    dl->AddText(body, Px(14.0f), ImVec2(origin.x, origin.y + Px(55.0f)), Col(kMuted), subtitle);
+    dl->AddText(small, small->FontSize, ImVec2(origin.x, origin.y + Px(55.0f)), Col(kMuted), subtitle);
 }
 
 void DrawSettingLabel(ImDrawList* dl, const ImVec2& pos, float width, const char* label, const char* value = nullptr) {
     ImFont* font = LabelFont();
-    const float fs = Px(11.5f);
+    const float fs = font->FontSize;
     dl->AddText(font, fs, pos, Col(kMuted), label);
     if (value != nullptr) {
         const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, value);
@@ -1641,7 +1649,7 @@ void DrawArmourHudSettings(const CardGeometry& geo, ArmourHudOptions& o) {
     auto py = [&](float logical) { return top + Px(logical); };
     float y = 12.0f;
 
-    dl->AddText(LabelFont(), Px(11.0f), ImVec2(sx, py(y)), Col(Accent(), 0.94f), "ARMOUR HUD STYLE");
+    dl->AddText(LabelFont(), LabelFont()->FontSize, ImVec2(sx, py(y)), Col(Accent(), 0.94f), "ARMOUR HUD STYLE");
     y += 22.0f;
 
     auto label = [&](const char* text, const char* value = nullptr) {
@@ -1789,7 +1797,7 @@ void DrawPerformanceTab() {
         const float sx = opacityGeo.settingsMin.x + Px(12.0f);
         const float sw = opacityGeo.settingsMax.x - opacityGeo.settingsMin.x - Px(24.0f);
         ImFont* font = LabelFont();
-        const float fs = Px(11.5f);
+        const float fs = font->FontSize;
         dl->AddText(font, fs, ImVec2(sx, opacityGeo.settingsMin.y + Px(12.0f)), Col(kMuted), "Glass opacity");
         const ImVec2 vs = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, percent);
         dl->AddText(font, fs,
@@ -1806,8 +1814,8 @@ void DrawPerformanceTab() {
 
 void DrawHudTab() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImFont* valueFont = ValueFont();
-    const float previewValueFont = valueFont->FontSize * 0.72f;
+    ImFont* valueFont = ValueMidFont();
+    const float previewValueFont = valueFont->FontSize;
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const float width = ImGui::GetContentRegionAvail().x;
     const float x = origin.x;
@@ -1965,7 +1973,8 @@ void DrawPvPTab() {
         const char* previewText = (sprint != nullptr && sprint->IsEnabled() && inWorld)
                                       ? (mc::IsToggleSprintEngaged() ? "Sprinting" : "Ready")
                                       : "Toggle Sprint";
-        DrawCenteredText(dl, title, title->FontSize * 0.66f, geo.previewMin, geo.previewMax,
+        ImFont* previewFont = PreviewTitleFont();
+        DrawCenteredText(dl, previewFont, previewFont->FontSize, geo.previewMin, geo.previewMax,
                          (mc::IsToggleSprintEngaged() && inWorld) ? Col(Accent()) : Col(kMuted), previewText);
         const bool enabled = sprint != nullptr && sprint->IsEnabled();
         const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
@@ -2006,7 +2015,9 @@ void DrawQolTab() {
             DrawInfoSettingsContent(geo, "Hold C to zoom; the wheel changes zoom. No extra settings.");
         }
         const char* previewText = (zoom != nullptr && zoom->IsEnabled()) ? "Hold C to zoom smoothly" : "Java Zoom";
-        DrawCenteredText(dl, title, title->FontSize * 0.62f, geo.previewMin, geo.previewMax, Col(kMuted), previewText);
+        ImFont* previewFont = PreviewTitleFont();
+        DrawCenteredText(dl, previewFont, previewFont->FontSize, geo.previewMin, geo.previewMax, Col(kMuted),
+                         previewText);
         const bool enabled = zoom != nullptr && zoom->IsEnabled();
         const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
         const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
@@ -2023,7 +2034,9 @@ void DrawQolTab() {
         }
         mc::Module* freeModule = mc::ModuleManager::Get().Find("Freelook");
         const char* previewText = (freeModule != nullptr && freeModule->IsEnabled()) ? "Camera orbit active" : "Freelook";
-        DrawCenteredText(dl, title, title->FontSize * 0.62f, geo.previewMin, geo.previewMax, Col(kMuted), previewText);
+        ImFont* previewFont = PreviewTitleFont();
+        DrawCenteredText(dl, previewFont, previewFont->FontSize, geo.previewMin, geo.previewMax, Col(kMuted),
+                         previewText);
         const bool enabled = freeModule != nullptr && freeModule->IsEnabled();
         const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
         const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
@@ -2066,7 +2079,7 @@ void DrawPlaceholderTab(const char* eyebrow, const char* heading, const char* su
 // ---------------------------------------------------------------------------
 
 void DrawAccentHueControl(ImDrawList* dl, ImFont* font, const ImVec2& minPos, float totalH, float trackW) {
-    const float labelSize = Px(12.5f);
+    const float labelSize = font->FontSize;
     const char* label = "Hue";
     const ImVec2 labelTs = font->CalcTextSizeA(labelSize, FLT_MAX, 0.0f, label);
     const float gap = Px(9.0f);
@@ -2130,7 +2143,7 @@ void DrawAccentHueControl(ImDrawList* dl, ImFont* font, const ImVec2& minPos, fl
 
 bool DrawClickGui() {
     ImGuiIO& io = ImGui::GetIO();
-    const ImVec2 winSize = Px2(640.0f, 648.0f);
+    const ImVec2 winSize = Px2(kBaseWindowWidth, kBaseWindowHeight);
 
     // Apply header dragging at the start of the frame (before Begin) so the
     // window background, clip rect and contents always agree with its position.
@@ -2209,8 +2222,8 @@ bool DrawClickGui() {
         const float hintX = closeX - Px(8.0f) - hintSize.x;
         const float hintY = wp.y + (headerH - hintSize.y) * 0.5f;
 
-        const float hueLabelSize = Px(12.5f);
-        const ImVec2 hueLabelTs = body->CalcTextSizeA(hueLabelSize, FLT_MAX, 0.0f, "Hue");
+        const float hueLabelSize = SmallFont()->FontSize;
+        const ImVec2 hueLabelTs = SmallFont()->CalcTextSizeA(hueLabelSize, FLT_MAX, 0.0f, "Hue");
         const float hueTrackW = Px(124.0f);
         const float hueBlockW = hueLabelTs.x + Px(9.0f) + hueTrackW;
         const float hueX = hintX - Px(16.0f) - hueBlockW;
@@ -2225,7 +2238,7 @@ bool DrawClickGui() {
         }
 
         // Always-visible accent hue slider.
-        DrawAccentHueControl(dl, body, ImVec2(hueX, hueY), Px(28.0f), hueTrackW);
+        DrawAccentHueControl(dl, SmallFont(), ImVec2(hueX, hueY), Px(28.0f), hueTrackW);
 
         // "L  Toggle" hint pill.
         const float hintRounding = hintSize.y * 0.5f;
@@ -2307,12 +2320,13 @@ bool DrawClickGui() {
         // ---- Footer ----------------------------------------------------------
         const float footerY = wp.y + cardY + cardH + Px(9.0f);
         const ImVec4 footerCol(0.84f, 0.88f, 0.94f, 0.42f);
-        dl->AddText(body, Px(12.5f), ImVec2(wp.x + pad, footerY), Col(footerCol),
+        ImFont* footerFont = SmallFont();
+        const float footerFs = footerFont->FontSize;
+        dl->AddText(footerFont, footerFs, ImVec2(wp.x + pad, footerY), Col(footerCol),
                     "Aetherium Client  |  Native DirectX 12  |  v0.1.0");
         const char* closeHint = "Press L to close";
-        const float footerFs = Px(12.5f);
-        const ImVec2 closeHintSize = body->CalcTextSizeA(footerFs, FLT_MAX, 0.0f, closeHint);
-        dl->AddText(body, footerFs, ImVec2(wp.x + winSize.x - pad - closeHintSize.x, footerY), Col(footerCol),
+        const ImVec2 closeHintSize = footerFont->CalcTextSizeA(footerFs, FLT_MAX, 0.0f, closeHint);
+        dl->AddText(footerFont, footerFs, ImVec2(wp.x + winSize.x - pad - closeHintSize.x, footerY), Col(footerCol),
                     closeHint);
     }
     ImGui::End();
@@ -2324,10 +2338,10 @@ bool DrawClickGui() {
 void SetUiScale(float scale) {
     scale = std::clamp(scale, 0.75f, 3.0f);
     if (std::fabs(scale - g_UiScale) > 0.001f && g_WindowPosInitialized) {
-        const ImVec2 oldSize = Px2(640.0f, 648.0f);
+        const ImVec2 oldSize = Px2(kBaseWindowWidth, kBaseWindowHeight);
         const ImVec2 oldCenter(g_WindowPos.x + oldSize.x * 0.5f, g_WindowPos.y + oldSize.y * 0.5f);
         g_UiScale = scale;
-        const ImVec2 newSize = Px2(640.0f, 648.0f);
+        const ImVec2 newSize = Px2(kBaseWindowWidth, kBaseWindowHeight);
         g_WindowPos = ImVec2(oldCenter.x - newSize.x * 0.5f, oldCenter.y - newSize.y * 0.5f);
     } else {
         g_UiScale = scale;
@@ -2339,31 +2353,35 @@ float GetUiScale() { return g_UiScale; }
 void LoadFonts() {
     ImFontAtlas* atlas = ImGui::GetIO().Fonts;
 
-    ImFont* body = TryLoadFont("C:/Windows/Fonts/segoeui.ttf", 17.0f);
-    if (body == nullptr) {
-        body = AddScaledDefaultFont(atlas);
-    }
-    ImFont* title = TryLoadFont("C:/Windows/Fonts/seguisb.ttf", 21.0f);
-    if (title == nullptr) {
-        title = TryLoadFont("C:/Windows/Fonts/segoeui.ttf", 21.0f);
-    }
-    if (title == nullptr) {
-        title = AddScaledDefaultFont(atlas);
-    }
-    ImFont* value = TryLoadFont("C:/Windows/Fonts/seguisb.ttf", 38.0f);
-    if (value == nullptr) {
-        value = TryLoadFont("C:/Windows/Fonts/segoeui.ttf", 38.0f);
-    }
-    if (value == nullptr) {
-        value = title;
-    }
+    // Every size used by the UI is rasterized natively at the current UI scale
+    // from the embedded DM Sans weights. Drawing text with its own FontSize
+    // avoids resampling a large atlas down to small labels.
+    auto load = [&](const unsigned char* data, int size, float logicalPx) -> ImFont* {
+        ImFont* loaded = LoadEmbeddedFont(data, size, logicalPx);
+        if (loaded == nullptr) {
+            loaded = AddScaledDefaultFont(atlas);
+        }
+        return loaded;
+    };
+
+    ImFont* body = load(font_data::kDmSansRegular, font_data::kDmSansRegularSize, 16.0f);
+    ImFont* small = load(font_data::kDmSansRegular, font_data::kDmSansRegularSize, 13.5f);
+    ImFont* tiny = load(font_data::kDmSansRegular, font_data::kDmSansRegularSize, 11.5f);
+    ImFont* label = load(font_data::kDmSansSemiBold, font_data::kDmSansSemiBoldSize, 13.0f);
+    ImFont* previewTitle = load(font_data::kDmSansSemiBold, font_data::kDmSansSemiBoldSize, 15.0f);
+    ImFont* title = load(font_data::kDmSansSemiBold, font_data::kDmSansSemiBoldSize, 23.0f);
+    ImFont* valueMid = load(font_data::kDmSansSemiBold, font_data::kDmSansSemiBoldSize, 28.0f);
+    ImFont* value = load(font_data::kDmSansSemiBold, font_data::kDmSansSemiBoldSize, 40.0f);
 
     g_BodyFont = body;
-    g_TitleFont = title != nullptr ? title : body;
-    g_ValueFont = value != nullptr ? value : g_TitleFont;
-    g_SmallFont = body;
-    g_LabelFont = body;
-    g_CoordFont = value;
+    g_TitleFont = title;
+    g_ValueFont = value;
+    g_ValueMidFont = valueMid;
+    g_SmallFont = small;
+    g_LabelFont = label;
+    g_PreviewTitleFont = previewTitle;
+    g_TinyFont = tiny;
+    g_CoordFont = valueMid;
     g_PingFont = value;
 }
 
@@ -2379,7 +2397,7 @@ void ReloadFonts() {
 
 void SetLogoTexture(std::uint64_t textureId, float aspect) {
     g_LogoTexture = static_cast<ImTextureID>(textureId);
-    g_LogoAspect = aspect > 0.0f ? aspect : (512.0f / 381.0f);
+    g_LogoAspect = aspect > 0.0f ? aspect : (81.0f / 60.0f);
 }
 
 void SetArmourHudState(const ArmourHudSlot slots[4]) {

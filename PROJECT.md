@@ -16,8 +16,10 @@ Aetherium Client is a pure DirectX 12 + Dear ImGui x64 Windows overlay for Minec
   - Circular gear button in the top-right of every module card opens inline settings inside that card
   - Only one card's inline settings drawer is open at a time
   - Glass Opacity is adjustable from the Glass Opacity card's gear panel
-- **Aetherium logo**
-  - Blue-silver faceted "A" rendered from an embedded 512×381 RGBA texture with linear filtering for smooth edges; vector origami mark fallback
+- **Typography & sharpness**
+  - Embedded DM Sans Regular/SemiBold (SIL OFL 1.1) subset to Basic Latin; every text size is rasterized natively at the current UI scale from the embedded bytes, so text stays crisp under Blockintosh/GPTK even without system fonts
+  - **Aetherium logo**: blue-silver faceted "A" from an embedded prefiltered 81×60 RGBA texture with linear filtering; vector origami mark fallback
+  - **ClickGUI sizing**: 940×850 logical base window (~59% width / ~94% height at 16:9) that scales with resolution/DPI and stays within the client area; all Performance/HUD cards fit without scrolling in the default state
 - **Navigation**: Performance, PvP, QoL and HUD pill tabs; `L` toggles the ClickGUI, with a circular close button, "L Toggle" hint pill, and header drag region
 
 ## Armour HUD
@@ -29,8 +31,8 @@ Aetherium Client is a pure DirectX 12 + Dear ImGui x64 Windows overlay for Minec
   - Checks `isEnchanted()` status for each slot
   - Optional offhand slot (Totem/Shield)
 - **Real vanilla textures**
-  - 16×16 vanilla armor item icons for all 28 combinations (7 materials × 4 pieces) embedded in a point-sampled 2048×1024 RGBA8 ID3D12Resource atlas
-  - Brown-tinted leather and all other vanilla material colours, kept sharp with point sampling
+  - 16×16 vanilla armor item icons for all 28 combinations (7 materials × 4 pieces) embedded in a 2048×1024 RGBA8 ID3D12Resource atlas
+  - Brown-tinted leather and all other vanilla material colours, drawn with a custom Catmull-Rom bicubic shader stage so enlarged icons and slot frames look smooth instead of blocky
   - Vanilla hotbar slot frame (`hotbar_0.png`, 20×22, 16×16 interior at +2,+3) used for every HUD/preview cell
   - Offhand icons use real vanilla art: `totem.png` and a crisp 16×16 shield icon derived from the vanilla shield entity front face
   - Larger 4× hotbar cells (80×88 logical px) and larger armor icons (~46px with footer / ~56px without) for clear readability
@@ -70,10 +72,11 @@ Aetherium Client is a pure DirectX 12 + Dear ImGui x64 Windows overlay for Minec
 - HUD sprites (warning cards/exclaim, bars, percent digits) at `x=1760+`
 
 ### Rendering pipeline (`src/ui.cpp` / `src/overlay.cpp`)
-- Custom D3D12 sprite pipeline with point sampler for pixel-perfect atlas sprites
+- Custom D3D12 sprite pipeline with premultiplied-alpha Catmull-Rom bicubic filtering (taps clamped to each sprite's UV rect so adjacent atlas cells never bleed)
 - Animated enchant glint in the sprite shader
 - Slot frames queued in the background pass; icons and readouts drawn above UI
-- Embedded logo uploaded as a separate smooth-filtered texture
+- Embedded logo uploaded as a separate smooth linear-filtered texture
+- Embedded DM Sans UI fonts rasterized at exact scaled pixel heights (see `THIRD_PARTY_NOTICES.md`)
 
 ## Version
 

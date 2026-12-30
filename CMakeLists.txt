@@ -81,6 +81,7 @@ add_library(Aetherium SHARED
     src/input.cpp
     src/input_hooks.cpp
     src/ui.cpp
+    src/ui_font_data.cpp
     src/logo_data.cpp
     src/armour_icons.cpp
     src/armorhud_atlas.cpp
