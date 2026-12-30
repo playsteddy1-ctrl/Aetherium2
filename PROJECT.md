@@ -1,81 +1,79 @@
-# Aetherium Client - Armour HUD Module
+# Aetherium Client - Bedrock 26.71 ClickGUI & HUD
 
 ## Overview
 
-The Armour HUD module displays real equipped armor data from Minecraft Bedrock 26.71 with a compact hotbar-style widget. It reads four equipped armor slots (Helmet, Chestplate, Leggings, Boots) with material tiers, remaining/max durability, enchantment status, and optional offhand (Totem/Shield) data.
+Aetherium Client is a pure DirectX 12 + Dear ImGui x64 Windows overlay for Minecraft Bedrock 26.71 with a soft "Glacier & Graphite" dark-glass ClickGUI, live HUD modules, and real vanilla art assets. The Armour HUD reads equipped armor data from the live game and renders it with real vanilla textures and hotbar slot frames.
 
-## Features
+## UI & Theme
 
-- **Live 26.71 Armor & Durability Data**
-  - Reads LocalPlayer's 4 equipped armor slots safely via SEH (__try / __except) memory guards
+- **Glacier & Graphite glass styling**
+  - Dark graphite glass window and cards with rounded corners, soft shadows, 1px light borders, and pill tabs/chips/buttons
+  - Pale ice-blue accent (`#A6D8F4` default) with dark text on accent controls
+  - Header **Hue** slider changes the client accent colour live across the entire UI
+  - Semantic warning colours stay distinct: red for low durability, amber for high ping / world-only state
+  - Toggle pills show an animated knob and an On/Off label
+- **Module cards**
+  - Circular gear button in the top-right of every module card opens inline settings inside that card
+  - Only one card's inline settings drawer is open at a time
+  - Glass Opacity is adjustable from the Glass Opacity card's gear panel
+- **Aetherium logo**
+  - Blue-silver faceted "A" rendered from an embedded 512×381 RGBA texture with linear filtering for smooth edges; vector origami mark fallback
+- **Navigation**: Performance, PvP, QoL and HUD pill tabs; `L` toggles the ClickGUI, with a circular close button, "L Toggle" hint pill, and header drag region
+
+## Armour HUD
+
+- **Live 26.71 armor & durability data**
+  - Reads LocalPlayer's 4 equipped armor slots safely via SEH (`__try` / `__except`) memory guards
   - Detects material tier: Leather, Chainmail, Iron, Gold, Diamond, Netherite, Copper
   - Reads maxDamage and damageValue to compute remaining durability
-  - Checks isEnchanted() status for each slot
+  - Checks `isEnchanted()` status for each slot
   - Optional offhand slot (Totem/Shield)
+- **Real vanilla textures**
+  - 16×16 vanilla armor item icons for all 28 combinations (7 materials × 4 pieces) embedded in a point-sampled 2048×1024 RGBA8 ID3D12Resource atlas
+  - Brown-tinted leather and all other vanilla material colours, kept sharp with point sampling
+  - Vanilla hotbar slot frame (`hotbar_0.png`, 20×22, 16×16 interior at +2,+3) used for every HUD/preview cell
+  - Offhand icons use real vanilla art: `totem.png` and a crisp 16×16 shield icon derived from the vanilla shield entity front face
+  - Larger 4× hotbar cells (80×88 logical px) and larger armor icons (~46px with footer / ~56px without) for clear readability
+- **Hotbar-style HUD widget**
+  - 4 connected vanilla hotbar slots horizontally aligned; vertical layouts stack edge-to-edge
+  - Optional Smoked Obsidian background panel for `horiz_bg` / `vert_bg` layouts
+  - Red low-durability highlight border, durability bar gradient (green → yellow → red) and warning exclamation/cards
+  - Each occupied slot shows the vanilla armor icon (with animated enchant glint when enchanted), a durability bar, and a Percentage or remaining Points readout
+  - Horizontal layout defaults to bottom-center of the screen, anchored like the hotbar; drag while the ClickGUI is open, or use Custom position
+  - Armour HUD Style controls live in the Armour HUD card's inline gear settings: Position, Layout, Durability, Numbers, Warning, Display toggles, Scale, Position X/Y
+- **Warning system**: low durability threshold ≤20%, icon / card / both / off, optional pulsing animation
 
-- **Real Armor Textures**
-  - Vanilla 16×16 armor item PNGs (helmet, chestplate, leggings, boots across all tiers) extracted from Bedrock resource packs and embedded in a point-sampled ID3D12Resource atlas
-  - Pixel-art stays razor-sharp with point sampling
-  - Atlas includes all 28 vanilla armor item icons (7 materials × 4 pieces)
+## HUD Modules
 
-- **Hotbar-Style HUD Widget**
-  - 4 connected vanilla hotbar slot frames horizontally aligned (tiled `hotbar_0.png`, 20×22 cells with 16×16 interiors)
-  - Optional Smoked Obsidian background panel for the `horiz_bg` / `vert_bg` layouts
-  - Origami Crimson #EF4444 highlight border on active/low-durability slots
-  - Each occupied slot displays:
-    - Crisp 16×16 armor icon centered (with subtle animated purple glint if enchanted)
-    - Classic Minecraft color-shifting durability bar (green → yellow → red) along the bottom edge
-    - Remaining durability number (Points or Percentage toggleable in HUD card)
-  - Widget visibility: shown while in a world/server; preview shows during ClickGUI L open for drag positioning
-  - Horizontal layout (default) anchors bottom-center of the screen, like the actual Minecraft hotbar; Custom enables free drag
-
-- **Configurable Options** (via ClickGUI Armour HUD card)
-  - **Layout**: Horizontal with background (`horiz_bg`), Vertical with background (`vert_bg`), Horizontal without background (`horiz`), Vertical without background (`vert`)
-  - **Position**: Hotbar (default), Hotbar+Sides, Sides, Custom
-  - **Durability**: Percent, Bar, Left, Right, Off
-  - **Numbers**: Colored (gradient based on durability) or White
-  - **Show empty slots**: Yes/No
-  - **Show offhand**: Yes/No
-  - **Warning**: Icon (exclamation mark), Card, Both, Off
-  - **Animations**: On/Off
-  - **Scale**: 40–200% (step 5)
-  - **X/Y position**: -400..400 / -150..150
-
-- **Durability Color Gradient**: Healthy green → warning yellow → low red
-  - Ratio 0.0–0.5: Linear interpolation from red to yellow
-  - Ratio 0.5–1.0: Linear interpolation from yellow to green
-
-- **Warning System**: Red `!` exclamation mark on icon/top card/both/off
-  - Pulsing animation when active (optional)
-  - Low durability threshold: ≤20%
+- **Keystrokes**: WASD / Shift / Space keys with accent press state
+- **CPS**: left/right and total clicks per second
+- **FPS**: live overlay framerate
+- **Ping & Coordinates**: draggable coordinate and RakNet ping widgets; ping uses semantic amber/red thresholds
+- **Toggle Sprint**: auto sprint while moving forward
+- **Java Zoom**: hold C to zoom smoothly, mouse wheel 1.5x–12x
+- **Freelook**: hold V or Left Alt for 360° camera orbit
+- HUD modules only display in-world; cards report Disabled / World only / Active
 
 ## Implementation Details
 
-### Data Source (src/mc/bedrock.cpp / src/mc/bedrock.h)
-- `ActorEquipmentComponent` at offset `0xB06141A9` accessed via `EntityContext`
-- `Container::getItem(slot)` for each armor slot (helmet/chestplate/leggings/boots)
-- `ItemStack` resolution: `Item* at [stack+0x08]`, `ResolveItem` direct fallback, validity byte `[stack+0x23]`
-- `ClassifyArmourMaterial` with Copper support and `InferMaterialFromDurability` table lookup
+### Data source (`src/mc`)
+- `ActorEquipmentComponent` at offset `0xB06141A9` via `EntityContext`
+- `Container::getItem(slot)` for helmet/chestplate/leggings/boots
+- `ItemStack` resolution: `Item* at [stack+0x08]`, `ResolveItem` fallback, validity byte `[stack+0x23]`
+- `ClassifyArmourMaterial` with Copper support and `InferMaterialFromDurability`
 - SEH guards around all memory reads
 
-### Texture Atlas (src/armorhud_atlas.cpp / src/armorhud_assets.h)
-- 2048×1024 RGBA8 point-sampled `ID3D12Resource` texture
-- Vanilla armor item icons embedded at columns 0-6 (material column × 16px offset from 1920.0f), rows at y=96 + pieceRow×16
-- Vanilla hotbar slot frame (`hotbar_0.png`, 20×22) embedded at (1920, 0) and used for every HUD/preview slot cell
-- HUD sprites at column 1760+ (Shield, Exclaim, Bars, Digits, Warning icons)
-- Decoded at runtime using WIC (Windowscodecs + ole32)
+### Texture atlas (`src/armorhud_assets.h` / `src/armorhud_atlas.cpp`)
+- 2048×1024 RGBA8 atlas decoded at runtime with WIC
+- Vanilla armor icons at `(1920 + column*16, 96 + row*16)` for columns 0–6 (leather, chainmail, iron, gold, diamond, netherite, copper)
+- Hotbar slot frame at `(1920, 0)` (20×22); vanilla totem at `(1952, 0)`; vanilla-derived shield at `(1968, 0)`
+- HUD sprites (warning cards/exclaim, bars, percent digits) at `x=1760+`
 
-### Rendering Pipeline (src/ui.cpp / src/overlay.cpp)
-- Point-sampled sprite rendering with `D3D12_SAMPLER_DESC { Filter = D3D12_FILTER_MIN_MAG_MIP_POINT }`
-- Animated purple enchant glint for enchanted items
-- Durability bar drawn from embedded atlas bar color frames (1–100%)
-- Number rendering using PercentNumber atlas sprites or text fallback
-- Warning exclamation sprites with optional pulsing animation
-
-### Module Registration (src/module.h/.cpp)
-- `mc::Module` implementations registered in `ModuleManager`
-- Wire into Crimson & Silver ClickGUI cards/tabs under the **HUD** tab
-- All modules use deterministic registry pattern
+### Rendering pipeline (`src/ui.cpp` / `src/overlay.cpp`)
+- Custom D3D12 sprite pipeline with point sampler for pixel-perfect atlas sprites
+- Animated enchant glint in the sprite shader
+- Slot frames queued in the background pass; icons and readouts drawn above UI
+- Embedded logo uploaded as a separate smooth-filtered texture
 
 ## Version
 

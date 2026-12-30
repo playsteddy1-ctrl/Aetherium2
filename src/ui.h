@@ -44,7 +44,7 @@ struct ArmourSpriteCommand {
     float clipY1 = 0.0f;
 };
 
-// Loads fonts and applies the Aetherium "Crimson & Silver" glass theme.
+// Loads fonts and applies the Aetherium soft "Glacier & Graphite" glass theme.
 // Must be called once after ImGui::CreateContext() and before the first frame.
 // Fonts are rasterized at the current UI scale (see SetUiScale).
 void LoadFonts();

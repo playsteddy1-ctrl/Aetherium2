@@ -18,6 +18,7 @@ struct AtlasRect {
 
 enum class Image {
     Shield,
+    Totem,
     Exclaim,
     DarkBar,
     WhiteBar,
@@ -67,9 +68,20 @@ inline AtlasRect BarColor(int percent) {
     return MakeRect((index % 10) * 16.0f, 576.0f + (index / 10) * 16.0f, 16.0f, 16.0f);
 }
 
+// Real vanilla offhand item sprites: totem.png (16x16) and a 16x16 icon
+// derived from the vanilla entity shield front face. Embedded at (1952,0)
+// and (1968,0) respectively.
+inline AtlasRect VanillaTotem() { return MakeRect(1952.0f, 0.0f, 16.0f, 16.0f); }
+inline AtlasRect VanillaShield() { return MakeRect(1968.0f, 0.0f, 16.0f, 16.0f); }
+
+inline AtlasRect OffhandItem(int kind) {
+    return kind == 2 ? VanillaShield() : VanillaTotem();
+}
+
 inline AtlasRect GetImage(Image image) {
     switch (image) {
-    case Image::Shield: return MakeRect(1760.0f, 112.0f, 256.0f, 256.0f);
+    case Image::Shield: return VanillaShield();
+    case Image::Totem: return VanillaTotem();
     case Image::Exclaim: return MakeRect(1760.0f, 384.0f, 16.0f, 16.0f);
     case Image::DarkBar: return MakeRect(1776.0f, 384.0f, 16.0f, 16.0f);
     case Image::WhiteBar: return MakeRect(1792.0f, 384.0f, 16.0f, 16.0f);

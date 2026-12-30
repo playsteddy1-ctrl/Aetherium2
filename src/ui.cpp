@@ -23,13 +23,44 @@ namespace aetherium::ui {
 namespace {
 
 // ---------------------------------------------------------------------------
-// Aetherium "Crimson & Silver" translucent glass palette
+// Aetherium soft "Glacier & Graphite" translucent glass palette
 // ---------------------------------------------------------------------------
-const ImVec4 kObsidian(0.04f, 0.04f, 0.05f, 0.50f); // Smoked Obsidian Glass
-const ImVec4 kCard(0.08f, 0.08f, 0.10f, 0.44f);     // Frosted Card
-const ImVec4 kBorder(0.95f, 0.96f, 0.98f, 0.16f);   // Paper-White border
-const ImVec4 kCrimson(0.94f, 0.27f, 0.27f, 1.00f);  // Origami Crimson accent
-const ImVec4 kSilver(0.95f, 0.96f, 0.98f, 1.00f);   // Silver-White text
+const ImVec4 kObsidian(0.025f, 0.030f, 0.040f, 0.80f); // Deep graphite glass
+const ImVec4 kCard(0.055f, 0.065f, 0.080f, 0.82f);     // Soft module card
+const ImVec4 kCardInner(0.036f, 0.043f, 0.055f, 0.76f); // Inset settings panel
+const ImVec4 kBorder(0.86f, 0.91f, 0.98f, 0.12f);      // Cool paper-white border
+const ImVec4 kSilver(0.96f, 0.97f, 0.99f, 1.00f);      // Soft white text
+const ImVec4 kMuted(0.84f, 0.88f, 0.94f, 0.58f);       // Secondary text
+const ImVec4 kDanger(0.94f, 0.27f, 0.27f, 1.00f);      // Warning red (semantic only)
+
+// The client accent is driven live by one hue slider in the ClickGUI header.
+float g_AccentHue = 202.0f;
+
+ImVec4 Accent() {
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    ImGui::ColorConvertHSVtoRGB(std::fmod(std::max(0.0f, g_AccentHue), 360.0f) / 360.0f, 0.33f, 0.96f, r, g, b);
+    return ImVec4(r, g, b, 1.0f);
+}
+ImVec4 AccentHover() {
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    ImGui::ColorConvertHSVtoRGB(std::fmod(std::max(0.0f, g_AccentHue), 360.0f) / 360.0f, 0.24f, 1.0f, r, g, b);
+    return ImVec4(r, g, b, 1.0f);
+}
+ImVec4 AccentSoftColor(float alpha) {
+    ImVec4 c = Accent();
+    c.w = std::clamp(alpha, 0.0f, 1.0f);
+    return c;
+}
+ImVec4 OnAccent() {
+    const ImVec4 c = Accent();
+    const float lum = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+    return lum > 0.55f ? ImVec4(0.035f, 0.050f, 0.075f, 1.0f) : ImVec4(0.97f, 0.98f, 1.0f, 1.0f);
+}
+ImVec4 MixCol(const ImVec4& a, const ImVec4& b, float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t,
+                  a.w + (b.w - a.w) * t);
+}
 
 const char* const kTabNames[4] = { "Performance", "PvP", "QoL", "HUD" };
 
@@ -48,7 +79,7 @@ ImFont* g_PingFont = nullptr;
 
 // Embedded Aetherium logo texture; 0 until overlay.cpp uploads it.
 ImTextureID g_LogoTexture = 0;
-float g_LogoAspect = 4.0f / 3.0f;
+float g_LogoAspect = 512.0f / 381.0f;
 
 // Render-thread UI state (always touched under g_ImGuiMutex).
 int g_ActiveTab = 0;
@@ -111,6 +142,42 @@ float g_GlassOpacity = 0.50f;
 ImVec2 g_WindowPos(0.0f, 0.0f);
 bool g_WindowPosInitialized = false;
 bool g_HeaderDrag = false;
+// Which module card currently shows its inline settings drawer.
+char g_OpenSettingsCard[48] = {};
+
+// Shared card layout constants (logical pixels, scaled by Px()).
+constexpr float kCardHeight = 180.0f;
+constexpr float kCardPreviewTop = 62.0f;
+constexpr float kCardPreviewBottom = 126.0f;
+constexpr float kCardSettingsTop = 132.0f;
+constexpr float kCardSettingsBottomGap = 10.0f;
+constexpr float kCardSwitchHeight = 28.0f;
+constexpr float kCardBottomPad = 14.0f;
+constexpr float kInfoPanelH = 70.0f;
+constexpr float kGlassPanelH = 70.0f;
+constexpr float kArmourPanelH = 583.0f;
+
+bool IsSettingsOpen(const char* key) {
+    return key != nullptr && g_OpenSettingsCard[0] != '\0' && std::strcmp(g_OpenSettingsCard, key) == 0;
+}
+
+float CardHeightForSettings(const char* key, float panelH) {
+    if (!IsSettingsOpen(key)) {
+        return Px(kCardHeight);
+    }
+    return Px(kCardSettingsTop + panelH + kCardSettingsBottomGap + kCardSwitchHeight + kCardBottomPad);
+}
+
+void ToggleSettingsCard(const char* key) {
+    if (key == nullptr) {
+        return;
+    }
+    if (IsSettingsOpen(key)) {
+        g_OpenSettingsCard[0] = '\0';
+        return;
+    }
+    std::snprintf(g_OpenSettingsCard, sizeof(g_OpenSettingsCard), "%s", key);
+}
 
 ImU32 Col(const ImVec4& c, float alphaMultiplier = 1.0f) {
     return ImGui::ColorConvertFloat4ToU32(ImVec4(c.x, c.y, c.z, std::clamp(c.w * alphaMultiplier, 0.0f, 1.0f)));
@@ -172,7 +239,7 @@ void DrawLogo(ImDrawList* dl, const ImVec2& center, float height, float alpha = 
                      ImVec2(1.0f, 1.0f), IM_COL32(255, 255, 255, static_cast<int>(a * 255.0f + 0.5f)));
         return;
     }
-    DrawOrigamiMark(dl, center, height * 0.38f, Col(kCrimson, alpha));
+    DrawOrigamiMark(dl, center, height * 0.38f, Col(Accent(), alpha));
 }
 
 // ---------------------------------------------------------------------------
@@ -298,39 +365,39 @@ DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec
 
 void DrawKeyBox(ImDrawList* dl, ImFont* font, const ImVec2& minPos, const ImVec2& maxPos, const char* label,
                 bool pressed) {
-    const float rounding = Px(9.0f);
-    const ImU32 fill = pressed ? Col(ImVec4(kCrimson.x, kCrimson.y, kCrimson.z, 0.76f))
-                               : Col(ImVec4(0.04f, 0.04f, 0.05f, 0.58f));
-    const ImU32 border = pressed ? Col(ImVec4(1.0f, 0.56f, 0.56f, 0.85f)) : Col(kBorder, 0.90f);
+    const float rounding = Px(12.0f);
+    const ImVec4 accent = Accent();
+    const ImU32 fill = pressed ? Col(accent, 0.88f) : Col(ImVec4(0.055f, 0.065f, 0.082f, 0.72f));
+    const ImU32 border = pressed ? Col(AccentHover(), 0.90f) : Col(kBorder, 0.85f);
 
+    if (pressed) {
+        dl->AddRectFilled(Add(minPos, Px2(-3.0f, -3.0f)), Add(maxPos, Px2(3.0f, 3.0f)), Col(accent, 0.13f), rounding + Px(3.0f));
+    }
     dl->AddRectFilled(minPos, maxPos, fill, rounding);
     dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)),
                       ImVec2(maxPos.x - Px(1.0f), minPos.y + (maxPos.y - minPos.y) * 0.45f),
-                      pressed ? IM_COL32(255, 255, 255, 24) : IM_COL32(255, 255, 255, 7), rounding,
-                      ImDrawFlags_RoundCornersTop);
+                      IM_COL32(255, 255, 255, pressed ? 18 : 7), rounding, ImDrawFlags_RoundCornersTop);
     dl->AddRect(minPos, maxPos, border, rounding, 0, Px(1.0f));
 
     const ImVec2 textSize = font->CalcTextSizeA(font->FontSize, FLT_MAX, 0.0f, label);
     const ImVec2 textPos(minPos.x + (maxPos.x - minPos.x - textSize.x) * 0.5f,
                          minPos.y + (maxPos.y - minPos.y - textSize.y) * 0.5f - Px(0.5f));
-    dl->AddText(font, font->FontSize, textPos,
-                pressed ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.82f)), label);
+    dl->AddText(font, font->FontSize, textPos, pressed ? Col(OnAccent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.84f)),
+                label);
 }
 
 void DrawMiniKey(ImDrawList* dl, ImFont* font, const ImVec2& minPos, float size, const char* label, bool pressed) {
-    const float rounding = Px(4.0f);
+    const float rounding = Px(5.0f);
     const ImVec2 maxPos(minPos.x + size, minPos.y + size);
+    const ImVec4 accent = Accent();
     dl->AddRectFilled(minPos, maxPos,
-                      pressed ? Col(ImVec4(kCrimson.x, kCrimson.y, kCrimson.z, 0.84f))
-                              : Col(ImVec4(0.14f, 0.14f, 0.17f, 0.72f)),
-                      rounding);
-    dl->AddRect(minPos, maxPos, pressed ? Col(ImVec4(1.0f, 0.56f, 0.56f, 0.90f)) : Col(kBorder, 0.80f), rounding, 0,
-                Px(1.0f));
+                      pressed ? Col(accent, 0.90f) : Col(ImVec4(0.10f, 0.12f, 0.15f, 0.82f)), rounding);
+    dl->AddRect(minPos, maxPos, pressed ? Col(AccentHover(), 0.90f) : Col(kBorder, 0.78f), rounding, 0, Px(1.0f));
     const float fontSize = Px(11.0f);
     const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label);
     dl->AddText(font, fontSize,
                 ImVec2(minPos.x + (size - textSize.x) * 0.5f, minPos.y + (size - textSize.y) * 0.5f - Px(0.5f)),
-                pressed ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.80f)), label);
+                pressed ? Col(OnAccent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.80f)), label);
 }
 
 // Keystrokes module: W on top, A S D in the middle, Shift + Space on the bottom
@@ -385,10 +452,12 @@ void DrawKeystrokes(bool menuOpen) {
 // ---------------------------------------------------------------------------
 
 void DrawGlassWidgetPanel(ImDrawList* dl, const ImVec2& minPos, const ImVec2& maxPos) {
-    dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.04f, 0.04f, 0.05f, 0.64f)), Px(11.0f));
-    dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)), ImVec2(maxPos.x - Px(1.0f), minPos.y + Px(24.0f)),
-                      IM_COL32(255, 255, 255, 6), Px(10.0f), ImDrawFlags_RoundCornersTop);
-    dl->AddRect(minPos, maxPos, Col(kBorder, 0.86f), Px(11.0f), 0, Px(1.0f));
+    const float rounding = Px(16.0f);
+    dl->AddRectFilled(Add(minPos, Px2(0.0f, 4.0f)), Add(maxPos, Px2(0.0f, 5.0f)), IM_COL32(0, 0, 0, 46), rounding);
+    dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.045f, 0.055f, 0.070f, 0.78f)), rounding);
+    dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)), ImVec2(maxPos.x - Px(1.0f), minPos.y + Px(26.0f)),
+                      IM_COL32(255, 255, 255, 6), rounding, ImDrawFlags_RoundCornersTop);
+    dl->AddRect(minPos, maxPos, Col(kBorder, 0.82f), rounding, 0, Px(1.0f));
 }
 
 void DrawFpsWidget(bool menuOpen) {
@@ -443,9 +512,9 @@ void DrawCpsWidget(bool menuOpen) {
     const ImVec2 rightSize = body->CalcTextSizeA(smallFont, FLT_MAX, 0.0f, rightText);
     const float rightEdge = maxPos.x - Px(14.0f);
     dl->AddText(body, smallFont, ImVec2(rightEdge - leftSize.x, minPos.y + Px(31.0f)),
-                g_CpsLeft > 0 ? Col(kCrimson) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), leftText);
+                g_CpsLeft > 0 ? Col(Accent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), leftText);
     dl->AddText(body, smallFont, ImVec2(rightEdge - rightSize.x, minPos.y + Px(54.0f)),
-                g_CpsRight > 0 ? Col(kCrimson) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), rightText);
+                g_CpsRight > 0 ? Col(Accent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), rightText);
 }
 
 // ---------------------------------------------------------------------------
@@ -645,43 +714,13 @@ std::uint32_t ArmourRgba(int r, int g, int b, int a) {
            (static_cast<std::uint32_t>(std::clamp(a, 0, 255)) << 24);
 }
 
-void DrawOffhandPixelIcon(ImDrawList* dl, int kind, const ImVec2& pos, float size, int alpha) {
-    if (kind == 2) {
-        QueueArmourAtlasSprite(dl, armorhud_assets::GetImage(armorhud_assets::Image::Shield), pos,
-                               ImVec2(size, size), alpha);
+void DrawOffhandItemIcon(ImDrawList* dl, int kind, const ImVec2& pos, float size, int alpha) {
+    // Real vanilla textures: totem.png (kind 1) and the vanilla shield front
+    // face (kind 2), both embedded in the point-sampled atlas.
+    if (!g_ArmourAtlasReady) {
         return;
     }
-    // Original Aetherium 12x12 totem art (0 = empty, 1..5 = palette entries).
-    static const char* const totem[12] = {
-        "...111111...", "..12222221..", ".1221111121.", ".1213333121.",
-        ".1213333121.", ".1221111121.", "..12222221..", "...122221...",
-        "..12222221..", ".1221111121.", ".121....121.", "..11....11..",
-    };
-    static const char* const shield[12] = {
-        ".1111111111.", "122222222221", "145555555541", "145555555541",
-        "145555555541", "144455555441", "..144444441..", "..144444441..",
-        "...1444441...", "...1444441...", "....1441....", ".....11.....",
-    };
-    const char* const* art = kind == 1 ? totem : shield;
-    const float px = size / 12.0f;
-    const ImU32 palette[6] = {
-        0,
-        ArmourRgba(109, 72, 26, alpha),
-        ArmourRgba(243, 193, 72, alpha),
-        ArmourRgba(62, 199, 100, alpha),
-        ArmourRgba(77, 89, 106, alpha),
-        ArmourRgba(184, 197, 213, alpha),
-    };
-    for (int y = 0; y < 12; ++y) {
-        for (int x = 0; x < 12; ++x) {
-            const char ch = art[y][x];
-            if (ch >= '1' && ch <= '5') {
-                const ImU32 color = palette[ch - '0'];
-                dl->AddRectFilled(ImVec2(pos.x + x * px, pos.y + y * px),
-                                  ImVec2(pos.x + (x + 1) * px, pos.y + (y + 1) * px), color);
-            }
-        }
-    }
+    QueueArmourAtlasSprite(dl, armorhud_assets::OffhandItem(kind), pos, ImVec2(size, size), alpha);
 }
 
 struct ArmourHudCell {
@@ -703,17 +742,17 @@ void DrawArmourWidget(bool menuOpen) {
     ArmourHudOptions& opts = g_ArmourOptions;
     const float scale = static_cast<float>(std::clamp(opts.scalePct, 40, 200)) / 100.0f;
     // The vanilla hotbar slot texture is 20x22 with a 16x16 item interior at
-    // (+2,+3). Render it at 3x (60x66) so the 16x16 icon stays large while the
-    // durability bar and metric still fit inside the slot.
-    const float cellW = Px(60.0f) * scale;
-    const float cellH = Px(66.0f) * scale;
-    const float slotTexel = Px(3.0f) * scale;
+    // (+2,+3). Render it at 4x (80x88) so the vanilla 16x16 icon reads clearly
+    // while the durability bar and metric still fit inside the slot.
+    const float cellW = Px(80.0f) * scale;
+    const float cellH = Px(88.0f) * scale;
+    const float slotTexel = Px(4.0f) * scale;
     const bool horizontal = opts.layout == ArmourLayoutHorizBg || opts.layout == ArmourLayoutHoriz;
     const bool sideMode = opts.position == ArmourPositionHotbarSides || opts.position == ArmourPositionSides;
     const bool background = !sideMode && (opts.layout == ArmourLayoutHorizBg || opts.layout == ArmourLayoutVertBg);
     const float gap = 0.0f;
     const float pad = background ? Px(6.0f) * scale : 0.0f;
-    const float textSize = Px(10.0f) * scale;
+    const float textSize = Px(10.5f) * scale;
 
     static bool initialized = false;
     static int oldDurability[4] = { -1, -1, -1, -1 };
@@ -822,8 +861,8 @@ void DrawArmourWidget(bool menuOpen) {
     if (!sideMode && background) {
         dl->AddRectFilled(Add(minPos, ImVec2(0.0f, Px(2.0f) * scale)), Add(maxPos, ImVec2(0.0f, Px(2.0f) * scale)),
                           IM_COL32(0, 0, 0, 44), Px(9.0f) * scale);
-        dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.04f, 0.04f, 0.05f, 0.68f)), Px(9.0f) * scale);
-        dl->AddRect(minPos, maxPos, Col(kBorder, 0.82f), Px(9.0f) * scale, 0, Px(1.0f) * scale);
+        dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.04f, 0.05f, 0.07f, 0.72f)), Px(14.0f) * scale);
+        dl->AddRect(minPos, maxPos, Col(kBorder, 0.82f), Px(14.0f) * scale, 0, Px(1.0f) * scale);
     }
 
     const float hotbarCenterX = io.DisplaySize.x * 0.5f;
@@ -869,13 +908,13 @@ void DrawArmourWidget(bool menuOpen) {
         const float ratio = hasDura ? std::clamp(static_cast<float>(c.remaining) / c.maxDurability, 0.0f, 1.0f) : 0.0f;
         const bool low = hasDura && ratio <= 0.20f;
         const bool drawCell = opts.position != ArmourPositionSides;
-
-        const float iconSize = Px(32.0f) * scale * pop;
-        const float barH = Px(3.0f) * scale;
         const bool showMetric = !c.offhand &&
                                 (opts.durability == ArmourDurPercent || opts.durability == ArmourDurLeft ||
                                  opts.durability == ArmourDurRight);
         const bool showBar = hasDura && opts.durability != ArmourDurOff;
+        const bool showFooter = showMetric || showBar;
+        const float iconSize = (showFooter ? Px(46.0f) : Px(56.0f)) * scale * pop;
+        const float barH = Px(4.0f) * scale;
 
         if (drawCell) {
             if (g_ArmourAtlasReady) {
@@ -883,7 +922,7 @@ void DrawArmourWidget(bool menuOpen) {
                                        true);
             } else {
                 const ImU32 slotFill = c.present ? ArmourRgba(20, 22, 27, 238) : ArmourRgba(15, 16, 20, 210);
-                const ImU32 slotBorder = low ? Col(kCrimson, 0.95f) : Col(kBorder, c.present ? 0.92f : 0.42f);
+                const ImU32 slotBorder = low ? Col(kDanger, 0.95f) : Col(kBorder, c.present ? 0.92f : 0.42f);
                 dl->AddRectFilled(boxMin, boxMax, slotFill, Px(4.0f) * scale);
                 dl->AddRect(boxMin, boxMax, slotBorder, Px(4.0f) * scale, 0,
                             (low ? Px(1.5f) : Px(1.0f)) * scale);
@@ -891,7 +930,7 @@ void DrawArmourWidget(bool menuOpen) {
             if (low && g_ArmourAtlasReady) {
                 dl->AddRect(ImVec2(boxMin.x - Px(1.0f) * scale, boxMin.y - Px(1.0f) * scale),
                             ImVec2(boxMax.x + Px(1.0f) * scale, boxMax.y + Px(1.0f) * scale),
-                            Col(kCrimson, 0.95f), 0.0f, 0, Px(1.5f) * scale);
+                            Col(kDanger, 0.95f), 0.0f, 0, Px(1.5f) * scale);
             }
             if (!c.offhand && c.piece < 4 && hitFlash[c.piece] > 0.01f) {
                 const int a = static_cast<int>(hitFlash[c.piece] * 96.0f);
@@ -901,13 +940,13 @@ void DrawArmourWidget(bool menuOpen) {
 
         // Icons sit in the upper part of the interior when a footer (metric /
         // bar) is shown, otherwise centred in the interior.
-        const float iconCenterY = boxMin.y + (showMetric || showBar ? Px(26.0f) : Px(33.0f)) * scale;
+        const float iconCenterY = boxMin.y + (showFooter ? Px(35.0f) : Px(44.0f)) * scale;
         const ImVec2 iconPos(boxMin.x + (cellW - iconSize) * 0.5f, iconCenterY - iconSize * 0.5f);
         const float fade = opts.animations ? (c.present ? 0.50f + 0.50f * presence : presence) : 1.0f;
         const int alpha = c.present ? static_cast<int>(255.0f * std::clamp(fade, 0.0f, 1.0f))
                                     : (opts.showEmpty ? 88 : static_cast<int>(255.0f * std::clamp(presence, 0.0f, 1.0f)));
         if (c.offhand) {
-            DrawOffhandPixelIcon(dl, c.material, iconPos, iconSize, alpha);
+            DrawOffhandItemIcon(dl, c.material, iconPos, iconSize, alpha);
         } else if (c.present || (!opts.showEmpty && presence > 0.03f)) {
             DrawArmourSprite(dl, c.piece, c.material, c.present, iconPos, iconSize, dim, c.enchanted, alpha);
         }
@@ -915,13 +954,13 @@ void DrawArmourWidget(bool menuOpen) {
         const ImU32 numberColor = hasDura ? (opts.numberColored ? DurabilityColor(ratio) : Col(kSilver))
                                           : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.42f));
         if (showMetric) {
-            const float metricCenterY = boxMin.y + Px(46.5f) * scale;
+            const float metricCenterY = boxMin.y + Px(63.5f) * scale;
             if (opts.durability == ArmourDurPercent && hasDura) {
                 const int percent = std::clamp(static_cast<int>(std::lround(ratio * 100.0f)), 0, 100);
                 if (percent > 0) {
                     // Tile is 88x56 with the glyph occupying rows 19..39; render
                     // it at 24px tall so the visible digits match the HUD font.
-                    const float numberH = Px(24.0f) * scale;
+                    const float numberH = Px(28.0f) * scale;
                     const float numberW = numberH * (88.0f / 56.0f);
                     QueueArmourAtlasSprite(dl, armorhud_assets::PercentNumber(percent, !opts.numberColored),
                                            ImVec2(boxMin.x + (cellW - numberW) * 0.5f, metricCenterY - numberH * 0.5f),
@@ -1013,7 +1052,7 @@ void DrawKeystrokesPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec
 }
 
 void DrawArmourPreview(ImDrawList* dl, const ImVec2& previewMin, const ImVec2& previewMax) {
-    const float slotH = Px(42.0f);
+    const float slotH = Px(58.0f);
     const float slotW = slotH * (20.0f / 22.0f);
     const float totalW = slotW * 4.0f;
     const float x0 = previewMin.x + (previewMax.x - previewMin.x - totalW) * 0.5f;
@@ -1090,7 +1129,7 @@ void DrawPingWidget(bool menuOpen) {
                                           : (sample.pingMs < 80 ? Col(kSilver)
                                                                 : (sample.pingMs < 160
                                                                        ? Col(ImVec4(0.98f, 0.86f, 0.42f, 1.0f))
-                                                                       : Col(kCrimson)));
+                                                                       : Col(kDanger)));
     dl->AddText(valueFont, valueFont->FontSize, Add(minPos, Px2(16.0f, 52.0f)), color, text);
 }
 
@@ -1147,11 +1186,12 @@ void DrawPillBadge(ULONGLONG injectTickMs, ULONGLONG durationMs) {
 // ---------------------------------------------------------------------------
 
 bool ToggleSwitch(const char* id, bool* value, float* animation) {
-    const float width = Px(52.0f);
+    const float width = Px(64.0f);
     const float height = Px(28.0f);
     const ImVec2 p = ImGui::GetCursorScreenPos();
 
-    ImGui::InvisibleButton(id, ImVec2(width, height));
+    ImGui::PushID(id);
+    ImGui::InvisibleButton("##toggle", ImVec2(width, height));
     const bool hovered = ImGui::IsItemHovered();
     const bool held = ImGui::IsItemActive();
     const bool clicked = ImGui::IsItemClicked();
@@ -1166,22 +1206,43 @@ bool ToggleSwitch(const char* id, bool* value, float* animation) {
     const float t = std::clamp(*animation, 0.0f, 1.0f);
     auto mix = [](float a, float b, float k) { return a + (b - a) * k; };
 
-    const ImVec4 offCol = (hovered || held) ? ImVec4(0.24f, 0.24f, 0.29f, 0.82f) : ImVec4(0.18f, 0.18f, 0.22f, 0.74f);
-    const ImVec4 onCol = (hovered || held) ? ImVec4(1.00f, 0.34f, 0.34f, 1.00f) : kCrimson;
+    const ImVec4 accent = Accent();
+    const ImVec4 accentHover = AccentHover();
+    const ImVec4 offCol = (hovered || held) ? ImVec4(0.20f, 0.23f, 0.28f, 0.90f) : ImVec4(0.12f, 0.14f, 0.18f, 0.84f);
+    const ImVec4 onCol = (hovered || held) ? accentHover : accent;
     const ImVec4 track(mix(offCol.x, onCol.x, t), mix(offCol.y, onCol.y, t), mix(offCol.z, onCol.z, t),
                        mix(offCol.w, onCol.w, t));
 
     const float radius = height * 0.5f;
+    if (t > 0.01f) {
+        dl->AddRectFilled(ImVec2(p.x - Px(3.0f), p.y - Px(3.0f)),
+                          ImVec2(p.x + width + Px(3.0f), p.y + height + Px(3.0f)), Col(accent, 0.14f * t),
+                          radius + Px(3.0f));
+    }
     dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), Col(track), radius);
-    dl->AddRect(p, ImVec2(p.x + width, p.y + height), Col(kBorder, (hovered || held) ? 1.8f : 1.0f), radius, 0,
+    dl->AddRect(p, ImVec2(p.x + width, p.y + height),
+                t > 0.5f ? Col(AccentHover(), 0.72f) : Col(kBorder, (hovered || held) ? 1.5f : 1.0f), radius, 0,
                 Px(1.0f));
+
+    // On/Off label on the side opposite the knob.
+    ImFont* font = LabelFont();
+    const float labelSize = Px(11.5f);
+    const char* label = t >= 0.5f ? "On" : "Off";
+    const ImVec2 labelTs = font->CalcTextSizeA(labelSize, FLT_MAX, 0.0f, label);
+    const float labelCenterX = mix(p.x + width - Px(18.0f), p.x + Px(18.0f), t);
+    const float labelAlpha = std::fabs(t - 0.5f) * 2.0f;
+    dl->AddText(font, labelSize,
+                ImVec2(labelCenterX - labelTs.x * 0.5f, p.y + (height - labelTs.y) * 0.5f - Px(0.5f)),
+                Col(t >= 0.5f ? OnAccent() : ImVec4(0.84f, 0.88f, 0.94f, 0.72f), 0.55f + 0.45f * labelAlpha),
+                label);
 
     const float knobRadius = radius - Px(3.0f);
     const float knobX = mix(p.x + radius, p.x + width - radius, t);
     const float knobY = p.y + radius;
-    dl->AddCircleFilled(ImVec2(knobX, knobY + Px(1.0f)), knobRadius, IM_COL32(0, 0, 0, 46), 24);
-    dl->AddCircleFilled(ImVec2(knobX, knobY), knobRadius, IM_COL32(242, 245, 250, 255), 24);
-    dl->AddCircle(ImVec2(knobX, knobY), knobRadius, IM_COL32(0, 0, 0, 28), 24, Px(1.0f));
+    dl->AddCircleFilled(ImVec2(knobX, knobY + Px(1.5f)), knobRadius + Px(0.5f), IM_COL32(0, 0, 0, 52), 24);
+    dl->AddCircleFilled(ImVec2(knobX, knobY), knobRadius, IM_COL32(247, 250, 253, 255), 24);
+    dl->AddCircle(ImVec2(knobX, knobY), knobRadius, IM_COL32(255, 255, 255, 180), 24, Px(1.0f));
+    ImGui::PopID();
     return clicked;
 }
 
@@ -1192,25 +1253,29 @@ bool TabButton(const char* label, bool active, const ImVec2& size) {
     const bool hovered = ImGui::IsItemHovered();
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
+    const float rounding = size.y * 0.5f;
     ImU32 fill = 0;
     ImU32 border = 0;
     ImU32 textCol = 0;
     if (active) {
-        fill = Col(kCrimson);
-        border = Col(ImVec4(1.0f, 0.48f, 0.48f, 0.55f));
-        textCol = Col(kSilver);
+        const ImVec4 accent = Accent();
+        dl->AddRectFilled(ImVec2(p.x - Px(2.0f), p.y - Px(1.0f)), Add(p, ImVec2(size.x + Px(2.0f), size.y + Px(3.0f))),
+                          Col(accent, 0.16f), rounding + Px(2.0f));
+        fill = Col(hovered ? AccentHover() : accent);
+        border = Col(AccentHover(), 0.72f);
+        textCol = Col(OnAccent());
     } else if (hovered) {
-        fill = Col(ImVec4(0.16f, 0.16f, 0.19f, 0.62f));
-        border = Col(kBorder, 1.8f);
+        fill = Col(ImVec4(0.13f, 0.16f, 0.20f, 0.86f));
+        border = Col(Accent(), 0.35f);
         textCol = Col(kSilver);
     } else {
-        fill = Col(kCard);
-        border = Col(kBorder);
-        textCol = Col(ImVec4(0.95f, 0.96f, 0.98f, 0.70f));
+        fill = Col(ImVec4(0.050f, 0.060f, 0.075f, 0.72f));
+        border = Col(kBorder, 0.88f);
+        textCol = Col(ImVec4(0.90f, 0.93f, 0.97f, 0.72f));
     }
 
-    dl->AddRectFilled(p, Add(p, size), fill, Px(9.0f));
-    dl->AddRect(p, Add(p, size), border, Px(9.0f), 0, Px(1.0f));
+    dl->AddRectFilled(p, Add(p, size), fill, rounding);
+    dl->AddRect(p, Add(p, size), border, rounding, 0, Px(1.0f));
 
     ImFont* font = BodyFont();
     const ImVec2 textSize = font->CalcTextSizeA(font->FontSize, FLT_MAX, 0.0f, label);
@@ -1229,16 +1294,26 @@ bool OptionChip(const char* id, const char* label, bool selected, const ImVec2& 
     const bool clicked = ImGui::InvisibleButton("##option_chip", size);
     const bool hovered = ImGui::IsItemHovered();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImU32 bg = selected ? Col(kCrimson) : (hovered ? Col(ImVec4(0.17f, 0.17f, 0.20f, 0.78f))
-                                                       : Col(ImVec4(kCard.x, kCard.y, kCard.z, 0.72f)));
-    const ImU32 border = selected ? Col(ImVec4(1.0f, 0.48f, 0.48f, 0.58f)) : Col(kBorder, hovered ? 1.7f : 1.0f);
-    const ImU32 text = selected || hovered ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.72f));
-    dl->AddRectFilled(p, Add(p, size), bg, Px(7.0f));
-    dl->AddRect(p, Add(p, size), border, Px(7.0f), 0, Px(1.0f));
+    const float rounding = size.y * 0.5f;
+    const ImVec4 accent = Accent();
+    const ImU32 bg = selected ? Col(hovered ? AccentHover() : accent)
+                              : (hovered ? Col(ImVec4(0.14f, 0.17f, 0.22f, 0.92f))
+                                         : Col(ImVec4(0.070f, 0.085f, 0.105f, 0.82f)));
+    const ImU32 border = selected ? Col(AccentHover(), 0.72f) : Col(kBorder, hovered ? 1.5f : 0.90f);
+    const ImU32 text = selected ? Col(OnAccent())
+                                : (hovered ? Col(kSilver) : Col(ImVec4(0.90f, 0.93f, 0.97f, 0.76f)));
+    if (selected) {
+        dl->AddRectFilled(ImVec2(p.x - Px(2.0f), p.y - Px(1.0f)),
+                          ImVec2(p.x + size.x + Px(2.0f), p.y + size.y + Px(2.0f)), Col(accent, 0.13f),
+                          rounding + Px(2.0f));
+    }
+    dl->AddRectFilled(p, Add(p, size), bg, rounding);
+    dl->AddRect(p, Add(p, size), border, rounding, 0, Px(1.0f));
     ImFont* font = LabelFont();
-    const float fs = Px(12.5f);
+    const float fs = Px(12.0f);
     const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
-    dl->AddText(font, fs, ImVec2(p.x + (size.x - ts.x) * 0.5f, p.y + (size.y - ts.y) * 0.5f), text, label);
+    dl->AddText(font, fs, ImVec2(p.x + (size.x - ts.x) * 0.5f, p.y + (size.y - ts.y) * 0.5f - Px(0.5f)), text,
+                label);
     ImGui::PopID();
     ImGui::PopID();
     return clicked;
@@ -1252,6 +1327,118 @@ void ToggleOptionChip(const char* id, const char* label, bool* value, const ImVe
     }
 }
 
+bool PillSliderInt(const char* id, const ImVec2& pos, float width, int* value, int minValue, int maxValue, int step) {
+    ImGui::PushID(id);
+    ImGui::SetCursorScreenPos(pos);
+    ImGui::InvisibleButton("##pill_slider", ImVec2(width, Px(24.0f)));
+    const bool active = ImGui::IsItemActive();
+    const bool hovered = ImGui::IsItemHovered();
+    if (hovered && !active) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    }
+    bool changed = false;
+    const float inset = Px(7.0f);
+    if (active) {
+        const float mx = ImGui::GetIO().MousePos.x;
+        const float t = std::clamp((mx - (pos.x + inset)) / std::max(1.0f, width - inset * 2.0f), 0.0f, 1.0f);
+        int next = minValue + static_cast<int>(std::lround(t * static_cast<float>(maxValue - minValue)));
+        if (step > 1) {
+            next = minValue + static_cast<int>(std::lround(static_cast<float>(next - minValue) / static_cast<float>(step))) * step;
+            next = std::clamp(next, minValue, maxValue);
+        }
+        if (next != *value) {
+            *value = next;
+            changed = true;
+        }
+    }
+    const float t = maxValue > minValue ? std::clamp(static_cast<float>(*value - minValue) /
+                                                        static_cast<float>(maxValue - minValue), 0.0f, 1.0f)
+                                        : 0.0f;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float cy = pos.y + Px(12.0f);
+    const float trackH = Px(8.0f);
+    const ImVec2 trackMin(pos.x, cy - trackH * 0.5f);
+    const ImVec2 trackMax(pos.x + width, cy + trackH * 0.5f);
+    const ImVec4 accent = Accent();
+    const float knobX = pos.x + inset + t * (width - inset * 2.0f);
+    if (hovered || active) {
+        dl->AddRectFilled(ImVec2(trackMin.x - Px(2.0f), trackMin.y - Px(2.0f)),
+                          ImVec2(trackMax.x + Px(2.0f), trackMax.y + Px(2.0f)), Col(accent, 0.10f), Px(6.0f));
+    }
+    dl->AddRectFilled(trackMin, trackMax, Col(ImVec4(0.035f, 0.043f, 0.055f, 0.90f)), Px(4.0f));
+    if (knobX > trackMin.x + Px(1.0f)) {
+        dl->AddRectFilled(trackMin, ImVec2(std::max(trackMin.x + Px(4.0f), knobX), trackMax.y), Col(accent, 0.92f),
+                          Px(4.0f));
+    }
+    dl->AddRect(trackMin, trackMax, Col(kBorder, 0.75f), Px(4.0f), 0, Px(1.0f));
+    const float knobR = Px(6.0f);
+    dl->AddCircleFilled(ImVec2(knobX, cy + Px(1.0f)), knobR + Px(1.0f), IM_COL32(0, 0, 0, 54), 20);
+    dl->AddCircleFilled(ImVec2(knobX, cy), knobR, IM_COL32(247, 250, 253, 255), 20);
+    dl->AddCircle(ImVec2(knobX, cy), knobR, Col(accent, 0.95f), 20, Px(1.6f));
+    ImGui::PopID();
+    return changed;
+}
+
+bool PillSliderFloat(const char* id, const ImVec2& pos, float width, float* value, float minValue, float maxValue) {
+    ImGui::PushID(id);
+    ImGui::SetCursorScreenPos(pos);
+    ImGui::InvisibleButton("##pill_slider_f", ImVec2(width, Px(24.0f)));
+    const bool active = ImGui::IsItemActive();
+    const bool hovered = ImGui::IsItemHovered();
+    if (hovered && !active) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    }
+    bool changed = false;
+    const float inset = Px(7.0f);
+    if (active) {
+        const float mx = ImGui::GetIO().MousePos.x;
+        const float t = std::clamp((mx - (pos.x + inset)) / std::max(1.0f, width - inset * 2.0f), 0.0f, 1.0f);
+        const float next = minValue + t * (maxValue - minValue);
+        if (std::fabs(next - *value) > 0.0005f) {
+            *value = next;
+            changed = true;
+        }
+    }
+    const float t = maxValue > minValue ? std::clamp((*value - minValue) / (maxValue - minValue), 0.0f, 1.0f) : 0.0f;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float cy = pos.y + Px(12.0f);
+    const float trackH = Px(8.0f);
+    const ImVec2 trackMin(pos.x, cy - trackH * 0.5f);
+    const ImVec2 trackMax(pos.x + width, cy + trackH * 0.5f);
+    const ImVec4 accent = Accent();
+    const float knobX = pos.x + inset + t * (width - inset * 2.0f);
+    if (hovered || active) {
+        dl->AddRectFilled(ImVec2(trackMin.x - Px(2.0f), trackMin.y - Px(2.0f)),
+                          ImVec2(trackMax.x + Px(2.0f), trackMax.y + Px(2.0f)), Col(accent, 0.10f), Px(6.0f));
+    }
+    dl->AddRectFilled(trackMin, trackMax, Col(ImVec4(0.035f, 0.043f, 0.055f, 0.90f)), Px(4.0f));
+    if (knobX > trackMin.x + Px(1.0f)) {
+        dl->AddRectFilled(trackMin, ImVec2(std::max(trackMin.x + Px(4.0f), knobX), trackMax.y), Col(accent, 0.92f),
+                          Px(4.0f));
+    }
+    dl->AddRect(trackMin, trackMax, Col(kBorder, 0.75f), Px(4.0f), 0, Px(1.0f));
+    const float knobR = Px(6.0f);
+    dl->AddCircleFilled(ImVec2(knobX, cy + Px(1.0f)), knobR + Px(1.0f), IM_COL32(0, 0, 0, 54), 20);
+    dl->AddCircleFilled(ImVec2(knobX, cy), knobR, IM_COL32(247, 250, 253, 255), 20);
+    dl->AddCircle(ImVec2(knobX, cy), knobR, Col(accent, 0.95f), 20, Px(1.6f));
+    ImGui::PopID();
+    return changed;
+}
+
+void DrawGearIcon(ImDrawList* dl, const ImVec2& center, float radius, ImU32 color) {
+    const float pi = 3.14159265358979323846f;
+    const float ring = std::max(Px(1.2f), radius * 0.26f);
+    dl->AddCircle(center, radius * 0.62f, color, 20, ring);
+    for (int i = 0; i < 8; ++i) {
+        const float angle = static_cast<float>(i) * (pi * 0.25f);
+        const float c = std::cos(angle);
+        const float s = std::sin(angle);
+        const ImVec2 a(center.x + c * radius * 0.74f, center.y + s * radius * 0.74f);
+        const ImVec2 b(center.x + c * radius * 1.12f, center.y + s * radius * 1.12f);
+        dl->AddLine(a, b, color, ring);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Module cards (box grid)
 // ---------------------------------------------------------------------------
@@ -1261,39 +1448,107 @@ struct CardGeometry {
     ImVec2 max;
     ImVec2 previewMin;
     ImVec2 previewMax;
+    ImVec2 settingsMin;
+    ImVec2 settingsMax;
+    bool settingsOpen = false;
 };
 
-CardGeometry DrawModuleCardShell(ImDrawList* dl, const ImVec2& minPos, const ImVec2& size, const char* title,
-                                 const char* subtitle) {
+CardGeometry DrawModuleCardShell(ImDrawList* dl, const ImVec2& minPos, const ImVec2& size, const char* key,
+                                 const char* title, const char* subtitle, float settingsPanelH = 0.0f) {
     const ImVec2 maxPos = Add(minPos, size);
-    const bool hovered = ImGui::IsMouseHoveringRect(minPos, maxPos);
-    const ImU32 bg = hovered ? Col(ImVec4(0.10f, 0.10f, 0.13f, 0.62f)) : Col(ImVec4(0.04f, 0.04f, 0.05f, 0.50f));
-    const ImU32 border = hovered ? Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)) : Col(kBorder, 0.84f);
+    const bool open = IsSettingsOpen(key);
 
-    dl->AddRectFilled(minPos, maxPos, bg, Px(12.0f));
-    dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)), ImVec2(maxPos.x - Px(1.0f), minPos.y + Px(30.0f)),
-                      IM_COL32(255, 255, 255, 6), Px(11.0f), ImDrawFlags_RoundCornersTop);
-    dl->AddRect(minPos, maxPos, border, Px(12.0f), 0, Px(1.0f));
+    // Gear button interaction runs first so the card state updates cleanly on
+    // the next frame with the newly computed inline height.
+    const float gearHit = Px(30.0f);
+    const ImVec2 gearCenter(maxPos.x - Px(27.0f), minPos.y + Px(25.0f));
+    ImGui::PushID(title);
+    ImGui::SetCursorScreenPos(ImVec2(gearCenter.x - gearHit * 0.5f, gearCenter.y - gearHit * 0.5f));
+    const bool gearClicked = ImGui::InvisibleButton("##settings_gear", ImVec2(gearHit, gearHit));
+    const bool gearHovered = ImGui::IsItemHovered();
+    const bool gearHeld = ImGui::IsItemActive();
+    ImGui::PopID();
+    if (gearHovered) {
+        ImGui::SetTooltip("Module settings");
+    }
+    if (gearClicked) {
+        ToggleSettingsCard(key);
+    }
+
+    const bool hovered = ImGui::IsMouseHoveringRect(minPos, maxPos);
+    const ImVec4 accent = Accent();
+    if (open) {
+        dl->AddRect(ImVec2(minPos.x - Px(3.0f), minPos.y - Px(3.0f)),
+                    ImVec2(maxPos.x + Px(3.0f), maxPos.y + Px(3.0f)), Col(accent, 0.13f), Px(21.0f), 0, Px(4.0f));
+    }
+    dl->AddRectFilled(Add(minPos, Px2(0.0f, 4.0f)), Add(maxPos, Px2(0.0f, 5.5f)), IM_COL32(0, 0, 0, 42), Px(18.0f));
+    const ImVec4 bg = open ? MixCol(kCard, accent, 0.055f)
+                           : (hovered ? ImVec4(0.085f, 0.100f, 0.122f, 0.88f) : kCard);
+    dl->AddRectFilled(minPos, maxPos, Col(bg), Px(18.0f));
+    dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)), ImVec2(maxPos.x - Px(1.0f), minPos.y + Px(34.0f)),
+                      IM_COL32(255, 255, 255, 7), Px(17.0f), ImDrawFlags_RoundCornersTop);
+    const ImU32 border = open ? Col(accent, 0.70f)
+                              : (hovered ? Col(accent, 0.36f) : Col(kBorder, 0.88f));
+    dl->AddRect(minPos, maxPos, border, Px(18.0f), 0, Px(open ? 1.5f : 1.0f));
 
     ImFont* body = BodyFont();
     ImFont* titleFont = TitleFont();
-    dl->AddText(titleFont, titleFont->FontSize, Add(minPos, Px2(14.0f, 9.0f)), Col(kSilver), title);
-    dl->AddText(body, Px(14.0f), Add(minPos, Px2(14.0f, 38.0f)), Col(ImVec4(0.95f, 0.96f, 0.98f, 0.52f)), subtitle);
+    dl->AddText(titleFont, titleFont->FontSize, Add(minPos, Px2(16.0f, 10.0f)), Col(kSilver), title);
+    dl->AddText(body, Px(13.5f), Add(minPos, Px2(16.0f, 38.0f)), Col(kMuted), subtitle);
 
     CardGeometry geo;
     geo.min = minPos;
     geo.max = maxPos;
-    geo.previewMin = Add(minPos, Px2(14.0f, 62.0f));
-    geo.previewMax = ImVec2(maxPos.x - Px(14.0f), minPos.y + Px(108.0f));
-    dl->AddRectFilled(geo.previewMin, geo.previewMax, Col(ImVec4(0.02f, 0.02f, 0.03f, 0.54f)), Px(8.0f));
-    dl->AddRect(geo.previewMin, geo.previewMax, Col(kBorder, 0.55f), Px(8.0f), 0, Px(1.0f));
+    geo.settingsOpen = open;
+    geo.previewMin = Add(minPos, Px2(14.0f, kCardPreviewTop));
+    geo.previewMax = ImVec2(maxPos.x - Px(14.0f), minPos.y + Px(kCardPreviewBottom));
+    dl->AddRectFilled(geo.previewMin, geo.previewMax, Col(kCardInner, 0.92f), Px(12.0f));
+    dl->AddRect(geo.previewMin, geo.previewMax, Col(kBorder, 0.62f), Px(12.0f), 0, Px(1.0f));
+
+    if (open && settingsPanelH > 0.0f) {
+        geo.settingsMin = Add(minPos, Px2(14.0f, kCardSettingsTop));
+        geo.settingsMax = ImVec2(maxPos.x - Px(14.0f), geo.settingsMin.y + Px(settingsPanelH));
+        dl->AddRectFilled(geo.settingsMin, geo.settingsMax, Col(kCardInner, 0.88f), Px(14.0f));
+        dl->AddRect(geo.settingsMin, geo.settingsMax, Col(accent, 0.22f), Px(14.0f), 0, Px(1.0f));
+    }
+
+    // Circular settings gear in the card's top-right corner.
+    const float gearR = Px(12.0f);
+    if (open) {
+        dl->AddCircleFilled(gearCenter, gearR + Px(3.0f), Col(accent, 0.14f), 28);
+    }
+    const ImVec4 gearBg = open ? accent
+                               : ((gearHovered || gearHeld) ? ImVec4(0.15f, 0.18f, 0.23f, 0.96f)
+                                                            : ImVec4(0.035f, 0.043f, 0.056f, 0.86f));
+    dl->AddCircleFilled(gearCenter, gearR, Col(gearBg), 28);
+    dl->AddCircle(gearCenter, gearR,
+                  open ? Col(AccentHover(), 0.86f)
+                       : ((gearHovered || gearHeld) ? Col(accent, 0.76f) : Col(kBorder, 0.90f)),
+                  28, Px(1.0f));
+    DrawGearIcon(dl, gearCenter, Px(6.2f),
+                 open ? Col(OnAccent())
+                      : Col((gearHovered || gearHeld) ? kSilver : ImVec4(0.86f, 0.90f, 0.96f, 0.80f)));
     return geo;
+}
+
+void DrawInfoSettingsContent(const CardGeometry& geo, const char* body) {
+    if (!geo.settingsOpen || body == nullptr) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* font = LabelFont();
+    const float x = geo.settingsMin.x + Px(12.0f);
+    float y = geo.settingsMin.y + Px(11.0f);
+    dl->AddText(font, Px(11.0f), ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
+    y += Px(16.0f);
+    const float wrapWidth = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
+    dl->AddText(font, Px(12.5f), ImVec2(x, y), Col(kMuted), body, nullptr, wrapWidth);
 }
 
 void DrawCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, const char* id, bool* value, float* animation,
                        const char* status, const ImVec4& statusColor) {
-    const float switchH = Px(28.0f);
-    const ImVec2 switchPos(cardMin.x + Px(14.0f), cardMin.y + cardSize.y - Px(14.0f) - switchH);
+    const float switchH = Px(kCardSwitchHeight);
+    const ImVec2 switchPos(cardMin.x + Px(14.0f), cardMin.y + cardSize.y - Px(kCardBottomPad) - switchH);
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImFont* body = BodyFont();
@@ -1310,8 +1565,8 @@ void DrawCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, const char
 
 void DrawModuleCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, const char* id, mc::Module* module,
                              float* animation, const char* status, const ImVec4& statusColor) {
-    const float switchH = Px(28.0f);
-    const ImVec2 switchPos(cardMin.x + Px(14.0f), cardMin.y + cardSize.y - Px(14.0f) - switchH);
+    const float switchH = Px(kCardSwitchHeight);
+    const ImVec2 switchPos(cardMin.x + Px(14.0f), cardMin.y + cardSize.y - Px(kCardBottomPad) - switchH);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImFont* body = BodyFont();
     const float statusFont = Px(13.0f);
@@ -1326,6 +1581,20 @@ void DrawModuleCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, cons
     if (clicked && module != nullptr) {
         module->Toggle();
     }
+}
+
+void DrawCardBottomNote(const ImVec2& cardMin, const ImVec2& cardSize, const char* left, const char* right) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* body = BodyFont();
+    const float fontSize = Px(13.0f);
+    const float rowH = Px(kCardSwitchHeight);
+    const float y = cardMin.y + cardSize.y - Px(kCardBottomPad) - rowH;
+    const ImVec2 leftSize = body->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, left);
+    const ImVec2 rightSize = body->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, right);
+    dl->AddText(body, fontSize, ImVec2(cardMin.x + Px(14.0f), y + (rowH - leftSize.y) * 0.5f), Col(kMuted), left);
+    dl->AddText(body, fontSize,
+                ImVec2(cardMin.x + cardSize.x - Px(14.0f) - rightSize.x, y + (rowH - rightSize.y) * 0.5f),
+                Col(Accent(), 0.95f), right);
 }
 
 void DrawCenteredText(ImDrawList* dl, ImFont* font, float fontSize, const ImVec2& previewMin,
@@ -1346,10 +1615,134 @@ void DrawEyebrowAndHeading(const ImVec2& origin, const char* eyebrow, const char
     ImFont* body = BodyFont();
     ImFont* title = TitleFont();
 
-    dl->AddText(body, body->FontSize, origin, Col(ImVec4(0.95f, 0.96f, 0.98f, 0.48f)), eyebrow);
-    dl->AddText(title, title->FontSize, ImVec2(origin.x, origin.y + Px(30.0f)), Col(kSilver), heading);
-    dl->AddText(body, body->FontSize, ImVec2(origin.x, origin.y + Px(60.0f)),
-                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.56f)), subtitle);
+    dl->AddText(body, Px(12.0f), origin, Col(Accent(), 0.90f), eyebrow);
+    dl->AddText(title, title->FontSize, ImVec2(origin.x, origin.y + Px(24.0f)), Col(kSilver), heading);
+    dl->AddText(body, Px(14.0f), ImVec2(origin.x, origin.y + Px(55.0f)), Col(kMuted), subtitle);
+}
+
+void DrawSettingLabel(ImDrawList* dl, const ImVec2& pos, float width, const char* label, const char* value = nullptr) {
+    ImFont* font = LabelFont();
+    const float fs = Px(11.5f);
+    dl->AddText(font, fs, pos, Col(kMuted), label);
+    if (value != nullptr) {
+        const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, value);
+        dl->AddText(font, fs, ImVec2(pos.x + width - ts.x, pos.y), Col(Accent(), 0.96f), value);
+    }
+}
+
+void DrawArmourHudSettings(const CardGeometry& geo, ArmourHudOptions& o) {
+    if (!geo.settingsOpen) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float sx = geo.settingsMin.x + Px(12.0f);
+    const float width = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
+    const float top = geo.settingsMin.y;
+    auto py = [&](float logical) { return top + Px(logical); };
+    float y = 12.0f;
+
+    dl->AddText(LabelFont(), Px(11.0f), ImVec2(sx, py(y)), Col(Accent(), 0.94f), "ARMOUR HUD STYLE");
+    y += 22.0f;
+
+    auto label = [&](const char* text, const char* value = nullptr) {
+        DrawSettingLabel(dl, ImVec2(sx, py(y)), width, text, value);
+        y += 17.0f;
+    };
+
+    auto chipGrid = [&](const char* id, const char* const* labels, const int* values, int count, int selectedValue,
+                        int cols, int* outValue) -> bool {
+        const int rows = (count + cols - 1) / cols;
+        const float gap = Px(4.0f);
+        const float chipH = Px(26.0f);
+        const float chipW = (width - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
+        bool changed = false;
+        for (int i = 0; i < count; ++i) {
+            const int row = i / cols;
+            const int col = i % cols;
+            ImGui::SetCursorScreenPos(
+                ImVec2(sx + static_cast<float>(col) * (chipW + gap), py(y) + static_cast<float>(row) * (chipH + gap)));
+            if (OptionChip(id, labels[i], selectedValue == values[i], ImVec2(chipW, chipH))) {
+                if (outValue != nullptr) {
+                    *outValue = values[i];
+                }
+                changed = true;
+            }
+        }
+        y += static_cast<float>(rows) * 26.0f + static_cast<float>(rows - 1) * 4.0f + 9.0f;
+        return changed;
+    };
+
+    // Position
+    label("Position");
+    const char* posLabels[4] = { "Hotbar", "Hotbar+Sides", "Sides", "Custom" };
+    const int posValues[4] = { 0, 1, 2, 3 };
+    if (chipGrid("##armor_position", posLabels, posValues, 4, o.position, 2, &o.position)) {
+        g_ArmourPositionUserMoved = false;
+    }
+
+    // Layout
+    label("Layout");
+    const char* layoutLabels[4] = { "Horiz", "Vert", "Horiz BG", "Vert BG" };
+    const int layoutValues[4] = { 3, 1, 2, 0 };
+    chipGrid("##armor_layout", layoutLabels, layoutValues, 4, o.layout, 2, &o.layout);
+
+    // Durability readout
+    label("Durability");
+    const char* durLabels[5] = { "Percent", "Bar", "Left", "Right", "Off" };
+    const int durValues[5] = { 0, 1, 2, 3, 4 };
+    chipGrid("##armor_durability", durLabels, durValues, 5, o.durability, 3, &o.durability);
+
+    // Number color
+    label("Numbers");
+    const char* numLabels[2] = { "Colored", "White" };
+    const int numValues[2] = { 1, 0 };
+    int numChoice = o.numberColored ? 1 : 0;
+    if (chipGrid("##armor_numbers", numLabels, numValues, 2, numChoice, 2, &numChoice)) {
+        o.numberColored = numChoice != 0;
+    }
+
+    // Warning style
+    label("Warning");
+    const char* warnLabels[4] = { "Icon", "Card", "Both", "Off" };
+    const int warnValues[4] = { 0, 1, 2, 3 };
+    chipGrid("##armor_warning", warnLabels, warnValues, 4, o.warning, 4, &o.warning);
+
+    // Display toggles
+    label("Display");
+    {
+        const float gap = Px(4.0f);
+        const float chipH = Px(26.0f);
+        const float chipW = (width - gap * 2.0f) / 3.0f;
+        const char* labs[3] = { "Empty", "Offhand", "Animate" };
+        bool* vals[3] = { &o.showEmpty, &o.showOffhand, &o.animations };
+        for (int i = 0; i < 3; ++i) {
+            ImGui::SetCursorScreenPos(ImVec2(sx + static_cast<float>(i) * (chipW + gap), py(y)));
+            if (OptionChip("##armor_display", labs[i], *vals[i], ImVec2(chipW, chipH))) {
+                *vals[i] = !*vals[i];
+            }
+        }
+        y += 26.0f + 9.0f;
+    }
+
+    // Sliders
+    {
+        char val[32] = {};
+        std::snprintf(val, sizeof(val), "%d%%", o.scalePct);
+        label("Scale", val);
+        PillSliderInt("##armor_scale", ImVec2(sx, py(y)), width, &o.scalePct, 40, 200, 5);
+        y += 24.0f + 6.0f;
+
+        std::snprintf(val, sizeof(val), "%d px", o.offsetX);
+        label("Position X", val);
+        PillSliderInt("##armor_offset_x", ImVec2(sx, py(y)), width, &o.offsetX, -400, 400, 1);
+        y += 24.0f + 6.0f;
+
+        std::snprintf(val, sizeof(val), "%d px", o.offsetY);
+        label("Position Y", val);
+        PillSliderInt("##armor_offset_y", ImVec2(sx, py(y)), width, &o.offsetY, -150, 150, 1);
+        y += 24.0f;
+    }
+    (void)y;
 }
 
 void DrawPerformanceTab() {
@@ -1361,47 +1754,54 @@ void DrawPerformanceTab() {
     const float y = origin.y;
 
     DrawEyebrowAndHeading(origin, "PERFORMANCE  /  INPUT VALIDATION", "Test Controls",
-                          "Toggle the switch and drag the slider to confirm the ClickGUI receives input.");
+                          "Toggle the switch and open the gear settings to confirm the ClickGUI receives input.");
 
     const float gap = Px(12.0f);
     const float cardW = (width - gap) * 0.5f;
-    const float cardH = Px(168.0f);
-    const float cardsY = y + Px(96.0f);
+    const float cardsY = y + Px(92.0f);
 
     // ---- Test Toggle card ---------------------------------------------------
+    const char* testKey = "test_toggle";
     const ImVec2 toggleMin(x, cardsY);
-    const ImVec2 toggleSize(cardW, cardH);
-    CardGeometry toggleGeo =
-        DrawModuleCardShell(dl, toggleMin, toggleSize, "Test Toggle", "Confirm clicks register.");
+    const ImVec2 toggleSize(cardW, CardHeightForSettings(testKey, kInfoPanelH));
+    CardGeometry toggleGeo = DrawModuleCardShell(dl, toggleMin, toggleSize, testKey, "Test Toggle",
+                                                 "Confirm clicks register.", kInfoPanelH);
+    if (toggleGeo.settingsOpen) {
+        DrawInfoSettingsContent(toggleGeo, "Input validation toggle. No extra settings.");
+    }
     const char* toggleState = g_TestToggle ? "Active" : "Disabled";
     DrawCenteredText(dl, title, title->FontSize, toggleGeo.previewMin, toggleGeo.previewMax,
-                     g_TestToggle ? Col(kCrimson) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.42f)), toggleState);
+                     g_TestToggle ? Col(Accent()) : Col(kMuted), toggleState);
     DrawCardToggleRow(toggleMin, toggleSize, "##test_toggle", &g_TestToggle, &g_ToggleAnim, toggleState,
-                      g_TestToggle ? kCrimson : ImVec4(0.95f, 0.96f, 0.98f, 0.42f));
+                      g_TestToggle ? Accent() : kMuted);
 
     // ---- Glass Opacity card -------------------------------------------------
+    const char* glassKey = "glass_opacity";
     const ImVec2 opacityMin(x + cardW + gap, cardsY);
-    const ImVec2 opacitySize(cardW, cardH);
-    CardGeometry opacityGeo =
-        DrawModuleCardShell(dl, opacityMin, opacitySize, "Glass Opacity", "Smoked-glass tint in real time.");
+    const ImVec2 opacitySize(cardW, CardHeightForSettings(glassKey, kGlassPanelH));
+    CardGeometry opacityGeo = DrawModuleCardShell(dl, opacityMin, opacitySize, glassKey, "Glass Opacity",
+                                                  "Smoked-glass tint in real time.", kGlassPanelH);
 
     char percent[16] = {};
     std::snprintf(percent, sizeof(percent), "%d%%", static_cast<int>(g_GlassOpacity * 100.0f + 0.5f));
     DrawCenteredText(dl, title, title->FontSize, opacityGeo.previewMin, opacityGeo.previewMax, Col(kSilver), percent);
+    if (opacityGeo.settingsOpen) {
+        const float sx = opacityGeo.settingsMin.x + Px(12.0f);
+        const float sw = opacityGeo.settingsMax.x - opacityGeo.settingsMin.x - Px(24.0f);
+        ImFont* font = LabelFont();
+        const float fs = Px(11.5f);
+        dl->AddText(font, fs, ImVec2(sx, opacityGeo.settingsMin.y + Px(12.0f)), Col(kMuted), "Glass opacity");
+        const ImVec2 vs = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, percent);
+        dl->AddText(font, fs,
+                    ImVec2(sx + sw - vs.x, opacityGeo.settingsMin.y + Px(12.0f)), Col(Accent(), 0.96f), percent);
+        PillSliderFloat("##glass_opacity_slider", ImVec2(sx, opacityGeo.settingsMin.y + Px(34.0f)), sw,
+                        &g_GlassOpacity, 0.25f, 0.80f);
+    }
+    DrawCardBottomNote(opacityMin, opacitySize, "Smoked Obsidian", "Gear to adjust");
 
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.04f, 0.04f, 0.05f, 0.62f));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.10f, 0.10f, 0.13f, 0.70f));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.13f, 0.13f, 0.16f, 0.78f));
-    ImGui::PushStyleColor(ImGuiCol_SliderGrab, kCrimson);
-    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(1.00f, 0.40f, 0.40f, 1.00f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, Px(8.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, Px2(10.0f, 6.0f));
-    const float sliderH = ImGui::GetFrameHeight();
-    ImGui::SetCursorScreenPos(ImVec2(opacityMin.x + Px(14.0f), opacityMin.y + cardH - Px(14.0f) - sliderH));
-    ImGui::SetNextItemWidth(cardW - Px(28.0f));
-    ImGui::SliderFloat("##glass_opacity", &g_GlassOpacity, 0.25f, 0.80f, "%.2f");
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(5);
+    const float bottom = std::max(toggleMin.y + toggleSize.y, opacityMin.y + opacitySize.y);
+    ImGui::SetCursorScreenPos(ImVec2(x, bottom + Px(10.0f)));
+    ImGui::Dummy(ImVec2(width, Px(2.0f)));
 }
 
 void DrawHudTab() {
@@ -1415,194 +1815,123 @@ void DrawHudTab() {
     const bool inWorld = input::IsInWorld();
 
     DrawEyebrowAndHeading(origin, "HUD  /  ON-SCREEN DISPLAY", "HUD Modules",
-                          "Only active in a world or server. Scroll for Armour HUD style settings.");
+                          "Only active in a world or server. Use the gear on any card for its settings.");
 
     const float gap = Px(12.0f);
     const float cardW = (width - gap) * 0.5f;
-    const float cardH = Px(168.0f);
     const float rowGap = Px(12.0f);
-    const float cardsY = y + Px(96.0f);
-    const float secondRowY = cardsY + cardH + rowGap;
-    const float thirdRowY = secondRowY + cardH + rowGap;
+    const float cardsY = y + Px(92.0f);
     const ImVec4 worldOnlyColor(0.96f, 0.72f, 0.38f, 0.92f);
-    const ImVec4 disabledColor(0.95f, 0.96f, 0.98f, 0.42f);
+    const ImVec4 disabledColor(0.84f, 0.88f, 0.94f, 0.42f);
 
+    // ---- Row 1: Keystrokes / CPS -------------------------------------------
+    const char* keysKey = "keystrokes";
+    const ImVec2 keysMin(x, cardsY);
+    const ImVec2 keysSize(cardW, CardHeightForSettings(keysKey, kInfoPanelH));
+    CardGeometry keysGeo = DrawModuleCardShell(dl, keysMin, keysSize, keysKey, "Keystrokes", "WASD / Shift / Space",
+                                               kInfoPanelH);
+    if (keysGeo.settingsOpen) {
+        DrawInfoSettingsContent(keysGeo, "Live WASD, Shift and Space display. No extra settings.");
+    }
+    DrawKeystrokesPreview(dl, keysGeo.previewMin, keysGeo.previewMax);
     {
-        const ImVec2 cardMin(x, cardsY);
-        const ImVec2 cardSize(cardW, cardH);
-        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "Keystrokes", "WASD / Shift / Space");
-        DrawKeystrokesPreview(dl, geo.previewMin, geo.previewMax);
         const char* status = !g_KeystrokesEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
-        const ImVec4 statusColor = !g_KeystrokesEnabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
-        DrawCardToggleRow(cardMin, cardSize, "##keystrokes_toggle", &g_KeystrokesEnabled, &g_KeystrokesAnim,
-                          status, statusColor);
+        const ImVec4 statusColor = !g_KeystrokesEnabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
+        DrawCardToggleRow(keysMin, keysSize, "##keystrokes_toggle", &g_KeystrokesEnabled, &g_KeystrokesAnim, status,
+                          statusColor);
+    }
+
+    const char* cpsKey = "cps";
+    const ImVec2 cpsMin(x + cardW + gap, cardsY);
+    const ImVec2 cpsSize(cardW, CardHeightForSettings(cpsKey, kInfoPanelH));
+    CardGeometry cpsGeo =
+        DrawModuleCardShell(dl, cpsMin, cpsSize, cpsKey, "CPS", "Clicks per second", kInfoPanelH);
+    if (cpsGeo.settingsOpen) {
+        DrawInfoSettingsContent(cpsGeo, "Left and right clicks per second. No extra settings.");
     }
     {
-        const ImVec2 cardMin(x + cardW + gap, cardsY);
-        const ImVec2 cardSize(cardW, cardH);
-        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "CPS", "Clicks per second");
         char cpsText[48] = {};
         std::snprintf(cpsText, sizeof(cpsText), "L %d   R %d", g_CpsLeft, g_CpsRight);
-        DrawCenteredText(dl, valueFont, previewValueFont, geo.previewMin, geo.previewMax,
-                         g_CpsTotal > 0 ? Col(kCrimson) : Col(kSilver), cpsText);
+        DrawCenteredText(dl, valueFont, previewValueFont, cpsGeo.previewMin, cpsGeo.previewMax,
+                         g_CpsTotal > 0 ? Col(Accent()) : Col(kSilver), cpsText);
         const char* status = !g_CpsEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
-        const ImVec4 statusColor = !g_CpsEnabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
-        DrawCardToggleRow(cardMin, cardSize, "##cps_toggle", &g_CpsEnabled, &g_CpsAnim, status, statusColor);
+        const ImVec4 statusColor = !g_CpsEnabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
+        DrawCardToggleRow(cpsMin, cpsSize, "##cps_toggle", &g_CpsEnabled, &g_CpsAnim, status, statusColor);
+    }
+    const float row1Bottom = std::max(keysMin.y + keysSize.y, cpsMin.y + cpsSize.y);
+    const float row2Y = row1Bottom + rowGap;
+
+    // ---- Row 2: FPS / Armour HUD -------------------------------------------
+    const char* fpsKey = "fps";
+    const ImVec2 fpsMin(x, row2Y);
+    const ImVec2 fpsSize(cardW, CardHeightForSettings(fpsKey, kInfoPanelH));
+    CardGeometry fpsGeo =
+        DrawModuleCardShell(dl, fpsMin, fpsSize, fpsKey, "FPS", "Frames per second", kInfoPanelH);
+    if (fpsGeo.settingsOpen) {
+        DrawInfoSettingsContent(fpsGeo, "Live overlay framerate. No extra settings.");
     }
     {
-        const ImVec2 cardMin(x, secondRowY);
-        const ImVec2 cardSize(cardW, cardH);
-        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "FPS", "Frames per second");
         char fpsText[32] = {};
         std::snprintf(fpsText, sizeof(fpsText), "%d FPS", g_DisplayFps);
-        DrawCenteredText(dl, valueFont, previewValueFont, geo.previewMin, geo.previewMax, Col(kSilver), fpsText);
+        DrawCenteredText(dl, valueFont, previewValueFont, fpsGeo.previewMin, fpsGeo.previewMax, Col(kSilver), fpsText);
         const char* status = !g_FpsEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
-        const ImVec4 statusColor = !g_FpsEnabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
-        DrawCardToggleRow(cardMin, cardSize, "##fps_toggle", &g_FpsEnabled, &g_FpsAnim, status, statusColor);
+        const ImVec4 statusColor = !g_FpsEnabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
+        DrawCardToggleRow(fpsMin, fpsSize, "##fps_toggle", &g_FpsEnabled, &g_FpsAnim, status, statusColor);
     }
+
+    const char* armourKey = "armour_hud";
+    const ImVec2 armourMin(x + cardW + gap, row2Y);
+    const ImVec2 armourSize(cardW, CardHeightForSettings(armourKey, kArmourPanelH));
+    CardGeometry armourGeo = DrawModuleCardShell(dl, armourMin, armourSize, armourKey, "Armour HUD",
+                                                 "Live durability / enchant state", kArmourPanelH);
+    if (armourGeo.settingsOpen) {
+        DrawArmourHudSettings(armourGeo, g_ArmourOptions);
+    }
+    DrawArmourPreview(dl, armourGeo.previewMin, armourGeo.previewMax);
     {
-        const ImVec2 cardMin(x + cardW + gap, secondRowY);
-        const ImVec2 cardSize(cardW, cardH);
-        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "Armour HUD", "Live durability / enchant state");
-        DrawArmourPreview(dl, geo.previewMin, geo.previewMax);
         const char* status = !g_ArmourEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
-        const ImVec4 statusColor = !g_ArmourEnabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
-        DrawCardToggleRow(cardMin, cardSize, "##armour_toggle", &g_ArmourEnabled, &g_ArmourAnim, status, statusColor);
+        const ImVec4 statusColor = !g_ArmourEnabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
+        DrawCardToggleRow(armourMin, armourSize, "##armour_toggle", &g_ArmourEnabled, &g_ArmourAnim, status, statusColor);
+    }
+    const float row2Bottom = std::max(fpsMin.y + fpsSize.y, armourMin.y + armourSize.y);
+    const float row3Y = row2Bottom + rowGap;
+
+    // ---- Row 3: Ping & Coordinates -----------------------------------------
+    const char* pingKey = "ping_coords";
+    const ImVec2 pingMin(x, row3Y);
+    const ImVec2 pingSize(cardW, CardHeightForSettings(pingKey, kInfoPanelH));
+    CardGeometry pingGeo = DrawModuleCardShell(dl, pingMin, pingSize, pingKey, "Ping & Coordinates",
+                                               "Draggable XYZ and RakNet ping widgets", kInfoPanelH);
+    if (pingGeo.settingsOpen) {
+        DrawInfoSettingsContent(pingGeo, "Drag the HUD widgets in-world. No extra settings.");
     }
     {
-        const ImVec2 cardMin(x, thirdRowY);
-        const ImVec2 cardSize(cardW, cardH);
-        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "Ping & Coordinates",
-                                               "Draggable XYZ and RakNet ping widgets");
         mc::CoordinatesSample sample = mc::GetCoordinatesSample();
         char coordText[64] = {};
         char pingText[32] = {};
-        if (sample.valid) std::snprintf(coordText, sizeof(coordText), "X %.0f  Y %.0f  Z %.0f", sample.x, sample.y, sample.z);
-        else std::snprintf(coordText, sizeof(coordText), "X --  Y --  Z --");
+        if (sample.valid) {
+            std::snprintf(coordText, sizeof(coordText), "X %.0f  Y %.0f  Z %.0f", sample.x, sample.y, sample.z);
+        } else {
+            std::snprintf(coordText, sizeof(coordText), "X --  Y --  Z --");
+        }
         if (sample.pingMs >= 0) std::snprintf(pingText, sizeof(pingText), "%d ms", sample.pingMs);
         else std::snprintf(pingText, sizeof(pingText), "-- ms");
-        DrawCenteredText(dl, CoordFont(), CoordFont()->FontSize, geo.previewMin, geo.previewMax, Col(kSilver), coordText);
-        const ImVec2 pingSize = LabelFont()->CalcTextSizeA(LabelFont()->FontSize, FLT_MAX, 0.0f, pingText);
+        DrawCenteredText(dl, CoordFont(), CoordFont()->FontSize, pingGeo.previewMin, pingGeo.previewMax, Col(kSilver),
+                         coordText);
+        const ImVec2 pingSizeText = LabelFont()->CalcTextSizeA(LabelFont()->FontSize, FLT_MAX, 0.0f, pingText);
         dl->AddText(LabelFont(), LabelFont()->FontSize,
-                    ImVec2(geo.previewMax.x - Px(10.0f) - pingSize.x, geo.previewMax.y - Px(18.0f)),
-                    sample.pingMs >= 0 ? Col(ImVec4(0.75f, 0.90f, 0.98f, 1.0f))
-                                       : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.38f)), pingText);
+                    ImVec2(pingGeo.previewMax.x - Px(10.0f) - pingSizeText.x, pingGeo.previewMax.y - Px(22.0f)),
+                    sample.pingMs >= 0 ? Col(Accent(), 0.95f) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.38f)), pingText);
         mc::Module* module = mc::ModuleManager::Get().Find("Ping & Coordinates");
         const bool enabled = module != nullptr && module->IsEnabled();
         const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
-        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
-        DrawModuleCardToggleRow(cardMin, cardSize, "##ping_coords_module", module, &g_PingCoordsAnim, status,
+        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
+        DrawModuleCardToggleRow(pingMin, pingSize, "##ping_coords_module", module, &g_PingCoordsAnim, status,
                                 statusColor);
     }
-    {
-        ArmourHudOptions& o = g_ArmourOptions;
-        const float panelY = thirdRowY + cardH + rowGap;
-        const float panelH = Px(340.0f);
-        const ImVec2 p(x, panelY);
-        const ImVec2 q(x + width, panelY + panelH);
-        dl->AddRectFilled(p, q, Col(ImVec4(0.04f, 0.04f, 0.05f, 0.52f)), Px(11.0f));
-        dl->AddRect(p, q, Col(kBorder, 0.84f), Px(11.0f), 0, Px(1.0f));
-        dl->AddText(TitleFont(), TitleFont()->FontSize, Add(p, Px2(14.0f, 10.0f)), Col(kSilver),
-                    "Armour HUD Style");
-        dl->AddText(SmallFont(), SmallFont()->FontSize, Add(p, Px2(14.0f, 38.0f)),
-                    Col(ImVec4(0.95f, 0.96f, 0.98f, 0.55f)),
-                    "Choose layout, durability readout, warnings, animation, scale and position.");
-
-        const float labelX = p.x + Px(14.0f);
-        const float controlsX = p.x + Px(112.0f);
-        const float positionRow = panelY + Px(66.0f);
-        const float rowGapY = Px(36.0f);
-        const float row0 = positionRow + rowGapY;
-        const float chipH = Px(28.0f);
-        const float chipGap = Px(4.0f);
-        ImFont* lab = LabelFont();
-        const ImU32 labCol = Col(ImVec4(0.95f, 0.96f, 0.98f, 0.72f));
-        auto drawLabel = [&](const char* text, float yrow) {
-            dl->AddText(lab, lab->FontSize, ImVec2(labelX, yrow + Px(6.0f)), labCol, text);
-        };
-
-        drawLabel("Position", positionRow);
-        const char* positions[4] = { "Hotbar", "Hotbar+Sides", "Sides", "Custom" };
-        const float positionW = Px(104.0f);
-        for (int i = 0; i < 4; ++i) {
-            ImGui::SetCursorScreenPos(ImVec2(controlsX + i * (positionW + chipGap), positionRow));
-            if (OptionChip("##armor_position", positions[i], o.position == i, ImVec2(positionW, chipH))) {
-                o.position = i;
-                g_ArmourPositionUserMoved = false;
-            }
-        }
-
-        drawLabel("Layout", row0);
-        const char* layouts[4] = { "Vert BG", "Vert", "Horiz BG", "Horiz" };
-        const float layoutW = Px(98.0f);
-        for (int i = 0; i < 4; ++i) {
-            ImGui::SetCursorScreenPos(ImVec2(controlsX + i * (layoutW + chipGap), row0));
-            if (OptionChip("##armor_layout", layouts[i], o.layout == i, ImVec2(layoutW, chipH))) o.layout = i;
-        }
-
-        const float row1 = row0 + rowGapY;
-        drawLabel("Durability", row1);
-        const char* durModes[5] = { "Percent", "Bar", "Left", "Right", "Off" };
-        const float durW = Px(72.0f);
-        for (int i = 0; i < 5; ++i) {
-            ImGui::SetCursorScreenPos(ImVec2(controlsX + i * (durW + chipGap), row1));
-            if (OptionChip("##armor_durability", durModes[i], o.durability == i, ImVec2(durW, chipH))) o.durability = i;
-        }
-
-        const float row2 = row1 + rowGapY;
-        drawLabel("Numbers", row2);
-        ImGui::SetCursorScreenPos(ImVec2(controlsX, row2));
-        if (OptionChip("##number_colored", "Colored", o.numberColored, ImVec2(Px(82.0f), chipH))) o.numberColored = true;
-        ImGui::SetCursorScreenPos(ImVec2(controlsX + Px(86.0f), row2));
-        if (OptionChip("##number_white", "White", !o.numberColored, ImVec2(Px(82.0f), chipH))) o.numberColored = false;
-        const float warnX = p.x + Px(362.0f);
-        dl->AddText(lab, lab->FontSize, ImVec2(warnX - Px(76.0f), row2 + Px(6.0f)), labCol, "Warning");
-        const char* warns[4] = { "Icon", "Card", "Both", "Off" };
-        for (int i = 0; i < 4; ++i) {
-            ImGui::SetCursorScreenPos(ImVec2(warnX + i * Px(52.0f), row2));
-            if (OptionChip("##armor_warning", warns[i], o.warning == i, ImVec2(Px(49.0f), chipH))) o.warning = i;
-        }
-
-        const float row3 = row2 + rowGapY;
-        drawLabel("Display", row3);
-        const float toggleW = Px(132.0f);
-        ImGui::SetCursorScreenPos(ImVec2(controlsX, row3));
-        ToggleOptionChip("##show_empty", "Empty", &o.showEmpty, ImVec2(toggleW, chipH));
-        ImGui::SetCursorScreenPos(ImVec2(controlsX + toggleW + chipGap, row3));
-        ToggleOptionChip("##show_offhand", "Offhand", &o.showOffhand, ImVec2(toggleW, chipH));
-        ImGui::SetCursorScreenPos(ImVec2(controlsX + (toggleW + chipGap) * 2.0f, row3));
-        ToggleOptionChip("##armor_animations", "Animations", &o.animations, ImVec2(toggleW, chipH));
-
-        const float sliderLabelY = row3 + Px(39.0f);
-        const float sliderY = sliderLabelY + Px(20.0f);
-        const float sliderGap = Px(10.0f);
-        const float sliderW = (width - (controlsX - x) - Px(14.0f) - sliderGap * 2.0f) / 3.0f;
-        const char* sliderLabels[3] = { "Scale (40-200%)", "Position X", "Position Y" };
-        for (int i = 0; i < 3; ++i) {
-            const float sx = controlsX + i * (sliderW + sliderGap);
-            dl->AddText(SmallFont(), SmallFont()->FontSize, ImVec2(sx, sliderLabelY),
-                        Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), sliderLabels[i]);
-        }
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.04f, 0.04f, 0.05f, 0.68f));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.12f, 0.12f, 0.15f, 0.76f));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.16f, 0.16f, 0.20f, 0.82f));
-        ImGui::PushStyleColor(ImGuiCol_SliderGrab, kCrimson);
-        ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(1.0f, 0.4f, 0.4f, 1.0f));
-        ImGui::SetCursorScreenPos(ImVec2(controlsX, sliderY));
-        ImGui::SetNextItemWidth(sliderW);
-        ImGui::SliderInt("##armor_scale", &o.scalePct, 40, 200, "%d%%", ImGuiSliderFlags_AlwaysClamp);
-        o.scalePct = std::clamp(((o.scalePct + 2) / 5) * 5, 40, 200);
-        ImGui::SetCursorScreenPos(ImVec2(controlsX + sliderW + sliderGap, sliderY));
-        ImGui::SetNextItemWidth(sliderW);
-        ImGui::SliderInt("##armor_offset_x", &o.offsetX, -400, 400, "%d px", ImGuiSliderFlags_AlwaysClamp);
-        ImGui::SetCursorScreenPos(ImVec2(controlsX + 2.0f * (sliderW + sliderGap), sliderY));
-        ImGui::SetNextItemWidth(sliderW);
-        ImGui::SliderInt("##armor_offset_y", &o.offsetY, -150, 150, "%d px", ImGuiSliderFlags_AlwaysClamp);
-        ImGui::PopStyleColor(5);
-
-        ImGui::SetCursorScreenPos(ImVec2(x, panelY + panelH + Px(10.0f)));
-        ImGui::Dummy(ImVec2(width, Px(2.0f)));
-    }
+    const float bottom = pingMin.y + pingSize.y;
+    ImGui::SetCursorScreenPos(ImVec2(x, bottom + Px(10.0f)));
+    ImGui::Dummy(ImVec2(width, Px(2.0f)));
 }
 
 void DrawPvPTab() {
@@ -1619,27 +1948,32 @@ void DrawPvPTab() {
 
     const float gap = Px(12.0f);
     const float cardW = (width - gap) * 0.5f;
-    const float cardH = Px(168.0f);
-    const float cardsY = y + Px(96.0f);
+    const float cardsY = y + Px(92.0f);
     const ImVec4 worldOnlyColor(0.96f, 0.72f, 0.38f, 0.92f);
-    const ImVec4 disabledColor(0.95f, 0.96f, 0.98f, 0.42f);
+    const ImVec4 disabledColor(0.84f, 0.88f, 0.94f, 0.42f);
 
     mc::Module* sprint = mc::ModuleManager::Get().Find("Toggle Sprint");
+    const char* sprintKey = "toggle_sprint";
     {
         const ImVec2 cardMin(x, cardsY);
-        const ImVec2 cardSize(cardW, cardH);
-        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "Toggle Sprint", "Auto sprint while moving forward");
+        const ImVec2 cardSize(cardW, CardHeightForSettings(sprintKey, kInfoPanelH));
+        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, sprintKey, "Toggle Sprint",
+                                               "Auto sprint while moving forward", kInfoPanelH);
+        if (geo.settingsOpen) {
+            DrawInfoSettingsContent(geo, "Sprint stays engaged while moving forward. No extra settings.");
+        }
         const char* previewText = (sprint != nullptr && sprint->IsEnabled() && inWorld)
                                       ? (mc::IsToggleSprintEngaged() ? "Sprinting" : "Ready")
                                       : "Toggle Sprint";
         DrawCenteredText(dl, title, title->FontSize * 0.66f, geo.previewMin, geo.previewMax,
-                         (mc::IsToggleSprintEngaged() && inWorld) ? Col(kCrimson) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.55f)),
-                         previewText);
+                         (mc::IsToggleSprintEngaged() && inWorld) ? Col(Accent()) : Col(kMuted), previewText);
         const bool enabled = sprint != nullptr && sprint->IsEnabled();
         const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
-        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
+        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
         DrawModuleCardToggleRow(cardMin, cardSize, "##toggle_sprint_module", sprint, &g_SprintAnim, status,
                                 statusColor);
+        ImGui::SetCursorScreenPos(ImVec2(x, cardMin.y + cardSize.y + Px(10.0f)));
+        ImGui::Dummy(ImVec2(width, Px(2.0f)));
     }
 }
 
@@ -1657,38 +1991,50 @@ void DrawQolTab() {
 
     const float gap = Px(12.0f);
     const float cardW = (width - gap) * 0.5f;
-    const float cardH = Px(168.0f);
-    const float cardsY = y + Px(96.0f);
+    const float cardsY = y + Px(92.0f);
     const ImVec4 worldOnlyColor(0.96f, 0.72f, 0.38f, 0.92f);
-    const ImVec4 disabledColor(0.95f, 0.96f, 0.98f, 0.42f);
+    const ImVec4 disabledColor(0.84f, 0.88f, 0.94f, 0.42f);
 
+    const char* zoomKey = "java_zoom";
     mc::Module* zoom = mc::ModuleManager::Get().Find("Java Zoom");
     {
         const ImVec2 cardMin(x, cardsY);
-        const ImVec2 cardSize(cardW, cardH);
-        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "Java Zoom", "Hold C  /  Wheel 1.5x-12x");
+        const ImVec2 cardSize(cardW, CardHeightForSettings(zoomKey, kInfoPanelH));
+        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, zoomKey, "Java Zoom",
+                                               "Hold C  /  Wheel 1.5x-12x", kInfoPanelH);
+        if (geo.settingsOpen) {
+            DrawInfoSettingsContent(geo, "Hold C to zoom; the wheel changes zoom. No extra settings.");
+        }
         const char* previewText = (zoom != nullptr && zoom->IsEnabled()) ? "Hold C to zoom smoothly" : "Java Zoom";
-        DrawCenteredText(dl, title, title->FontSize * 0.62f, geo.previewMin, geo.previewMax,
-                         Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), previewText);
+        DrawCenteredText(dl, title, title->FontSize * 0.62f, geo.previewMin, geo.previewMax, Col(kMuted), previewText);
         const bool enabled = zoom != nullptr && zoom->IsEnabled();
         const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
-        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
+        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
         DrawModuleCardToggleRow(cardMin, cardSize, "##java_zoom_module", zoom, &g_ZoomAnim, status, statusColor);
     }
+    const char* freeKey = "freelook";
     {
         const ImVec2 cardMin(x + cardW + gap, cardsY);
-        const ImVec2 cardSize(cardW, cardH);
-        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, "Freelook", "Hold V or Left Alt  /  360 orbit");
+        const ImVec2 cardSize(cardW, CardHeightForSettings(freeKey, kInfoPanelH));
+        CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, freeKey, "Freelook",
+                                               "Hold V or Left Alt  /  360 orbit", kInfoPanelH);
+        if (geo.settingsOpen) {
+            DrawInfoSettingsContent(geo, "Hold V or Left Alt to orbit the camera. No extra settings.");
+        }
         mc::Module* freeModule = mc::ModuleManager::Get().Find("Freelook");
         const char* previewText = (freeModule != nullptr && freeModule->IsEnabled()) ? "Camera orbit active" : "Freelook";
-        DrawCenteredText(dl, title, title->FontSize * 0.62f, geo.previewMin, geo.previewMax,
-                         Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), previewText);
+        DrawCenteredText(dl, title, title->FontSize * 0.62f, geo.previewMin, geo.previewMax, Col(kMuted), previewText);
         const bool enabled = freeModule != nullptr && freeModule->IsEnabled();
         const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
-        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? kCrimson : worldOnlyColor);
+        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
         DrawModuleCardToggleRow(cardMin, cardSize, "##freelook_module", freeModule, &g_FreelookAnim, status,
                                 statusColor);
     }
+
+    const float bottom = cardsY + std::max(CardHeightForSettings(zoomKey, kInfoPanelH),
+                                           CardHeightForSettings(freeKey, kInfoPanelH));
+    ImGui::SetCursorScreenPos(ImVec2(x, bottom + Px(10.0f)));
+    ImGui::Dummy(ImVec2(width, Px(2.0f)));
 }
 
 void DrawPlaceholderTab(const char* eyebrow, const char* heading, const char* subtitle) {
@@ -1699,26 +2045,88 @@ void DrawPlaceholderTab(const char* eyebrow, const char* heading, const char* su
 
     DrawEyebrowAndHeading(origin, eyebrow, heading, subtitle);
 
-    const ImVec2 panelMin(origin.x, origin.y + Px(98.0f));
-    const ImVec2 panelMax(origin.x + width, origin.y + Px(98.0f) + Px(150.0f));
-    dl->AddRectFilled(panelMin, panelMax, Col(ImVec4(0.04f, 0.04f, 0.05f, 0.34f)), Px(10.0f));
-    dl->AddRect(panelMin, panelMax, Col(kBorder, 0.85f), Px(10.0f), 0, Px(1.0f));
+    const ImVec2 panelMin(origin.x, origin.y + Px(94.0f));
+    const ImVec2 panelMax(origin.x + width, origin.y + Px(94.0f) + Px(158.0f));
+    dl->AddRectFilled(panelMin, panelMax, Col(kCardInner, 0.78f), Px(16.0f));
+    dl->AddRect(panelMin, panelMax, Col(kBorder, 0.85f), Px(16.0f), 0, Px(1.0f));
 
     const float centerX = (panelMin.x + panelMax.x) * 0.5f;
-    DrawLogo(dl, ImVec2(centerX, panelMin.y + Px(34.0f)), Px(32.0f));
+    DrawLogo(dl, ImVec2(centerX, panelMin.y + Px(42.0f)), Px(38.0f));
 
     const char* line1 = "Module slot reserved";
     const char* line2 = "This tab is live - modules will be added here one by one.";
     const ImVec2 size1 = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, line1);
     const ImVec2 size2 = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, line2);
-    dl->AddText(body, body->FontSize, ImVec2(centerX - size1.x * 0.5f, panelMin.y + Px(72.0f)), Col(kSilver), line1);
-    dl->AddText(body, body->FontSize, ImVec2(centerX - size2.x * 0.5f, panelMin.y + Px(100.0f)),
-                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.52f)), line2);
+    dl->AddText(body, body->FontSize, ImVec2(centerX - size1.x * 0.5f, panelMin.y + Px(86.0f)), Col(kSilver), line1);
+    dl->AddText(body, body->FontSize, ImVec2(centerX - size2.x * 0.5f, panelMin.y + Px(114.0f)), Col(kMuted), line2);
 }
 
 // ---------------------------------------------------------------------------
 // ClickGUI window
 // ---------------------------------------------------------------------------
+
+void DrawAccentHueControl(ImDrawList* dl, ImFont* font, const ImVec2& minPos, float totalH, float trackW) {
+    const float labelSize = Px(12.5f);
+    const char* label = "Hue";
+    const ImVec2 labelTs = font->CalcTextSizeA(labelSize, FLT_MAX, 0.0f, label);
+    const float gap = Px(9.0f);
+    const float trackX = minPos.x + labelTs.x + gap;
+    const float cy = minPos.y + totalH * 0.5f;
+    dl->AddText(font, labelSize, ImVec2(minPos.x, cy - labelTs.y * 0.5f - Px(0.5f)), Col(kMuted), label);
+
+    const float trackH = Px(10.0f);
+    const ImVec2 tMin(trackX, cy - trackH * 0.5f);
+    const ImVec2 tMax(trackX + trackW, cy + trackH * 0.5f);
+    const float inset = Px(7.0f);
+
+    ImGui::PushID("##accent_hue");
+    ImGui::SetCursorScreenPos(ImVec2(trackX - Px(2.0f), minPos.y));
+    ImGui::InvisibleButton("##hue", ImVec2(trackW + Px(4.0f), totalH));
+    const bool hovered = ImGui::IsItemHovered();
+    const bool active = ImGui::IsItemActive();
+    if (hovered || active) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    }
+    if (active) {
+        const float mx = ImGui::GetIO().MousePos.x;
+        const float t = std::clamp((mx - (trackX + inset)) / std::max(1.0f, trackW - inset * 2.0f), 0.0f, 1.0f);
+        const float newHue = t * 359.999f;
+        if (std::fabs(newHue - g_AccentHue) > 0.05f) {
+            g_AccentHue = newHue;
+            ApplyTheme();
+        }
+    }
+    if (hovered || active) {
+        ImGui::SetTooltip("Client accent hue: %d deg", static_cast<int>(std::lround(g_AccentHue)) % 360);
+    }
+
+    const float radius = trackH * 0.5f;
+    const float innerL = tMin.x + radius;
+    const float innerR = tMax.x - radius;
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    ImGui::ColorConvertHSVtoRGB(0.0f, 0.42f, 0.98f, r, g, b);
+    dl->AddCircleFilled(ImVec2(innerL, cy), radius, Col(ImVec4(r, g, b, 1.0f)), 16);
+    ImGui::ColorConvertHSVtoRGB(1.0f, 0.42f, 0.98f, r, g, b);
+    dl->AddCircleFilled(ImVec2(innerR, cy), radius, Col(ImVec4(r, g, b, 1.0f)), 16);
+    const int segments = 64;
+    for (int i = 0; i < segments; ++i) {
+        const float t0 = static_cast<float>(i) / static_cast<float>(segments);
+        const float t1 = static_cast<float>(i + 1) / static_cast<float>(segments);
+        ImGui::ColorConvertHSVtoRGB(t0, 0.42f, 0.98f, r, g, b);
+        const float x0 = innerL + (innerR - innerL) * t0;
+        const float x1 = innerL + (innerR - innerL) * t1;
+        dl->AddRectFilled(ImVec2(x0, tMin.y), ImVec2(x1 + Px(0.5f), tMax.y), Col(ImVec4(r, g, b, 1.0f)));
+    }
+    dl->AddRect(tMin, tMax, Col(kBorder, hovered || active ? 1.0f : 0.78f), radius, 0, Px(1.0f));
+
+    const float t = std::clamp(g_AccentHue / 359.999f, 0.0f, 1.0f);
+    const float knobX = trackX + inset + t * (trackW - inset * 2.0f);
+    const float knobR = Px(7.0f) + ((hovered || active) ? Px(0.5f) : 0.0f);
+    dl->AddCircleFilled(ImVec2(knobX, cy + Px(1.0f)), knobR + Px(1.0f), IM_COL32(0, 0, 0, 68), 24);
+    dl->AddCircleFilled(ImVec2(knobX, cy), knobR, IM_COL32(247, 250, 253, 255), 24);
+    dl->AddCircle(ImVec2(knobX, cy), knobR, Col(Accent(), 0.98f), 24, Px(2.0f));
+    ImGui::PopID();
+}
 
 bool DrawClickGui() {
     ImGuiIO& io = ImGui::GetIO();
@@ -1757,29 +2165,29 @@ bool DrawClickGui() {
         const float pad = Px(18.0f);
         const float headerH = Px(60.0f);
         const float tabGap = Px(8.0f);
-        const float tabH = Px(36.0f);
+        const float tabH = Px(38.0f);
         const float tabsY = headerH + Px(4.0f);
         const float cardY = tabsY + tabH + Px(12.0f);
         const float cardX = pad;
         const float cardW = winSize.x - pad * 2.0f;
         const float cardH = winSize.y - cardY - Px(40.0f);
 
-        // ---- Glass body + crisp 1px paper-white border ----------------------
+        // ---- Soft dark-glass body + light border -----------------------------
         // NoBackground is set on the window so every pixel here uses the exact
         // Aetherium palette and the opacity slider takes effect immediately.
         const float glassAlpha = std::clamp(g_GlassOpacity, 0.05f, 1.0f);
         const ImVec2 winMax = Add(wp, winSize);
-        dl->AddRectFilled(wp, winMax, Col(ImVec4(kObsidian.x, kObsidian.y, kObsidian.z, glassAlpha)), Px(12.0f));
+        dl->AddRectFilled(wp, winMax, Col(ImVec4(kObsidian.x, kObsidian.y, kObsidian.z, glassAlpha)), Px(20.0f));
         dl->AddRectFilled(Add(wp, Px2(1.0f, 1.0f)), Sub(winMax, Px2(1.0f, 1.0f)), IM_COL32(255, 255, 255, 5),
-                          Px(11.0f));
-        dl->AddRect(wp, winMax, Col(kBorder), Px(12.0f), 0, Px(1.0f));
-        dl->AddLine(Add(wp, Px2(18.0f, 1.0f)), Add(wp, ImVec2(winSize.x - Px(18.0f), Px(1.0f))),
-                    IM_COL32(255, 255, 255, 22), Px(1.0f));
+                          Px(19.0f));
+        dl->AddRect(wp, winMax, Col(kBorder, 1.0f), Px(20.0f), 0, Px(1.0f));
+        dl->AddLine(Add(wp, Px2(20.0f, 1.0f)), Add(wp, ImVec2(winSize.x - Px(20.0f), Px(1.0f))),
+                    IM_COL32(255, 255, 255, 20), Px(1.0f));
 
         // ---- Header ----------------------------------------------------------
         const ImVec2 titleSize = title->CalcTextSizeA(title->FontSize, FLT_MAX, 0.0f, "AETHERIUM");
         const ImVec2 clientSize = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, "CLIENT");
-        const float headerLogoH = Px(30.0f);
+        const float headerLogoH = Px(34.0f);
         const float headerLogoW = headerLogoH * g_LogoAspect;
         DrawLogo(dl, ImVec2(wp.x + pad + headerLogoW * 0.5f, wp.y + headerH * 0.5f), headerLogoH);
 
@@ -1788,7 +2196,7 @@ bool DrawClickGui() {
                     Col(kSilver), "AETHERIUM");
         dl->AddText(body, body->FontSize,
                     ImVec2(titleX + titleSize.x + Px(9.0f), wp.y + (headerH - clientSize.y) * 0.5f + Px(1.5f)),
-                    Col(ImVec4(0.95f, 0.96f, 0.98f, 0.50f)), "CLIENT");
+                    Col(ImVec4(0.95f, 0.96f, 0.98f, 0.48f)), "CLIENT");
 
         const char* hintKey = "L";
         const char* hintRest = "  Toggle";
@@ -1801,37 +2209,51 @@ bool DrawClickGui() {
         const float hintX = closeX - Px(8.0f) - hintSize.x;
         const float hintY = wp.y + (headerH - hintSize.y) * 0.5f;
 
+        const float hueLabelSize = Px(12.5f);
+        const ImVec2 hueLabelTs = body->CalcTextSizeA(hueLabelSize, FLT_MAX, 0.0f, "Hue");
+        const float hueTrackW = Px(124.0f);
+        const float hueBlockW = hueLabelTs.x + Px(9.0f) + hueTrackW;
+        const float hueX = hintX - Px(16.0f) - hueBlockW;
+        const float hueY = wp.y + (headerH - Px(28.0f)) * 0.5f;
+
         // Invisible drag handle covering the empty part of the header.
         ImGui::SetCursorScreenPos(Add(wp, Px2(6.0f, 4.0f)));
         ImGui::InvisibleButton("##header_drag",
-                               ImVec2(std::max(Px(1.0f), hintX - Px(8.0f) - (wp.x + Px(6.0f))), headerH - Px(8.0f)));
+                               ImVec2(std::max(Px(1.0f), hueX - Px(10.0f) - (wp.x + Px(6.0f))), headerH - Px(8.0f)));
         if (ImGui::IsItemActivated()) {
             g_HeaderDrag = true;
         }
 
-        // "L  Toggle" hint chip.
-        dl->AddRectFilled(ImVec2(hintX, hintY), ImVec2(hintX + hintSize.x, hintY + hintSize.y),
-                          Col(ImVec4(kCard.x, kCard.y, kCard.z, 0.60f)), Px(8.0f));
-        dl->AddRect(ImVec2(hintX, hintY), ImVec2(hintX + hintSize.x, hintY + hintSize.y), Col(kBorder), Px(8.0f), 0,
-                    Px(1.0f));
-        const float hintTextY = hintY + (hintSize.y - keySize.y) * 0.5f;
-        dl->AddText(body, body->FontSize, ImVec2(hintX + Px(12.0f), hintTextY), Col(kCrimson), hintKey);
-        dl->AddText(body, body->FontSize, ImVec2(hintX + Px(12.0f) + keySize.x, hintTextY),
-                    Col(ImVec4(0.95f, 0.96f, 0.98f, 0.74f)), hintRest);
+        // Always-visible accent hue slider.
+        DrawAccentHueControl(dl, body, ImVec2(hueX, hueY), Px(28.0f), hueTrackW);
 
-        // Close button.
+        // "L  Toggle" hint pill.
+        const float hintRounding = hintSize.y * 0.5f;
+        dl->AddRectFilled(ImVec2(hintX, hintY), ImVec2(hintX + hintSize.x, hintY + hintSize.y),
+                          Col(ImVec4(0.050f, 0.060f, 0.075f, 0.78f)), hintRounding);
+        dl->AddRect(ImVec2(hintX, hintY), ImVec2(hintX + hintSize.x, hintY + hintSize.y), Col(kBorder, 0.90f),
+                    hintRounding, 0, Px(1.0f));
+        const float hintTextY = hintY + (hintSize.y - keySize.y) * 0.5f;
+        dl->AddText(body, body->FontSize, ImVec2(hintX + Px(12.0f), hintTextY), Col(Accent()), hintKey);
+        dl->AddText(body, body->FontSize, ImVec2(hintX + Px(12.0f) + keySize.x, hintTextY),
+                    Col(ImVec4(0.95f, 0.96f, 0.98f, 0.72f)), hintRest);
+
+        // Circular close button.
         ImGui::SetCursorScreenPos(ImVec2(closeX, closeY));
         const bool closeClicked = ImGui::InvisibleButton("##close", ImVec2(closeSize, closeSize));
         const bool closeHovered = ImGui::IsItemHovered();
         const bool closeHeld = ImGui::IsItemActive();
         const ImVec2 closeMin(closeX, closeY);
         const ImVec2 closeMax(closeX + closeSize, closeY + closeSize);
-        const ImU32 closeFill = (closeHovered || closeHeld) ? Col(kCrimson, closeHeld ? 1.0f : 0.86f)
-                                                            : Col(ImVec4(kCard.x, kCard.y, kCard.z, 0.60f));
-        dl->AddRectFilled(closeMin, closeMax, closeFill, Px(8.0f));
-        dl->AddRect(closeMin, closeMax, closeHovered ? Col(ImVec4(1.0f, 0.52f, 0.52f, 0.55f)) : Col(kBorder),
-                    Px(8.0f), 0, Px(1.0f));
-        const ImU32 xColor = closeHovered ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.74f));
+        const float closeRounding = closeSize * 0.5f;
+        const ImU32 closeFill = (closeHovered || closeHeld)
+                                    ? Col(Accent(), closeHeld ? 1.0f : 0.90f)
+                                    : Col(ImVec4(0.050f, 0.060f, 0.075f, 0.78f));
+        dl->AddRectFilled(closeMin, closeMax, closeFill, closeRounding);
+        dl->AddRect(closeMin, closeMax,
+                    (closeHovered || closeHeld) ? Col(AccentHover(), 0.80f) : Col(kBorder, 0.90f), closeRounding, 0,
+                    Px(1.0f));
+        const ImU32 xColor = (closeHovered || closeHeld) ? Col(OnAccent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.76f));
         dl->AddLine(Add(closeMin, Px2(9.5f, 9.5f)), Sub(closeMax, Px2(9.5f, 9.5f)), xColor, Px(1.6f));
         dl->AddLine(ImVec2(closeMax.x - Px(9.5f), closeMin.y + Px(9.5f)),
                     ImVec2(closeMin.x + Px(9.5f), closeMax.y - Px(9.5f)), xColor, Px(1.6f));
@@ -1841,9 +2263,9 @@ bool DrawClickGui() {
 
         // Thin divider below the header.
         dl->AddLine(ImVec2(wp.x + pad, wp.y + headerH), ImVec2(wp.x + winSize.x - pad, wp.y + headerH),
-                    Col(kBorder), Px(1.0f));
+                    Col(kBorder, 0.82f), Px(1.0f));
 
-        // ---- Category tabs ---------------------------------------------------
+        // ---- Category pill tabs ----------------------------------------------
         const float tabsX = wp.x + pad;
         const float tabW = (winSize.x - pad * 2.0f - tabGap * 3.0f) / 4.0f;
         for (int i = 0; i < 4; ++i) {
@@ -1855,8 +2277,9 @@ bool DrawClickGui() {
 
         // ---- Frosted content card --------------------------------------------
         ImGui::SetCursorScreenPos(ImVec2(wp.x + cardX, wp.y + cardY));
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, kCard);
-        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, Px(10.0f));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(kCard.x, kCard.y, kCard.z, 0.70f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(kBorder.x, kBorder.y, kBorder.z, 0.90f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, Px(16.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Px2(18.0f, 18.0f));
         if (ImGui::BeginChild("##content_card", ImVec2(cardW, cardH), ImGuiChildFlags_Borders,
                               ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
@@ -1879,16 +2302,17 @@ bool DrawClickGui() {
         }
         ImGui::EndChild();
         ImGui::PopStyleVar(2);
-        ImGui::PopStyleColor();
+        ImGui::PopStyleColor(2);
 
         // ---- Footer ----------------------------------------------------------
         const float footerY = wp.y + cardY + cardH + Px(9.0f);
-        const ImVec4 footerCol(0.95f, 0.96f, 0.98f, 0.40f);
-        dl->AddText(body, body->FontSize, ImVec2(wp.x + pad, footerY), Col(footerCol),
+        const ImVec4 footerCol(0.84f, 0.88f, 0.94f, 0.42f);
+        dl->AddText(body, Px(12.5f), ImVec2(wp.x + pad, footerY), Col(footerCol),
                     "Aetherium Client  |  Native DirectX 12  |  v0.1.0");
         const char* closeHint = "Press L to close";
-        const ImVec2 closeHintSize = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, closeHint);
-        dl->AddText(body, body->FontSize, ImVec2(wp.x + winSize.x - pad - closeHintSize.x, footerY), Col(footerCol),
+        const float footerFs = Px(12.5f);
+        const ImVec2 closeHintSize = body->CalcTextSizeA(footerFs, FLT_MAX, 0.0f, closeHint);
+        dl->AddText(body, footerFs, ImVec2(wp.x + winSize.x - pad - closeHintSize.x, footerY), Col(footerCol),
                     closeHint);
     }
     ImGui::End();
@@ -1955,7 +2379,7 @@ void ReloadFonts() {
 
 void SetLogoTexture(std::uint64_t textureId, float aspect) {
     g_LogoTexture = static_cast<ImTextureID>(textureId);
-    g_LogoAspect = aspect > 0.0f ? aspect : (4.0f / 3.0f);
+    g_LogoAspect = aspect > 0.0f ? aspect : (512.0f / 381.0f);
 }
 
 void SetArmourHudState(const ArmourHudSlot slots[4]) {
@@ -1997,12 +2421,13 @@ void ApplyTheme() {
     ImGuiStyle& style = ImGui::GetStyle();
     style = ImGuiStyle();
 
-    style.WindowRounding = 12.0f;
-    style.ChildRounding = 10.0f;
-    style.FrameRounding = 8.0f;
-    style.PopupRounding = 10.0f;
-    style.ScrollbarRounding = 9.0f;
-    style.GrabRounding = 8.0f;
+    style.WindowRounding = 20.0f;
+    style.ChildRounding = 16.0f;
+    style.FrameRounding = 12.0f;
+    style.PopupRounding = 16.0f;
+    style.ScrollbarRounding = 8.0f;
+    style.GrabRounding = 10.0f;
+    style.TabRounding = 10.0f;
     style.WindowBorderSize = 1.0f;
     style.ChildBorderSize = 1.0f;
     style.FrameBorderSize = 0.0f;
@@ -2011,54 +2436,56 @@ void ApplyTheme() {
     style.FramePadding = ImVec2(10.0f, 6.0f);
     style.ItemSpacing = ImVec2(10.0f, 10.0f);
     style.ItemInnerSpacing = ImVec2(8.0f, 8.0f);
-    style.ScrollbarSize = 10.0f;
-    style.GrabMinSize = 12.0f;
+    style.ScrollbarSize = 12.0f;
+    style.GrabMinSize = 14.0f;
     style.AntiAliasedLines = true;
     style.AntiAliasedLinesUseTex = true;
     style.AntiAliasedFill = true;
     style.WindowTitleAlign = ImVec2(0.0f, 0.5f);
     style.ScaleAllSizes(g_UiScale);
 
+    const ImVec4 accent = Accent();
+    const ImVec4 accentHover = AccentHover();
     ImVec4* colors = style.Colors;
     colors[ImGuiCol_Text] = kSilver;
-    colors[ImGuiCol_TextDisabled] = ImVec4(0.95f, 0.96f, 0.98f, 0.45f);
+    colors[ImGuiCol_TextDisabled] = ImVec4(0.84f, 0.88f, 0.94f, 0.45f);
     colors[ImGuiCol_WindowBg] = kObsidian;
     colors[ImGuiCol_ChildBg] = kCard;
-    colors[ImGuiCol_PopupBg] = ImVec4(0.05f, 0.05f, 0.07f, 0.90f);
+    colors[ImGuiCol_PopupBg] = ImVec4(0.045f, 0.055f, 0.070f, 0.94f);
     colors[ImGuiCol_Border] = kBorder;
     colors[ImGuiCol_BorderShadow] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-    colors[ImGuiCol_FrameBg] = ImVec4(0.04f, 0.04f, 0.05f, 0.60f);
-    colors[ImGuiCol_FrameBgHovered] = ImVec4(0.12f, 0.12f, 0.15f, 0.66f);
-    colors[ImGuiCol_FrameBgActive] = ImVec4(0.16f, 0.16f, 0.20f, 0.74f);
+    colors[ImGuiCol_FrameBg] = ImVec4(0.045f, 0.055f, 0.070f, 0.82f);
+    colors[ImGuiCol_FrameBgHovered] = ImVec4(0.10f, 0.12f, 0.15f, 0.86f);
+    colors[ImGuiCol_FrameBgActive] = ImVec4(0.13f, 0.16f, 0.20f, 0.92f);
     colors[ImGuiCol_TitleBg] = kObsidian;
     colors[ImGuiCol_TitleBgActive] = kObsidian;
     colors[ImGuiCol_TitleBgCollapsed] = kObsidian;
     colors[ImGuiCol_MenuBarBg] = kCard;
-    colors[ImGuiCol_ScrollbarBg] = ImVec4(0.04f, 0.04f, 0.05f, 0.25f);
-    colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.95f, 0.96f, 0.98f, 0.22f);
-    colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.95f, 0.96f, 0.98f, 0.34f);
-    colors[ImGuiCol_ScrollbarGrabActive] = kCrimson;
-    colors[ImGuiCol_CheckMark] = kCrimson;
-    colors[ImGuiCol_SliderGrab] = kCrimson;
-    colors[ImGuiCol_SliderGrabActive] = ImVec4(1.0f, 0.38f, 0.38f, 1.0f);
-    colors[ImGuiCol_Button] = ImVec4(kCard.x, kCard.y, kCard.z, 0.62f);
-    colors[ImGuiCol_ButtonHovered] = ImVec4(kCrimson.x, kCrimson.y, kCrimson.z, 0.34f);
-    colors[ImGuiCol_ButtonActive] = kCrimson;
-    colors[ImGuiCol_Header] = ImVec4(kCrimson.x, kCrimson.y, kCrimson.z, 0.30f);
-    colors[ImGuiCol_HeaderHovered] = ImVec4(kCrimson.x, kCrimson.y, kCrimson.z, 0.38f);
-    colors[ImGuiCol_HeaderActive] = kCrimson;
+    colors[ImGuiCol_ScrollbarBg] = ImVec4(0.035f, 0.043f, 0.055f, 0.30f);
+    colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.84f, 0.90f, 0.97f, 0.22f);
+    colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(accent.x, accent.y, accent.z, 0.62f);
+    colors[ImGuiCol_ScrollbarGrabActive] = accent;
+    colors[ImGuiCol_CheckMark] = accent;
+    colors[ImGuiCol_SliderGrab] = accent;
+    colors[ImGuiCol_SliderGrabActive] = accentHover;
+    colors[ImGuiCol_Button] = ImVec4(kCard.x, kCard.y, kCard.z, 0.78f);
+    colors[ImGuiCol_ButtonHovered] = ImVec4(accent.x, accent.y, accent.z, 0.26f);
+    colors[ImGuiCol_ButtonActive] = accent;
+    colors[ImGuiCol_Header] = ImVec4(accent.x, accent.y, accent.z, 0.22f);
+    colors[ImGuiCol_HeaderHovered] = ImVec4(accent.x, accent.y, accent.z, 0.30f);
+    colors[ImGuiCol_HeaderActive] = accent;
     colors[ImGuiCol_Separator] = kBorder;
-    colors[ImGuiCol_SeparatorHovered] = kCrimson;
-    colors[ImGuiCol_SeparatorActive] = kCrimson;
+    colors[ImGuiCol_SeparatorHovered] = accent;
+    colors[ImGuiCol_SeparatorActive] = accentHover;
     colors[ImGuiCol_ResizeGrip] = ImVec4(kBorder.x, kBorder.y, kBorder.z, 0.10f);
-    colors[ImGuiCol_ResizeGripHovered] = kCrimson;
-    colors[ImGuiCol_ResizeGripActive] = kCrimson;
+    colors[ImGuiCol_ResizeGripHovered] = accent;
+    colors[ImGuiCol_ResizeGripActive] = accentHover;
     colors[ImGuiCol_TableHeaderBg] = kCard;
     colors[ImGuiCol_TableBorderStrong] = kBorder;
     colors[ImGuiCol_TableBorderLight] = kBorder;
-    colors[ImGuiCol_TextSelectedBg] = ImVec4(kCrimson.x, kCrimson.y, kCrimson.z, 0.35f);
-    colors[ImGuiCol_DragDropTarget] = kCrimson;
-    colors[ImGuiCol_NavCursor] = kCrimson;
+    colors[ImGuiCol_TextSelectedBg] = ImVec4(accent.x, accent.y, accent.z, 0.32f);
+    colors[ImGuiCol_DragDropTarget] = accent;
+    colors[ImGuiCol_NavCursor] = accent;
 }
 
 bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs) {

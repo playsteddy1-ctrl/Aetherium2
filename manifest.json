@@ -12,6 +12,8 @@
     "os:anim": {"type": "toggle", "default": true},
     "os:armor_scale": {"type": "slider", "default": 100, "min": 40, "max": 200, "step": 5},
     "os:armor_offx": {"type": "slider", "default": 0, "min": -400, "max": 400, "step": 1},
-    "os:armor_offy": {"type": "slider", "default": 0, "min": -150, "max": 150, "step": 1}
+    "os:armor_offy": {"type": "slider", "default": 0, "min": -150, "max": 150, "step": 1},
+    "os:accent_hue": {"type": "slider", "default": 202, "min": 0, "max": 359, "step": 1},
+    "os:glass_opacity": {"type": "slider", "default": 50, "min": 25, "max": 80, "step": 1}
   }
 }
