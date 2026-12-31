@@ -6,6 +6,7 @@
 #include "armour_icons.h"
 #include "input.h"
 #include "mc/module.h"
+#include "mc/modules/better_hunger.h"
 #include "mc/modules/modules.h"
 
 #include "imgui.h"
@@ -2084,12 +2085,13 @@ void DrawHudTab() {
     mc::Module* bhModule = mc::ModuleManager::Get().Find("Better Hunger");
     {
         const ImVec2 bhMin(x, row3Y + rowGap);
-        const ImVec2 bhSize(cardW, CardHeightForSettings(bhKey, kInfoPanelH));
+        const ImVec2 bhSize(cardW, CardHeightForSettings(bhKey, kScalePanelH));
         CardGeometry bhGeo = DrawModuleCardShell(dl, bhMin, bhSize, bhKey, "Better Hunger",
-                                                 "AppleSkin-style hunger & saturation display", kInfoPanelH);
+                                                 "AppleSkin-style hunger & saturation display", kScalePanelH);
         if (bhGeo.settingsOpen) {
-            DrawInfoSettingsContent(bhGeo, "AppleSkin-style hunger, saturation and exhaustion readout. Use the "
-                                           "scale slider inside the widget to resize it.");
+            DrawHudScaleSettings(bhGeo, "Resize the AppleSkin hunger icon row. Drag the icons while the ClickGUI "
+                                         "is open to move the widget.",
+                                  mc::GetBetterHungerScalePtr(), "##better_hunger_scale");
         }
         {
             const char* previewText =

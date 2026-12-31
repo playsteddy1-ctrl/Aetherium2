@@ -1,21 +1,18 @@
 #include "mc/modules/better_hunger.h"
+#include "mc/modules/better_hunger_icons.h"
 
 #include "input.h"
-#include "log.h"
 
 #include "imgui.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 
 namespace aetherium::mc {
 
 // ---------------------------------------------------------------------------
-// AppleSkin-style food math — used for prediction and exhaustion simulation.
-// These formulas match the AppleSkin Bedrock resource pack behavior:
-//   * hunger drops by 1 for every 4.0 exhaustion points (0.25 exhaustion
-//     drains 0.01 hunger per tick),
-//   * saturation decays 0.005 per tick while food is being digested.
+// AppleSkin-style food math (kept for wiring real Bedrock attribute reads).
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -28,41 +25,53 @@ float ClampFloat(float v, float lo, float hi) {
     return std::max(lo, std::min(hi, v));
 }
 
-// Predict next hunger level based on exhaustion and consumption.
-static int PredictHunger(int current, float exhaustion, float consumption) {
+// AppleSkin: hunger drops by 1 for every 4.0 exhaustion points; each
+// "nutrient" unit restores 0.1 hunger.
+int PredictHunger(int current, float exhaustion, float consumption) {
     const float exhaustionPerTick = exhaustion * 0.25f;
     int predicted = current - static_cast<int>(std::round(exhaustionPerTick));
     predicted += static_cast<int>(std::round(consumption * 10.0f));
     return ClampInt(predicted, 0, 20);
 }
 
-// Simulate saturation decay: 0.005 per tick while digesting.
-static float TickSaturationDecay(float current) {
-    if (current <= 0.0f) return 0.0f;
+// AppleSkin: saturation decays 0.005 per tick while food is digesting.
+float TickSaturationDecay(float current) {
+    if (current <= 0.0f) {
+        return 0.0f;
+    }
     return ClampFloat(current - 0.005f, 0.0f, 20.0f);
 }
 
 // ---------------------------------------------------------------------------
-// Module state
+// Widget state
 // ---------------------------------------------------------------------------
 
 BetterHungerSample g_Sample;
+float g_Scale = 1.0f;
 
-// Widget layout state. The panel is drawn with plain public ImGui API so it
-// stays compatible with the vendored Dear ImGui version.
-bool g_PosInitialized = false;
-ImVec2 g_WidgetPos(0.0f, 0.0f);
-float g_WidgetScale = 1.0f;
-bool g_Dragging = false;
+// Drag offset applied on top of the AppleSkin default position (pixels).
+ImVec2 g_DragOffset(0.0f, 0.0f);
 
-// AppleSkin texture names from hud_screen.json bindings (hunger_full,
-// hunger_half, saturation_full, saturation_half, exhaustion, hunger_half).
-// Documented here so a future texture pass can bind the real PNGs from the
-// resource pack folder; the widget currently renders styled glyphs.
-const char* const kAppleSkinTextureNames[6] = {
-    "textures/ui/hunger_full",   "textures/ui/hunger_half", "textures/ui/saturation_full",
-    "textures/ui/saturation_half", "textures/ui/exhaustion", "textures/ui/hunger_exhaustion",
-};
+// Per-icon x offsets from hud_screen.json (bottom_middle anchor): icon 1 at
+// +87 GUI units, icon 10 at +15 GUI units, 8px pitch, y offset -32.
+constexpr float kIconOffsets[kAppleSkinIconCount] = {87.0f, 79.0f, 71.0f, 63.0f, 55.0f,
+                                                     47.0f, 39.0f, 31.0f, 23.0f, 15.0f};
+
+// Bedrock GUI units are ~2.25 screen pixels at the default desktop GUI scale.
+constexpr float kBedrockGuiScale = 2.25f;
+
+void DrawAppleSkinIcon(ImDrawList* dl, const AppleSkinIcon& icon, const ImVec2& pos, float px, float alpha) {
+    if (alpha <= 0.0f) {
+        return;
+    }
+    const int a = static_cast<int>(std::lround(std::clamp(alpha, 0.0f, 1.0f) * 255.0f));
+    for (int i = 0; i < icon.count; ++i) {
+        const AppleSkinPixel& p = icon.pixels[i];
+        const float x0 = pos.x + static_cast<float>(p.x) * px;
+        const float y0 = pos.y + static_cast<float>(p.y) * px;
+        dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + px, y0 + px), IM_COL32(p.r, p.g, p.b, a), 0.0f, 0);
+    }
+}
 
 } // namespace
 
@@ -75,28 +84,21 @@ BetterHungerModule::BetterHungerModule()
 
 void BetterHungerModule::OnEnable() {
     g_Sample = BetterHungerSample{};
-    g_PosInitialized = false;
 }
 
-void BetterHungerModule::OnDisable() {
-    g_Dragging = false;
-}
+void BetterHungerModule::OnDisable() {}
 
 void BetterHungerModule::OnTick() {
     if (!input::IsInWorld() || !input::IsGameForeground()) {
         return;
     }
-
-    // AppleSkin-style prediction. Bedrock attribute reads are not wired in
-    // this snapshot, so the values follow the AppleSkin decay math alone.
-    g_Sample.predictedHunger = PredictHunger(g_Sample.predictedHunger, 0.0f, 0.0f);
-    if (g_Sample.predictedSaturation > 0.0f) {
-        g_Sample.predictedSaturation = TickSaturationDecay(g_Sample.predictedSaturation);
-    }
+    // Real Bedrock hunger/saturation/exhaustion attribute reads are not wired
+    // in this snapshot; the AppleSkin math helpers above (PredictHunger /
+    // TickSaturationDecay) are ready for that wiring.
 }
 
 // ---------------------------------------------------------------------------
-// HUD widget (public ImGui API only)
+// AppleSkin icon row (drawn above the hotbar, bottom-middle anchored)
 // ---------------------------------------------------------------------------
 
 void BetterHungerModule::OnRender() {
@@ -105,101 +107,88 @@ void BetterHungerModule::OnRender() {
     }
 
     ImGuiIO& io = ImGui::GetIO();
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
 
-    // Default position: bottom-right corner with a margin.
-    if (!g_PosInitialized) {
-        g_WidgetPos = ImVec2(io.DisplaySize.x - 250.0f, io.DisplaySize.y - 200.0f);
-        g_PosInitialized = true;
+    const float gui = kBedrockGuiScale * g_Scale;
+    const float px = gui;                      // one texture pixel in screen px
+    const float iconSize = kAppleSkinIconSize * gui;
+
+    // Row geometry from hud_screen.json: bottom_middle anchor, y offset -32.
+    const float centerY = io.DisplaySize.y;
+    const float rowBottom = centerY - 32.0f * gui + g_DragOffset.y;
+    const float iconTop = rowBottom - iconSize;
+    const float centerX = io.DisplaySize.x * 0.5f + g_DragOffset.x;
+
+    ImVec2 rowMin(FLT_MAX, iconTop);
+    ImVec2 rowMax(-FLT_MAX, iconTop + iconSize);
+    for (int i = 0; i < kAppleSkinIconCount; ++i) {
+        const float iconX = centerX + kIconOffsets[i] * gui;
+        rowMin.x = std::min(rowMin.x, iconX);
+        rowMax.x = std::max(rowMax.x, iconX + iconSize);
     }
 
-    const float scale = g_WidgetScale;
-    const ImVec2 winSize(232.0f * scale, 148.0f * scale);
-    ImGui::SetNextWindowPos(g_WidgetPos, ImGuiCond_Always);
-    ImGui::SetNextWindowSize(winSize, ImGuiCond_Always);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.025f, 0.030f, 0.040f, 0.82f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.80f, 0.85f, 0.95f, 0.22f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * scale);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * scale, 8.0f * scale));
+    const int hunger = std::clamp(g_Sample.predictedHunger, 0, 20);
+    const float saturation = std::clamp(g_Sample.predictedSaturation, 0.0f, 20.0f);
 
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                                   ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar |
-                                   ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings;
+    for (int i = 0; i < kAppleSkinIconCount; ++i) {
+        const float iconX = centerX + kIconOffsets[i] * gui;
+        const ImVec2 pos(iconX, iconTop);
 
-    ImGui::SetNextWindowSize(winSize, ImGuiCond_Always);
-    ImGui::Begin("Better Hunger", nullptr, flags);
-    {
-        // --- Header: drag handle + title -------------------------------------
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.06f, 0.07f, 0.09f, 0.60f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.10f, 0.12f, 0.16f, 0.90f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.16f, 0.22f, 1.00f));
-        ImGui::Button("##bh_drag", ImVec2(18.0f * scale, 14.0f * scale));
-        ImGui::PopStyleColor(3);
-        if (ImGui::IsItemActivated()) {
-            g_Dragging = true;
-        }
-        if (g_Dragging) {
-            if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && ImGui::IsItemActive()) {
-                g_WidgetPos.x += io.MouseDelta.x;
-                g_WidgetPos.y += io.MouseDelta.y;
-            } else {
-                g_Dragging = false;
-            }
-        }
-        ImGui::SameLine();
-        ImGui::TextColored(ImVec4(0.90f, 0.93f, 0.98f, 1.00f), "Better Hunger");
-        ImGui::SameLine();
-        ImGui::TextDisabled("(drag)");
-
-        // --- Hunger row (AppleSkin full/half icons, 0-20) ---------------------
-        const int hunger = g_Sample.predictedHunger;
-        const int fullIcons = hunger / 2;
-        const bool halfIcon = (hunger % 2) != 0;
-        ImGui::TextColored(ImVec4(0.84f, 0.88f, 0.94f, 0.58f), "Hunger");
-        ImGui::SameLine(72.0f * scale);
-        for (int i = 0; i < 10; ++i) {
-            if (i > 0) ImGui::SameLine();
-            if (i < fullIcons) {
-                ImGui::TextColored(ImVec4(0.98f, 0.72f, 0.28f, 1.0f), "#");
-            } else if (i == fullIcons && halfIcon) {
-                ImGui::TextColored(ImVec4(0.98f, 0.72f, 0.28f, 0.75f), "+");
-            } else {
-                ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.55f, 0.6f), "-");
-            }
+        // Icon 1 (rightmost) reflects the first hunger point, matching the
+        // resource pack bindings: full at value > 2*i+1, half at 2*i+1.
+        const int hungerUnits = hunger - i * 2;
+        if (hungerUnits > 1) {
+            DrawAppleSkinIcon(dl, kHunger_full, pos, px, 1.0f);
+        } else if (hungerUnits == 1) {
+            DrawAppleSkinIcon(dl, kHunger_half, pos, px, 1.0f);
+        } else {
+            // Empty slot: faint shank silhouette so the row keeps its shape.
+            DrawAppleSkinIcon(dl, kHunger_full, pos, px, 0.30f);
         }
 
-        // --- Saturation row (0-20) --------------------------------------------
-        const int satFull = static_cast<int>(g_Sample.predictedSaturation);
-        ImGui::TextColored(ImVec4(0.84f, 0.88f, 0.94f, 0.58f), "Saturation");
-        ImGui::SameLine(72.0f * scale);
-        for (int i = 0; i < 10; ++i) {
-            if (i > 0) ImGui::SameLine();
-            if (i < satFull) {
-                ImGui::TextColored(ImVec4(0.30f, 0.70f, 1.0f, 1.0f), "o");
-            } else {
-                ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.55f, 0.6f), "-");
-            }
-        }
-
-        // --- Exhaustion indicator ----------------------------------------------
-        ImGui::TextColored(ImVec4(0.84f, 0.88f, 0.94f, 0.58f), "Exhaustion");
-        ImGui::SameLine(72.0f * scale);
-        ImGui::TextColored(ImVec4(1.0f, 0.90f, 0.30f, 1.0f), "--");
-
-        // --- Settings: scale slider + reset --------------------------------------
-        ImGui::Spacing();
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderFloat("Scale", &g_WidgetScale, 0.4f, 2.0f, "%.1fx");
-        if (ImGui::Button("Reset position", ImVec2(-1, 0))) {
-            g_PosInitialized = false;
+        // Saturation overlay (golden) on top of the hunger icon.
+        const float satUnits = saturation - static_cast<float>(i * 2);
+        if (satUnits > 1.0f) {
+            DrawAppleSkinIcon(dl, kSaturation_full, pos, px, 1.0f);
+        } else if (satUnits >= 1.0f) {
+            DrawAppleSkinIcon(dl, kSaturation_half, pos, px, 1.0f);
         }
     }
-    ImGui::End();
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(2);
+
+    // Drag handle: only interactive while the cursor is free (ClickGUI open),
+    // exactly like the other Aetherium HUD widgets.
+    if (!input::IsGameplayInputActive()) {
+        const ImVec2 handleSize(rowMax.x - rowMin.x + gui, rowMax.y - rowMin.y + gui);
+        ImGui::SetNextWindowPos(ImVec2(rowMin.x - gui * 0.5f, rowMin.y - gui * 0.5f));
+        ImGui::SetNextWindowSize(handleSize);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
+        ImGui::Begin("##better_hunger_drag", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                         ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove);
+        ImGui::InvisibleButton("##better_hunger_handle", handleSize);
+        if (ImGui::IsItemActive()) {
+            g_DragOffset.x += io.MouseDelta.x;
+            g_DragOffset.y += io.MouseDelta.y;
+        }
+        if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        }
+        ImGui::End();
+        ImGui::PopStyleColor(2);
+        ImGui::PopStyleVar();
+    }
 }
 
 const BetterHungerSample& GetBetterHungerSample() {
     return g_Sample;
+}
+
+float* GetBetterHungerScalePtr() {
+    return &g_Scale;
 }
 
 } // namespace aetherium::mc
