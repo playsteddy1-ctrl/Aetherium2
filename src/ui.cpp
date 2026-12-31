@@ -97,6 +97,7 @@ bool g_FpsEnabled = true;
 float g_FpsAnim = 1.0f;
 bool g_ArmourEnabled = true;
 float g_ArmourAnim = 1.0f;
+float g_BetterHungerAnim = 1.0f;
 // Normalized HUD widget positions: (0,0) = top-left margin, (1,1) = bottom-right margin.
 ImVec2 g_KeystrokesPosNorm(1.0f, 1.0f);
 ImVec2 g_CpsPosNorm(1.0f, 0.20f);
@@ -2078,9 +2079,37 @@ void DrawHudTab() {
         DrawModuleCardToggleRow(pingMin, pingSize, "##ping_coords_module", module, &g_PingCoordsAnim, status,
                                 statusColor);
     }
-    const float bottom = pingMin.y + pingSize.y;
-    ImGui::SetCursorScreenPos(ImVec2(x, bottom + Px(10.0f)));
-    ImGui::Dummy(ImVec2(width, Px(2.0f)));
+    // ---- Row 4: Better Hunger --------------------------------------------
+    const char* bhKey = "better_hunger";
+    mc::Module* bhModule = mc::ModuleManager::Get().Find("Better Hunger");
+    {
+        const ImVec2 bhMin(x, row3Y + rowGap);
+        const ImVec2 bhSize(cardW, CardHeightForSettings(bhKey, kInfoPanelH));
+        CardGeometry bhGeo = DrawModuleCardShell(dl, bhMin, bhSize, bhKey, "Better Hunger",
+                                                 "AppleSkin-style hunger & saturation display", kInfoPanelH);
+        if (bhGeo.settingsOpen) {
+            DrawInfoSettingsContent(bhGeo, "AppleSkin-style hunger, saturation and exhaustion readout. Use the "
+                                           "scale slider inside the widget to resize it.");
+        }
+        {
+            const char* previewText =
+                (bhModule != nullptr && bhModule->IsEnabled()) ? "Hunger tracker active" : "Better Hunger";
+            ImFont* previewFont = PreviewTitleFont();
+            DrawCenteredText(dl, previewFont, previewFont->FontSize, bhGeo.previewMin, bhGeo.previewMax,
+                             (bhModule != nullptr && bhModule->IsEnabled()) ? Col(Accent()) : Col(kMuted),
+                             previewText);
+        }
+        {
+            const bool enabled = bhModule != nullptr && bhModule->IsEnabled();
+            const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
+            const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
+            DrawModuleCardToggleRow(bhMin, bhSize, "##better_hunger_module", bhModule, &g_BetterHungerAnim, status,
+                                    statusColor);
+        }
+        const float bottom = bhMin.y + bhSize.y;
+        ImGui::SetCursorScreenPos(ImVec2(x, bottom + Px(10.0f)));
+        ImGui::Dummy(ImVec2(width, Px(2.0f)));
+    }
 }
 
 void DrawPvPTab() {

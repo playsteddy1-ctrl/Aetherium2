@@ -93,6 +93,7 @@ add_library(Aetherium SHARED
     src/mc/modules/freelook.cpp
     src/mc/modules/toggle_sprint.cpp
     src/mc/modules/ping_coordinates.cpp
+    src/mc/modules/better_hunger.cpp
 )
 
 target_include_directories(Aetherium PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

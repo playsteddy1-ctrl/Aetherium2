@@ -1,6 +1,7 @@
 #include "mc/modules/modules.h"
 
 #include "mc/module.h"
+#include "mc/modules/better_hunger.h"
 #include "mc/modules/freelook.h"
 #include "mc/modules/java_zoom.h"
 #include "mc/modules/ping_coordinates.h"
@@ -18,6 +19,7 @@ void RegisterBuiltinModules() {
         mgr.Register(std::make_unique<JavaZoomModule>());
         mgr.Register(std::make_unique<FreelookModule>());
         mgr.Register(std::make_unique<ToggleSprintModule>());
+        mgr.Register(std::make_unique<BetterHungerModule>());
         mgr.Register(std::make_unique<PingCoordinatesModule>());
     });
 }
