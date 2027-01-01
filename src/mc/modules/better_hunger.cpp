@@ -75,8 +75,14 @@ void BetterHungerModule::OnTick() {
         g_Sample.guiScale = state.guiScale;
         g_Sample.rawWidth = state.guiWidth;
         g_Sample.rawHeight = state.guiHeight;
+        g_Sample.stage = state.stage;
+        g_Sample.componentHash = state.componentHash;
+        g_Sample.mapKeyCount = state.mapKeyCount;
     } else {
         g_Sample.valid = false;
+        g_Sample.stage = state.stage;
+        g_Sample.componentHash = state.componentHash;
+        g_Sample.mapKeyCount = state.mapKeyCount;
     }
 }
 
@@ -93,14 +99,20 @@ void BetterHungerModule::OnRender() {
     {
         ImGuiIO& dbgIo = ImGui::GetIO();
         ImDrawList* dbgDl = ImGui::GetForegroundDrawList();
-        char dbg[192] = {};
+        char dbg[224] = {};
         if (g_Sample.valid) {
             std::snprintf(dbg, sizeof(dbg),
-                          "BH dbg | ok | h=%.2f sat=%.2f | guiScale=%.3f | disp=%.0fx%.0f | gameGui=%.0fx%.0f",
+                          "BH dbg | ok | h=%.2f sat=%.2f | guiScale=%.3f | disp=%.0fx%.0f | gameGui=%.0fx%.0f | "
+                          "hash=0x%08X keys=%d",
                           g_Sample.hunger, g_Sample.saturation, g_Sample.guiScale, dbgIo.DisplaySize.x,
-                          dbgIo.DisplaySize.y, g_Sample.rawWidth, g_Sample.rawHeight);
+                          dbgIo.DisplaySize.y, g_Sample.rawWidth, g_Sample.rawHeight, g_Sample.componentHash,
+                          g_Sample.mapKeyCount);
         } else {
-            std::snprintf(dbg, sizeof(dbg), "BH dbg | READ FAILED (see Aetherium.log in TEMP)");
+            static const char* const kStageNames[5] = { "ok", "no player", "no component", "bad map layout",
+                                                         "attrs not validated" };
+            const int stageIdx = g_Sample.stage >= 0 && g_Sample.stage <= 4 ? g_Sample.stage : 4;
+            std::snprintf(dbg, sizeof(dbg), "BH dbg | FAILED stage %d (%s) | hash=0x%08X keys=%d | see Aetherium.log",
+                          g_Sample.stage, kStageNames[stageIdx], g_Sample.componentHash, g_Sample.mapKeyCount);
         }
         const ImVec2 dbgPos(12.0f, 64.0f);
         const ImVec2 dbgShadow(dbgPos.x + 1.0f, dbgPos.y + 1.0f);

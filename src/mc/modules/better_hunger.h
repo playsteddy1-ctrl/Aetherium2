@@ -12,6 +12,10 @@ struct BetterHungerSample {
     float guiScale = 1.0f;  // game's live GUI scale (vanilla bar alignment)
     float rawWidth = 0.0f;  // GuiData framebuffer size (diagnostics)
     float rawHeight = 0.0f;
+    // Diagnostics mirrored from mc::HungerState (temporary on-screen readout).
+    int stage = 0;                    // 0 ok, 1 no player, 2 no component, 3 bad map, 4 no attributes
+    unsigned int componentHash = 0;   // entt type hash the map was found under
+    int mapKeyCount = 0;              // attribute IDs present in the map
 };
 
 // Latest sample for other modules/UI to query.

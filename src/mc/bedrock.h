@@ -96,10 +96,18 @@ struct HungerState {
     // compares it against its own swapchain size).
     float guiWidth = 0.0f;
     float guiHeight = 0.0f;
+    // ---- Diagnostics for the temporary on-screen readout ----------------
+    int stage = 0;            // 0 ok, 1 no player, 2 no component, 3 bad map, 4 no attributes
+    unsigned int componentHash = 0;   // entt type hash the component was found under
+    int mapKeyCount = 0;              // number of attribute IDs in the map
+    unsigned int mapKeys[16] = {};    // first attribute IDs (diagnostics)
 };
 
 // Reads the local player's hunger/saturation attributes (fault-protected).
-// Returns true when both attributes were resolved.
+// The reader discovers the attribute component by probing known entt type
+// hashes, then falls back to enumerating the registry's component storages
+// and validating the BaseAttributeMap structure. Returns true when both
+// attributes were resolved.
 bool ReadHungerState(HungerState& out);
 
 // Applies sprint input flags to the local player's MoveInputComponent.

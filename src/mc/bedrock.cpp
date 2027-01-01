@@ -32,16 +32,27 @@ constexpr std::size_t kCameraComponentSize = 0x128;
 constexpr std::uintptr_t kCameraFovOffset = 0x58;
 constexpr std::uint32_t kCameraPerspectiveComponentHash = 0xD5B28BF2u;
 constexpr std::size_t kCameraPerspectiveComponentSize = 4;
-// AttributesComponent / AttributeComponent entt type hashes (FNV-1a 32 of the
-// component type name). Both spellings are probed; the flat_map structure and
-// attribute value ranges validate the hit.
-constexpr std::uint32_t kAttributesComponentHash = 0xFD3B0613u;
-constexpr std::uint32_t kAttributeComponentHash = 0x6B898BAAu;
+// AttributesComponent entt type hash candidates (FNV-1a 32 of the component
+// type name). All are probed; when none matches, the reader enumerates every
+// component storage in the registry and validates the BaseAttributeMap
+// structure, so the read works regardless of the registered name.
+constexpr std::uint32_t kAttributeComponentHashes[] = {
+    0xFD3B0613u, // AttributesComponent
+    0x6B898BAAu, // AttributeComponent
+    0xEC006255u, // ActorAttributeComponent
+    0x47818CCCu, // SyncedAttributeComponent
+    0x3032139Au, // MobAttributeComponent
+    0x6307F7EAu, // ActorAttributesComponent
+    0xF12355F2u, // AttributeListComponent
+    0x60931D8Au, // EntityAttributesComponent
+};
 constexpr std::size_t kAttributesComponentSize = 0x58; // BaseAttributeMap (88 bytes)
-constexpr std::uintptr_t kAttributeInstanceValueOffset = 0x88;
-// Bedrock attribute IDs: 1.21.13x+ uses hunger=2/saturation=3; older
-// builds use 1/2. Both pairs are tried and validated against the 0..20 range.
-constexpr std::uint32_t kHungerAttributeIds[2] = { 2u, 1u };
+// AttributeInstance current-value offsets known from public dumps, tried
+// before the structure scan: 1.20.4x 0x88, 1.20.3x/1.21.5x 0x84, 1.21.6x 0x7C.
+constexpr std::size_t kAttributeValueOffsetCandidates[] = { 0x88, 0x84, 0x7C };
+// Bedrock attribute ID pairs (hunger, saturation), tried in order and fully
+// validated: 1.21.11x reports 1/2, 1.20.4x reports 2/3.
+constexpr std::uint32_t kHungerAttributeIdPairs[][2] = { { 1u, 2u }, { 2u, 3u } };
 // GuiData::mGuiScale across layouts (float).
 constexpr std::int32_t kGuiScaleOffsets[] = { 0x5C, 0x4C };
 
@@ -2142,12 +2153,17 @@ bool ReadArmourState(ArmourState& out) {
 }
 
 
-// Reads one attribute value out of the BaseAttributeMap flat_map
-// (1.21.13x+ layout: keys vector at +0x00, values vector at +0x18). Keys are
-// attribute IDs; values are AttributeInstance slots whose current value lives
-// at +0x88. The stride is derived from the live vectors, never hardcoded.
-bool ReadAttributeFloat(void* attributeMap, std::uint32_t id, float& out) {
-    out = 0.0f;
+// BaseAttributeMap flat_map (1.21.13x+ layout): keys vector at +0x00,
+// values vector at +0x18. Describes the live map so the AttributeInstance
+// stride can be derived instead of hardcoded.
+struct AttributeMapLayout {
+    std::uintptr_t keysFirst = 0;
+    std::size_t keyCount = 0;
+    std::uintptr_t valsFirst = 0;
+    std::size_t stride = 0; // AttributeInstance slot size
+};
+
+bool ParseAttributeMapLayout(void* attributeMap, AttributeMapLayout& layout) {
     if (attributeMap == nullptr || !IsReadableMemory(attributeMap, kAttributesComponentSize)) {
         return false;
     }
@@ -2168,34 +2184,221 @@ bool ReadAttributeFloat(void* attributeMap, std::uint32_t id, float& out) {
     if (keyBytes == 0 || (keyBytes % sizeof(std::uint32_t)) != 0) {
         return false;
     }
-    const std::size_t count = keyBytes / sizeof(std::uint32_t);
-    if (count == 0 || count > 200) {
+    const std::size_t keyCount = keyBytes / sizeof(std::uint32_t);
+    if (keyCount == 0 || keyCount > 200) {
         return false;
     }
     const std::size_t valBytes = static_cast<std::size_t>(valsLast - valsFirst);
-    const std::size_t stride = valBytes / count;
+    const std::size_t stride = valBytes / keyCount;
     if (stride < 0x40 || stride > 0x200) {
         return false;
     }
-    for (std::size_t i = 0; i < count; ++i) {
+    layout.keysFirst = keysFirst;
+    layout.keyCount = keyCount;
+    layout.valsFirst = valsFirst;
+    layout.stride = stride;
+    return true;
+}
+
+std::uintptr_t FindAttributeInstance(const AttributeMapLayout& layout, std::uint32_t id) {
+    for (std::size_t i = 0; i < layout.keyCount; ++i) {
         std::uint32_t key = 0;
-        if (!SafeReadU32(reinterpret_cast<void*>(keysFirst + i * sizeof(std::uint32_t)), key)) {
-            return false;
+        if (!SafeReadU32(reinterpret_cast<void*>(layout.keysFirst + i * sizeof(std::uint32_t)), key)) {
+            return 0;
         }
         if (key == id) {
-            float value = 0.0f;
-            if (!SafeReadBytes(reinterpret_cast<void*>(valsFirst + i * stride + kAttributeInstanceValueOffset),
-                               &value, sizeof(value))) {
-                return false;
-            }
-            if (!std::isfinite(value)) {
-                return false;
-            }
-            out = value;
-            return true;
+            return layout.valsFirst + i * layout.stride;
         }
     }
-    return false;
+    return 0;
+}
+
+// Validates the (current, min, max, default) float quadruple every
+// AttributeInstance stores. Hunger and saturation both use max == 20 and
+// min == 0, which makes the shape distinctive enough to locate the value.
+bool LooksLikeAttributeQuadruple(const float f[4]) {
+    const float cur = f[0];
+    const float mn = f[1];
+    const float mx = f[2];
+    const float def = f[3];
+    if (!std::isfinite(cur) || !std::isfinite(mn) || !std::isfinite(mx) || !std::isfinite(def)) {
+        return false;
+    }
+    if (mn < 0.0f || mn > 1.0f) {
+        return false;
+    }
+    if (mx < 19.5f || mx > 20.5f) {
+        return false;
+    }
+    if (cur < mn || cur > mx) {
+        return false;
+    }
+    if (def < 0.0f || def > 20.5f) {
+        return false;
+    }
+    return true;
+}
+
+// Locates the current-value offset inside an AttributeInstance: known dump
+// offsets first, then a full quadruple scan of the slot.
+std::size_t FindAttributeValueOffset(void* instance, std::size_t stride) {
+    if (instance == nullptr || stride < 16 || !IsReadableMemory(instance, stride)) {
+        return static_cast<std::size_t>(-1);
+    }
+    for (std::size_t offset : kAttributeValueOffsetCandidates) {
+        if (offset + 16 > stride) {
+            continue;
+        }
+        float f[4] = {};
+        if (SafeReadBytes(static_cast<unsigned char*>(instance) + offset, f, sizeof(f)) &&
+            LooksLikeAttributeQuadruple(f)) {
+            return offset;
+        }
+    }
+    for (std::size_t offset = 0; offset + 16 <= stride; offset += 4) {
+        float f[4] = {};
+        if (!SafeReadBytes(static_cast<unsigned char*>(instance) + offset, f, sizeof(f))) {
+            break;
+        }
+        if (LooksLikeAttributeQuadruple(f)) {
+            return offset;
+        }
+    }
+    return static_cast<std::size_t>(-1);
+}
+
+bool ReadAttributeAtOffset(std::uintptr_t instance, std::size_t stride, std::size_t valueOffset, float& out) {
+    out = 0.0f;
+    if (instance == 0 || valueOffset == static_cast<std::size_t>(-1) || valueOffset + 16 > stride) {
+        return false;
+    }
+    float f[4] = {};
+    if (!SafeReadBytes(reinterpret_cast<void*>(instance + valueOffset), f, sizeof(f))) {
+        return false;
+    }
+    if (!LooksLikeAttributeQuadruple(f)) {
+        return false;
+    }
+    out = f[0];
+    return true;
+}
+
+// Reads hunger + saturation out of a BaseAttributeMap. Both known attribute
+// ID pairs are tried; a saturation default of exactly 5.0 (Bedrock's
+// player.saturation default) prefers the correct pair when both validate.
+bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation) {
+    AttributeMapLayout layout;
+    if (!ParseAttributeMapLayout(attributeMap, layout)) {
+        return false;
+    }
+    float bestHunger = 0.0f;
+    float bestSaturation = 0.0f;
+    bool haveBest = false;
+    bool bestHasSatDefault = false;
+    for (const auto& pair : kHungerAttributeIdPairs) {
+        const std::uintptr_t hungerInstance = FindAttributeInstance(layout, pair[0]);
+        const std::uintptr_t satInstance = FindAttributeInstance(layout, pair[1]);
+        if (hungerInstance == 0 || satInstance == 0) {
+            continue;
+        }
+        const std::size_t valueOffset =
+            FindAttributeValueOffset(reinterpret_cast<void*>(hungerInstance), layout.stride);
+        if (valueOffset == static_cast<std::size_t>(-1)) {
+            continue;
+        }
+        float h = 0.0f;
+        float s = 0.0f;
+        if (!ReadAttributeAtOffset(hungerInstance, layout.stride, valueOffset, h) ||
+            !ReadAttributeAtOffset(satInstance, layout.stride, valueOffset, s)) {
+            continue;
+        }
+        float satQuad[4] = {};
+        SafeReadBytes(reinterpret_cast<void*>(satInstance + valueOffset), satQuad, sizeof(satQuad));
+        const bool hasSatDefault = std::fabs(satQuad[3] - 5.0f) < 0.01f;
+        if (!haveBest || (hasSatDefault && !bestHasSatDefault)) {
+            bestHunger = h;
+            bestSaturation = s;
+            haveBest = true;
+            bestHasSatDefault = hasSatDefault;
+        }
+        if (bestHasSatDefault) {
+            break;
+        }
+    }
+    if (!haveBest) {
+        return false;
+    }
+    hunger = bestHunger;
+    saturation = bestSaturation;
+    return true;
+}
+
+// Enumerates every component storage in the actor's registry (entt dense
+// node list) and returns the first storage whose component for this entity
+// parses as a hunger/saturation map. Makes the read independent of the
+// registered component name. `foundHash` receives the discovered type hash.
+void* FindAttributeMapByEnumeration(void* player, std::uint32_t& foundHash) {
+    foundHash = 0;
+    void* registry = SafeReadPointer(static_cast<unsigned char*>(player) + 0x10);
+    if (registry == nullptr || !IsReadableMemory(registry, 0x78)) {
+        return nullptr;
+    }
+    std::uint32_t entity = 0;
+    if (!SafeReadU32(static_cast<unsigned char*>(player) + 0x18, entity)) {
+        return nullptr;
+    }
+    struct NodeLayout {
+        std::size_t nodesBeginOff;
+        std::size_t nodesEndOff;
+    };
+    const NodeLayout layouts[] = { { 0x68, 0x70 }, { 0x50, 0x58 } }; // 1.26.71, legacy
+    for (const NodeLayout& nodeLayout : layouts) {
+        std::uintptr_t nodesBegin = 0;
+        std::uintptr_t nodesEnd = 0;
+        if (!SafeReadBytes(static_cast<unsigned char*>(registry) + nodeLayout.nodesBeginOff, &nodesBegin,
+                           sizeof(nodesBegin)) ||
+            !SafeReadBytes(static_cast<unsigned char*>(registry) + nodeLayout.nodesEndOff, &nodesEnd,
+                           sizeof(nodesEnd))) {
+            continue;
+        }
+        if (nodesBegin == 0 || nodesEnd <= nodesBegin) {
+            continue;
+        }
+        const std::uintptr_t nodeSpan = nodesEnd - nodesBegin;
+        if ((nodeSpan % 0x20) != 0) {
+            continue;
+        }
+        const std::size_t nodeCount = static_cast<std::size_t>(nodeSpan / 0x20);
+        if (nodeCount == 0 || nodeCount > 0x100000) {
+            continue;
+        }
+        if (!IsReadableMemory(reinterpret_cast<void*>(nodesBegin), nodeSpan)) {
+            continue;
+        }
+        float hunger = 0.0f;
+        float saturation = 0.0f;
+        for (std::size_t i = 0; i < nodeCount; ++i) {
+            const std::uintptr_t node = nodesBegin + i * 0x20;
+            std::uint32_t id = 0;
+            if (!SafeReadU32(reinterpret_cast<void*>(node + 0x8), id)) {
+                continue;
+            }
+            void* storage = SafeReadPointer(reinterpret_cast<void*>(node + 0x10));
+            if (storage == nullptr) {
+                continue;
+            }
+            void* component = LookupComponent(storage, entity, kAttributesComponentSize);
+            if (component == nullptr) {
+                continue;
+            }
+            if (ReadHungerFromMap(component, hunger, saturation)) {
+                foundHash = id;
+                return component;
+            }
+        }
+        return nullptr; // layout validated; do not fall through to legacy
+    }
+    return nullptr;
 }
 
 // Derives the live GUI scale from GuiData by dividing the raw framebuffer
@@ -2280,46 +2483,69 @@ bool ReadHungerState(HungerState& out) {
     EnsureSignatures();
     void* player = ResolveLocalPlayerForModule();
     if (player == nullptr) {
+        out.stage = 1;
+        static ULONGLONG lastPlayerLog = 0;
+        if (ThrottleLog(lastPlayerLog)) {
+            Log("MC Hunger: local player unavailable");
+        }
         return false;
     }
 
     void* attributeMap = nullptr;
-    for (std::uint32_t hash : { kAttributesComponentHash, kAttributeComponentHash }) {
+    std::uint32_t foundHash = 0;
+    for (std::uint32_t hash : kAttributeComponentHashes) {
         attributeMap = LookupActorComponent(player, hash, kAttributesComponentSize);
         if (attributeMap != nullptr) {
+            foundHash = hash;
             break;
         }
     }
     if (attributeMap == nullptr) {
-        static ULONGLONG lastAttrLog = 0;
-        if (ThrottleLog(lastAttrLog)) {
-            Log("MC Hunger: AttributesComponent not resolved for the local player");
+        attributeMap = FindAttributeMapByEnumeration(player, foundHash);
+        if (attributeMap != nullptr) {
+            Log("MC Hunger: attribute map found by enumeration, type hash 0x%08X", foundHash);
+        }
+    }
+    if (attributeMap == nullptr) {
+        out.stage = 2;
+        static ULONGLONG lastCompLog = 0;
+        if (ThrottleLog(lastCompLog)) {
+            Log("MC Hunger: attribute component not found (hashes + enumeration)");
         }
         return false;
+    }
+    out.componentHash = foundHash;
+
+    AttributeMapLayout layout;
+    if (!ParseAttributeMapLayout(attributeMap, layout)) {
+        out.stage = 3;
+        static ULONGLONG lastMapLog = 0;
+        if (ThrottleLog(lastMapLog)) {
+            Log("MC Hunger: BaseAttributeMap layout did not parse (hash=0x%08X)", foundHash);
+        }
+        return false;
+    }
+    out.mapKeyCount = static_cast<int>(layout.keyCount);
+    for (std::size_t i = 0; i < layout.keyCount && i < 16; ++i) {
+        std::uint32_t key = 0;
+        if (SafeReadU32(reinterpret_cast<void*>(layout.keysFirst + i * sizeof(std::uint32_t)), key)) {
+            out.mapKeys[i] = key;
+        }
     }
 
-    for (std::uint32_t hungerId : kHungerAttributeIds) {
-        float hunger = 0.0f;
-        float saturation = 0.0f;
-        if (!ReadAttributeFloat(attributeMap, hungerId, hunger) ||
-            !ReadAttributeFloat(attributeMap, hungerId + 1, saturation)) {
-            continue;
-        }
-        if (hunger < 0.0f || hunger > 20.0f || saturation < 0.0f || saturation > 20.0f) {
-            continue;
-        }
-        out.hunger = hunger;
-        out.saturation = saturation;
-        out.valid = true;
-        break;
-    }
-    if (!out.valid) {
-        static ULONGLONG lastRangeLog = 0;
-        if (ThrottleLog(lastRangeLog)) {
-            Log("MC Hunger: attributes found but values failed validation");
+    float hunger = 0.0f;
+    float saturation = 0.0f;
+    if (!ReadHungerFromMap(attributeMap, hunger, saturation)) {
+        out.stage = 4;
+        static ULONGLONG lastAttrLog = 0;
+        if (ThrottleLog(lastAttrLog)) {
+            Log("MC Hunger: map parsed (%d keys) but hunger/saturation did not validate", out.mapKeyCount);
         }
         return false;
     }
+    out.hunger = hunger;
+    out.saturation = saturation;
+    out.valid = true;
 
     void* client = GetClientInstance();
     if (client != nullptr) {
