@@ -2298,9 +2298,16 @@ bool ReadAttributeAtOffset(std::uintptr_t instance, std::size_t stride, std::siz
     if (!LooksLikeAttributeQuadruple(f)) {
         return false;
     }
-    // Same combined layout rule as ReadHungerFromMap: a zero first float with
-    // a non-zero fourth float means the live value lives in the fourth slot.
-    out = (f[0] == 0.0f && f[3] != 0.0f) ? f[3] : f[0];
+    // Same value rule as ReadHungerFromMap: prefer the +24 live float (the
+    // window's 4th float is the constant DEFAULT on this build), with the
+    // epsilon-based window fallback for layouts where it lives in slot 1/4.
+    float live = 0.0f;
+    if (SafeReadBytes(reinterpret_cast<void*>(instance + valueOffset + 24), &live, sizeof(live)) &&
+        std::isfinite(live) && live >= f[1] && live <= f[2]) {
+        out = live;
+        return true;
+    }
+    out = (std::fabs(f[0]) < 0.001f && std::fabs(f[3]) > 0.001f) ? f[3] : f[0];
     return true;
 }
 
@@ -2332,6 +2339,10 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, uns
         bool valid = false;
         std::uintptr_t instance = 0;
         std::size_t valueOffset = 0;
+        float live = 0.0f;      // float 24 bytes past the window: the actual
+                                // live current (the window's 4th float is the
+                                // DEFAULT - constant across sessions)
+        bool liveValid = false;
     };
     Entry entries[32] = {};
     int entryCount = 0;
@@ -2352,18 +2363,34 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, uns
         e.valueOffset = valueOffset;
         if (SafeReadBytes(reinterpret_cast<void*>(instance + valueOffset), e.f, sizeof(e.f))) {
             e.valid = true;
+            // The live current sits 24 bytes past the window start. Proven by
+            // the raw dumps: +12 (window 4th float) never changes across
+            // sessions (5 for key 3, 0 for key 4 - the DEFAULT), while +24
+            // tracks the game state (11.60 -> 0.00 for saturation after the
+            // player ate then sprinted, 0.07 -> 0.62 for exhaustion).
+            float live = 0.0f;
+            if (SafeReadBytes(reinterpret_cast<void*>(instance + valueOffset + 24), &live, sizeof(live)) &&
+                std::isfinite(live) && live >= e.f[1] && live <= e.f[2]) {
+                e.live = live;
+                e.liveValid = true;
+            }
             ++entryCount;
         }
     }
 
-    // The validated window on this build is (junk=0, min, max, CURRENT): the
-    // live value is the fourth float, proven by the read breaking the moment
-    // the player's hunger/saturation deviated from full. Classic layouts use
-    // (current, min, max, default) where the first float is the live value.
-    // The combined rule covers both: a zero first float with a non-zero
-    // fourth float means the value moved to the fourth slot.
+    // Value resolution order:
+    //   1. The +24 live float (this build's true current).
+    //   2. Window 4th float when the 1st is a near-zero junk float (the
+    //      classic 'current moved to slot 4' guess; kept as fallback).
+    //   3. Window 1st float. Note the 1st float can be a tiny non-zero
+    //      denormal (prints as 0.0 with %.1f) - compare with an epsilon,
+    //      never with == (that exact-zero check is what broke the (2,3)
+    //      pair and sent the read to (3,4) in the first place).
     const auto currentValue = [](const Entry& e) -> float {
-        if (e.f[0] == 0.0f && e.f[3] != 0.0f) {
+        if (e.liveValid) {
+            return e.live;
+        }
+        if (std::fabs(e.f[0]) < 0.001f && std::fabs(e.f[3]) > 0.001f) {
             return e.f[3];
         }
         return e.f[0];
@@ -2383,9 +2410,11 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, uns
         int used = 0;
         used += std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used),
                               "MC Hunger: attribute dump (%d):", entryCount);
-        for (int i = 0; i < entryCount && used > 0 && used < static_cast<int>(sizeof(line)) - 48; ++i) {
+        for (int i = 0; i < entryCount && used > 0 && used < static_cast<int>(sizeof(line)) - 64; ++i) {
+            // f0 prints with %g so tiny denormals are visible (a 0.0-looking
+            // first float that is not exactly zero broke the old rule).
             used += std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used),
-                                 " [%u:%.1f/%.1f/%.1f/%.1f c%.1f]", entries[i].key, entries[i].f[0],
+                                 " [%u:%g/%.1f/%.1f/%.1f L%.2f]", entries[i].key, entries[i].f[0],
                                  entries[i].f[1], entries[i].f[2], entries[i].f[3], currentValue(entries[i]));
         }
         Log("%s", line);
@@ -2444,9 +2473,16 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, uns
             break;
         }
         if (hungerEntry == nullptr && lockMissCount >= 3) {
-            lockedHungerKey = 0;
-            lockedSatKey = 0;
-            lockMissCount = 0;
+            if (hardLocked) {
+                // The hard lock is permanent on this version: misses are the
+                // expected transient state while eating (key 3's window fails
+                // validation for ~13s during map mutation), not a wrong lock.
+                lockMissCount = 0;
+            } else {
+                lockedHungerKey = 0;
+                lockedSatKey = 0;
+                lockMissCount = 0;
+            }
         }
     }
 
@@ -2509,14 +2545,14 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, uns
                 char line[1024] = {};
                 int used = std::snprintf(line, sizeof(line), "MC Hunger: key %u slot floats (rel. to value):",
                                          e->key);
-                for (int j = -8; j <= 16 && used > 0 && used < static_cast<int>(sizeof(line)) - 16; ++j) {
+                for (int j = -8; j <= 24 && used > 0 && used < static_cast<int>(sizeof(line)) - 16; ++j) {
                     float v = 0.0f;
                     if (!SafeReadBytes(reinterpret_cast<void*>(e->instance + e->valueOffset + j * 4), &v,
                                        sizeof(v))) {
                         break;
                     }
                     used += std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used),
-                                         j == 0 ? " [%d:%.2f]" : " %d:%.2f", j * 4, v);
+                                         j == 0 ? " [%d:%g]" : " %d:%g", j * 4, v);
                 }
                 Log("%s", line);
             }
