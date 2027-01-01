@@ -2298,7 +2298,9 @@ bool ReadAttributeAtOffset(std::uintptr_t instance, std::size_t stride, std::siz
     if (!LooksLikeAttributeQuadruple(f)) {
         return false;
     }
-    out = f[0];
+    // Same combined layout rule as ReadHungerFromMap: a zero first float with
+    // a non-zero fourth float means the live value lives in the fourth slot.
+    out = (f[0] == 0.0f && f[3] != 0.0f) ? f[3] : f[0];
     return true;
 }
 
@@ -2330,9 +2332,6 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, uns
         bool valid = false;
         std::uintptr_t instance = 0;
         std::size_t valueOffset = 0;
-        float alt = 0.0f;     // float 16 bytes after the window (real current
-                              // when the layout is (junk, min, max, def, cur))
-        bool altValid = false;
     };
     Entry entries[32] = {};
     int entryCount = 0;
@@ -2353,81 +2352,85 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, uns
         e.valueOffset = valueOffset;
         if (SafeReadBytes(reinterpret_cast<void*>(instance + valueOffset), e.f, sizeof(e.f))) {
             e.valid = true;
-            float alt = 0.0f;
-            if (SafeReadBytes(reinterpret_cast<void*>(instance + valueOffset + 16), &alt, sizeof(alt)) &&
-                std::isfinite(alt) && alt >= e.f[1] && alt <= e.f[2]) {
-                e.alt = alt;
-                e.altValid = true;
-            }
             ++entryCount;
         }
     }
 
-    // One-time dump of every attribute quad so the log shows exactly what
-    // the map contains (key: current/min/max/default, plus the +16 candidate).
+    // The validated window on this build is (junk=0, min, max, CURRENT): the
+    // live value is the fourth float, proven by the read breaking the moment
+    // the player's hunger/saturation deviated from full. Classic layouts use
+    // (current, min, max, default) where the first float is the live value.
+    // The combined rule covers both: a zero first float with a non-zero
+    // fourth float means the value moved to the fourth slot.
+    const auto currentValue = [](const Entry& e) -> float {
+        if (e.f[0] == 0.0f && e.f[3] != 0.0f) {
+            return e.f[3];
+        }
+        return e.f[0];
+    };
+
+    // One-time dump of every attribute window plus the resolved current, so
+    // the log shows exactly what the map contains (key: f0/f1/f2/f3 -> cur).
     static bool dumpedOnce = false;
     if (!dumpedOnce) {
         dumpedOnce = true;
         char line[1024] = {};
         int used = 0;
-        used += std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used), "MC Hunger: attribute dump (%d):", entryCount);
+        used += std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used),
+                              "MC Hunger: attribute dump (%d):", entryCount);
         for (int i = 0; i < entryCount && used > 0 && used < static_cast<int>(sizeof(line)) - 48; ++i) {
             used += std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used),
-                                 " [%u:%.1f/%.1f/%.1f/%.1f%s%.1f]", entries[i].key, entries[i].f[0], entries[i].f[1],
-                                 entries[i].f[2], entries[i].f[3], entries[i].altValid ? " a:" : "",
-                                 entries[i].altValid ? entries[i].alt : 0.0f);
+                                 " [%u:%.1f/%.1f/%.1f/%.1f c%.1f]", entries[i].key, entries[i].f[0],
+                                 entries[i].f[1], entries[i].f[2], entries[i].f[3], currentValue(entries[i]));
         }
         Log("%s", line);
     }
 
-    // Resolves the current value for an entry. Classic builds lay the fields
-    // out as (current, min, max, default) - the window's first float IS the
-    // current. Newer builds store (junk, min, max, default, current): the
-    // first validating window then reads current==0 against a non-zero
-    // default while the real current sits 16 bytes later. When exactly that
-    // pathology appears (window current 0, default non-zero, +16 candidate
-    // in range and non-zero), trust the +16 candidate instead.
-    const auto currentValue = [](const Entry& e) -> float {
-        if (e.f[0] == 0.0f && e.f[3] > 0.0f && e.altValid && e.alt != 0.0f) {
-            return e.alt;
-        }
-        return e.f[0];
-    };
-
-    const auto isSaturation = [](const Entry& e) {
-        return e.valid && std::fabs(e.f[2] - 20.0f) < 0.5f && std::fabs(e.f[3] - 5.0f) < 0.01f;
-    };
-    const auto isHungerSignature = [](const Entry& e) {
-        return e.valid && std::fabs(e.f[1]) < 0.01f && std::fabs(e.f[2] - 20.0f) < 0.5f && std::fabs(e.f[3] - 20.0f) < 0.01f;
-    };
-
-    // Saturation is unambiguous (default 5 with max 20).
-    const Entry* sat = nullptr;
+    // Food-scale candidates: min ~0 and max ~20. This set contains health,
+    // hunger, saturation, absorption and (when clamped) exhaustion - all
+    // tracked on the same 0..20 range.
+    bool foodScale[32] = {};
     for (int i = 0; i < entryCount; ++i) {
-        if (isSaturation(entries[i])) {
-            sat = &entries[i];
-            break; // map keys are sorted; the first hit is the smallest ID
-        }
+        foodScale[i] = entries[i].valid && std::fabs(entries[i].f[1]) < 0.01f &&
+                      std::fabs(entries[i].f[2] - 20.0f) < 0.5f;
     }
 
+    // Hunger and saturation are adjacent keys in every known dump (8/9 on
+    // this build). Among adjacent food-scale pairs, apply two rules:
+    //   * the second member must not exceed the first (saturation can never
+    //     exceed hunger - this also rejects the (saturation, exhaustion)
+    //     pair whenever exhaustion outranks saturation),
+    //   * an exact 5.0 second member wins outright (fresh-world saturation),
+    //     otherwise the pair with the larger second member wins (saturation
+    //     is normally above the near-zero absorption/exhaustion readings).
     const Entry* hungerEntry = nullptr;
-    if (sat != nullptr) {
-        // Hunger sits at the adjacent lower ID in every public dump.
-        for (int i = 0; i < entryCount; ++i) {
-            if (entries[i].key == sat->key - 1 && isHungerSignature(entries[i])) {
-                hungerEntry = &entries[i];
-                break;
-            }
+    const Entry* sat = nullptr;
+    bool haveExactFive = false;
+    float bestSecond = -1.0f;
+    for (int i = 0; i + 1 < entryCount; ++i) {
+        if (!foodScale[i] || !foodScale[i + 1]) {
+            continue;
         }
-        if (hungerEntry == nullptr) {
-            // Fall back to the smallest hunger-signature ID (health shares
-            // the shape but its ID is higher than hunger's in every dump).
-            for (int i = 0; i < entryCount; ++i) {
-                if (isHungerSignature(entries[i]) && entries[i].key != sat->key) {
-                    hungerEntry = &entries[i];
-                    break;
-                }
-            }
+        if (entries[i + 1].key != entries[i].key + 1) {
+            continue; // not adjacent
+        }
+        const float first = currentValue(entries[i]);
+        const float second = currentValue(entries[i + 1]);
+        if (second > first + 0.01f) {
+            continue; // violates saturation <= hunger
+        }
+        const bool exactFive = std::fabs(second - 5.0f) < 0.01f;
+        if (exactFive && !haveExactFive) {
+            hungerEntry = &entries[i];
+            sat = &entries[i + 1];
+            haveExactFive = true;
+            bestSecond = second;
+            continue;
+        }
+        if (!haveExactFive && second > bestSecond) {
+            bestSecond = second;
+            hungerEntry = &entries[i];
+            sat = &entries[i + 1];
         }
     }
 
