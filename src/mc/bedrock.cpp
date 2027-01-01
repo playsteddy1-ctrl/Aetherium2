@@ -2328,6 +2328,11 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, uns
         unsigned int key = 0;
         float f[4] = {};
         bool valid = false;
+        std::uintptr_t instance = 0;
+        std::size_t valueOffset = 0;
+        float alt = 0.0f;     // float 16 bytes after the window (real current
+                              // when the layout is (junk, min, max, def, cur))
+        bool altValid = false;
     };
     Entry entries[32] = {};
     int entryCount = 0;
@@ -2344,26 +2349,50 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, uns
         }
         Entry& e = entries[entryCount];
         e.key = key;
+        e.instance = instance;
+        e.valueOffset = valueOffset;
         if (SafeReadBytes(reinterpret_cast<void*>(instance + valueOffset), e.f, sizeof(e.f))) {
             e.valid = true;
+            float alt = 0.0f;
+            if (SafeReadBytes(reinterpret_cast<void*>(instance + valueOffset + 16), &alt, sizeof(alt)) &&
+                std::isfinite(alt) && alt >= e.f[1] && alt <= e.f[2]) {
+                e.alt = alt;
+                e.altValid = true;
+            }
             ++entryCount;
         }
     }
 
     // One-time dump of every attribute quad so the log shows exactly what
-    // the map contains (key: current/min/max/default).
+    // the map contains (key: current/min/max/default, plus the +16 candidate).
     static bool dumpedOnce = false;
     if (!dumpedOnce) {
         dumpedOnce = true;
-        char line[512] = {};
+        char line[1024] = {};
         int used = 0;
         used += std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used), "MC Hunger: attribute dump (%d):", entryCount);
-        for (int i = 0; i < entryCount && used > 0 && used < static_cast<int>(sizeof(line)) - 32; ++i) {
-            used += std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used), " [%u:%.1f/%.1f/%.1f/%.1f]",
-                                 entries[i].key, entries[i].f[0], entries[i].f[1], entries[i].f[2], entries[i].f[3]);
+        for (int i = 0; i < entryCount && used > 0 && used < static_cast<int>(sizeof(line)) - 48; ++i) {
+            used += std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used),
+                                 " [%u:%.1f/%.1f/%.1f/%.1f%s%.1f]", entries[i].key, entries[i].f[0], entries[i].f[1],
+                                 entries[i].f[2], entries[i].f[3], entries[i].altValid ? " a:" : "",
+                                 entries[i].altValid ? entries[i].alt : 0.0f);
         }
         Log("%s", line);
     }
+
+    // Resolves the current value for an entry. Classic builds lay the fields
+    // out as (current, min, max, default) - the window's first float IS the
+    // current. Newer builds store (junk, min, max, default, current): the
+    // first validating window then reads current==0 against a non-zero
+    // default while the real current sits 16 bytes later. When exactly that
+    // pathology appears (window current 0, default non-zero, +16 candidate
+    // in range and non-zero), trust the +16 candidate instead.
+    const auto currentValue = [](const Entry& e) -> float {
+        if (e.f[0] == 0.0f && e.f[3] > 0.0f && e.altValid && e.alt != 0.0f) {
+            return e.alt;
+        }
+        return e.f[0];
+    };
 
     const auto isSaturation = [](const Entry& e) {
         return e.valid && std::fabs(e.f[2] - 20.0f) < 0.5f && std::fabs(e.f[3] - 5.0f) < 0.01f;
@@ -2403,8 +2432,30 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, uns
     }
 
     if (sat != nullptr && hungerEntry != nullptr) {
-        hunger = hungerEntry->f[0];
-        saturation = sat->f[0];
+        hunger = currentValue(*hungerEntry);
+        saturation = currentValue(*sat);
+        // One-time raw dump of both identified slots so the log shows the
+        // true field layout around the validating window (floats from
+        // window-0x20 to window+0x40, position of the window marked).
+        static bool rawDumped = false;
+        if (!rawDumped) {
+            rawDumped = true;
+            for (const Entry* e : { hungerEntry, sat }) {
+                char line[1024] = {};
+                int used = std::snprintf(line, sizeof(line), "MC Hunger: key %u slot floats (rel. to value):",
+                                         e->key);
+                for (int j = -8; j <= 16 && used > 0 && used < static_cast<int>(sizeof(line)) - 16; ++j) {
+                    float v = 0.0f;
+                    if (!SafeReadBytes(reinterpret_cast<void*>(e->instance + e->valueOffset + j * 4), &v,
+                                       sizeof(v))) {
+                        break;
+                    }
+                    used += std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used),
+                                         j == 0 ? " [%d:%.2f]" : " %d:%.2f", j * 4, v);
+                }
+                Log("%s", line);
+            }
+        }
         if (hungerKeyOut != nullptr) {
             *hungerKeyOut = hungerEntry->key;
         }
