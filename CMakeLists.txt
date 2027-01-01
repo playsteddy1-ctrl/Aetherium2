@@ -103,6 +103,8 @@ add_library(Aetherium SHARED
     src/mc/modules/better_hunger.cpp
     src/sdk/hit_color.cpp
     src/sdk/hit_color_stub.asm
+    src/sdk/block_outlines.cpp
+    src/sdk/block_outlines_stub.asm
 )
 
 target_include_directories(Aetherium PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

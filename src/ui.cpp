@@ -9,6 +9,7 @@
 #include "mc/modules/better_hunger.h"
 #include "mc/modules/modules.h"
 #include "render/motion_blur.h"
+#include "sdk/block_outlines.h"
 #include "sdk/hit_color.h"
 
 #include "imgui.h"
@@ -155,6 +156,10 @@ float g_MotionBlurWorldAnim = 1.0f;
 // Hit Color card toggle animations (master + Players Only setting).
 float g_HitColorAnim = 0.0f;
 float g_HitColorPlayersAnim = 0.0f;
+// Block Outlines card toggle animations (master + Box Fill / Chroma settings).
+float g_BlockOutlinesAnim = 0.0f;
+float g_BlockOutlinesFillAnim = 1.0f;
+float g_BlockOutlinesChromaAnim = 0.0f;
 // Live HUD metrics sampled once per rendered frame in DrawFrame().
 int g_DisplayFps = 0;
 int g_CpsLeft = 0;
@@ -181,6 +186,7 @@ constexpr float kDualScalePanelH = 152.0f;
 constexpr float kGlassPanelH = 70.0f;
 constexpr float kMotionBlurPanelH = 156.0f;
 constexpr float kHitColorPanelH = 338.0f;
+constexpr float kBlockOutlinesPanelH = 534.0f;
 constexpr float kArmourPanelH = 583.0f;
 
 bool IsSettingsOpen(const char* key) {
@@ -1892,6 +1898,161 @@ void DrawHitColorSettings(const CardGeometry& geo) {
     }
 }
 
+// Block Outlines gear panel: outline ColorEdit4 + synced opacity, Box Fill
+// toggle + fill ColorEdit4 + fill opacity, chroma cycle + speed and the five
+// colour presets. All state lives in the 26.71 SDK module
+// (block_outlines.h) and persists to JSON.
+void DrawBlockOutlinesSettings(const CardGeometry& geo) {
+    if (!geo.settingsOpen) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* labelFont = LabelFont();
+    ImFont* smallFont = SmallFont();
+    const float x = geo.settingsMin.x + Px(12.0f);
+    const float width = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
+    float y = geo.settingsMin.y + Px(12.0f);
+
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
+    y += Px(20.0f);
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted),
+                "Recolours the vanilla selection outline; adds an optional translucent fill.", nullptr, width);
+    y += Px(34.0f);
+
+    // ---- Outline color ----
+    float rgba[4] = {};
+    sdk::GetBlockOutlinesOutlineColor(rgba);
+    char hex[16] = {};
+    std::snprintf(hex, sizeof(hex), "#%02X%02X%02X",
+                  static_cast<int>(std::lround(std::clamp(rgba[0], 0.0f, 1.0f) * 255.0f)),
+                  static_cast<int>(std::lround(std::clamp(rgba[1], 0.0f, 1.0f) * 255.0f)),
+                  static_cast<int>(std::lround(std::clamp(rgba[2], 0.0f, 1.0f) * 255.0f)));
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Outline color", hex);
+    y += Px(17.0f);
+    ImGui::SetCursorScreenPos(ImVec2(x, y));
+    ImGui::SetNextItemWidth(width);
+    if (ImGui::ColorEdit4("##block_outlines_outline_picker", rgba,
+                          ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf)) {
+        sdk::SetBlockOutlinesOutlineColor(rgba[0], rgba[1], rgba[2], rgba[3]);
+    }
+    y += Px(34.0f);
+
+    const float opacity = sdk::GetBlockOutlinesOutlineOpacity();
+    char opacityText[16] = {};
+    std::snprintf(opacityText, sizeof(opacityText), "%d%%",
+                  static_cast<int>(std::lround(opacity * 100.0f)));
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Outline opacity", opacityText);
+    y += Px(17.0f);
+    float nextOpacity = opacity;
+    if (PillSliderFloat("##block_outlines_outline_opacity", ImVec2(x, y), width, &nextOpacity,
+                        sdk::kBlockOutlinesMinOpacity, sdk::kBlockOutlinesMaxOpacity)) {
+        sdk::SetBlockOutlinesOutlineOpacity(nextOpacity);
+    }
+    y += Px(34.0f);
+
+    // ---- Box fill toggle ----
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y + Px(5.0f)), Col(kMuted), "Box fill");
+    bool fillEnabled = sdk::IsBlockOutlinesFillEnabled();
+    ImGui::SetCursorScreenPos(ImVec2(geo.settingsMax.x - Px(12.0f) - Px(64.0f), y));
+    if (ToggleSwitch("##block_outlines_fill", &fillEnabled, &g_BlockOutlinesFillAnim)) {
+        sdk::SetBlockOutlinesFillEnabled(fillEnabled);
+    }
+    y += Px(38.0f);
+
+    // ---- Fill color ----
+    float fillRgba[4] = {};
+    sdk::GetBlockOutlinesFillColor(fillRgba);
+    char fillHex[16] = {};
+    std::snprintf(fillHex, sizeof(fillHex), "#%02X%02X%02X",
+                  static_cast<int>(std::lround(std::clamp(fillRgba[0], 0.0f, 1.0f) * 255.0f)),
+                  static_cast<int>(std::lround(std::clamp(fillRgba[1], 0.0f, 1.0f) * 255.0f)),
+                  static_cast<int>(std::lround(std::clamp(fillRgba[2], 0.0f, 1.0f) * 255.0f)));
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Fill color", fillHex);
+    y += Px(17.0f);
+    ImGui::SetCursorScreenPos(ImVec2(x, y));
+    ImGui::SetNextItemWidth(width);
+    if (ImGui::ColorEdit4("##block_outlines_fill_picker", fillRgba,
+                          ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf)) {
+        sdk::SetBlockOutlinesFillColor(fillRgba[0], fillRgba[1], fillRgba[2], fillRgba[3]);
+    }
+    y += Px(34.0f);
+
+    const float fillOpacity = sdk::GetBlockOutlinesFillOpacity();
+    char fillOpacityText[16] = {};
+    std::snprintf(fillOpacityText, sizeof(fillOpacityText), "%d%%",
+                  static_cast<int>(std::lround(fillOpacity * 100.0f)));
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Fill opacity", fillOpacityText);
+    y += Px(17.0f);
+    float nextFillOpacity = fillOpacity;
+    if (PillSliderFloat("##block_outlines_fill_opacity", ImVec2(x, y), width, &nextFillOpacity,
+                        sdk::kBlockOutlinesMinOpacity, sdk::kBlockOutlinesMaxOpacity)) {
+        sdk::SetBlockOutlinesFillOpacity(nextFillOpacity);
+    }
+    y += Px(34.0f);
+
+    // ---- Chroma ----
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y + Px(5.0f)), Col(kMuted), "Chroma rainbow");
+    bool chroma = sdk::IsBlockOutlinesChroma();
+    ImGui::SetCursorScreenPos(ImVec2(geo.settingsMax.x - Px(12.0f) - Px(64.0f), y));
+    if (ToggleSwitch("##block_outlines_chroma", &chroma, &g_BlockOutlinesChromaAnim)) {
+        sdk::SetBlockOutlinesChroma(chroma);
+    }
+    y += Px(38.0f);
+
+    const float chromaSpeed = sdk::GetBlockOutlinesChromaSpeed();
+    char speedText[16] = {};
+    std::snprintf(speedText, sizeof(speedText), "%.1fx", static_cast<double>(chromaSpeed));
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Chroma speed", speedText);
+    y += Px(17.0f);
+    float nextSpeed = chromaSpeed;
+    if (PillSliderFloat("##block_outlines_chroma_speed", ImVec2(x, y), width, &nextSpeed,
+                        sdk::kBlockOutlinesMinChromaSpeed, sdk::kBlockOutlinesMaxChromaSpeed)) {
+        sdk::SetBlockOutlinesChromaSpeed(nextSpeed);
+    }
+    y += Px(34.0f);
+
+    // ---- Presets ----
+    struct BlockOutlinesPreset {
+        const char* name;
+        float r;
+        float g;
+        float b;
+    };
+    static constexpr BlockOutlinesPreset kPresets[] = {
+        { "Aetherium Crimson", 239.0f / 255.0f, 68.0f / 255.0f, 68.0f / 255.0f },
+        { "Electric Cyan", 34.0f / 255.0f, 211.0f / 255.0f, 238.0f / 255.0f },
+        { "Emerald Mint", 52.0f / 255.0f, 211.0f / 255.0f, 153.0f / 255.0f },
+        { "Royal Violet", 139.0f / 255.0f, 92.0f / 255.0f, 246.0f / 255.0f },
+        { "Pure White", 1.0f, 1.0f, 1.0f },
+    };
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Presets", nullptr);
+    y += Px(17.0f);
+    const float presetGap = Px(4.0f);
+    const float presetH = Px(26.0f);
+    const float presetW = (width - presetGap) * 0.5f;
+    constexpr int kPresetCount = static_cast<int>(sizeof(kPresets) / sizeof(kPresets[0]));
+    for (int i = 0; i < kPresetCount; ++i) {
+        const int row = i / 2;
+        const int col = i % 2;
+        const bool selected = std::fabs(rgba[0] - kPresets[i].r) < 0.004f &&
+                              std::fabs(rgba[1] - kPresets[i].g) < 0.004f &&
+                              std::fabs(rgba[2] - kPresets[i].b) < 0.004f;
+        ImGui::SetCursorScreenPos(
+            ImVec2(x + static_cast<float>(col) * (presetW + presetGap),
+                   y + static_cast<float>(row) * (presetH + presetGap)));
+        if (OptionChip("##block_outlines_preset", kPresets[i].name, selected, ImVec2(presetW, presetH))) {
+            // Presets recolour both the outline and the fill while keeping
+            // each configured alpha.
+            sdk::SetBlockOutlinesOutlineColor(kPresets[i].r, kPresets[i].g, kPresets[i].b, opacity);
+            sdk::SetBlockOutlinesFillColor(kPresets[i].r, kPresets[i].g, kPresets[i].b, fillOpacity);
+        }
+    }
+    y += Px(3.0f * 26.0f + 2.0f * 4.0f + 10.0f);
+
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted),
+                "Requires the vanilla 'Outline Selection' video setting.", nullptr, width);
+}
+
 void DrawCardBottomNote(const ImVec2& cardMin, const ImVec2& cardSize, const char* left, const char* right) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImFont* body = SmallFont();
@@ -1913,6 +2074,71 @@ void DrawCenteredText(ImDrawList* dl, ImFont* font, float fontSize, const ImVec2
                 ImVec2(previewMin.x + (previewMax.x - previewMin.x - size.x) * 0.5f,
                        previewMin.y + (previewMax.y - previewMin.y - size.y) * 0.5f - Px(0.5f)),
                 color, text);
+}
+
+// Block Outlines preview: an isometric cube whose faces use the live (chroma
+// aware) fill color and whose edges use the outline color, with a centered
+// #HEX readout. Mirrors the Hit Color card's live swatch.
+void DrawBlockOutlinesPreview(ImDrawList* dl, const CardGeometry& geo, bool inWorld) {
+    const bool enabled = sdk::IsBlockOutlinesEnabled();
+    float outline[4] = {};
+    float fill[4] = {};
+    sdk::GetBlockOutlinesResolvedOutlineColor(outline);
+    sdk::GetBlockOutlinesResolvedFillColor(fill);
+
+    const float cx = (geo.previewMin.x + geo.previewMax.x) * 0.5f;
+    const float cy = (geo.previewMin.y + geo.previewMax.y) * 0.5f + Px(2.0f);
+    const float w = (geo.previewMax.x - geo.previewMin.x) * 0.24f;
+    const float h = (geo.previewMax.y - geo.previewMin.y) * 0.24f;
+    const ImVec2 a(cx - w, cy - h * 0.5f);
+    const ImVec2 b(cx, cy - h);
+    const ImVec2 c(cx + w, cy - h * 0.5f);
+    const ImVec2 d(cx, cy);
+    const ImVec2 e(cx - w, cy + h * 0.5f);
+    const ImVec2 f(cx, cy + h);
+    const ImVec2 g(cx + w, cy + h * 0.5f);
+
+    auto faceColor = [&](float mul) {
+        return ImGui::ColorConvertFloat4ToU32(ImVec4(std::clamp(fill[0] * mul, 0.0f, 1.0f),
+                                                     std::clamp(fill[1] * mul, 0.0f, 1.0f),
+                                                     std::clamp(fill[2] * mul, 0.0f, 1.0f), fill[3]));
+    };
+    dl->AddQuadFilled(a, d, f, e, faceColor(0.60f)); // left face
+    dl->AddQuadFilled(d, c, g, f, faceColor(0.84f)); // right face
+    dl->AddQuadFilled(a, b, c, d, faceColor(1.16f)); // top face
+
+    const ImU32 edge =
+        ImGui::ColorConvertFloat4ToU32(ImVec4(outline[0], outline[1], outline[2], outline[3]));
+    const float edgeW = Px(1.5f);
+    const ImVec2 topPts[4] = { a, b, c, d };
+    dl->AddPolyline(topPts, 4, edge, ImDrawFlags_Closed, edgeW);
+    const ImVec2 bottomPts[3] = { e, f, g };
+    dl->AddPolyline(bottomPts, 3, edge, ImDrawFlags_Closed, edgeW);
+    dl->AddLine(a, e, edge, edgeW);
+    dl->AddLine(d, f, edge, edgeW);
+    dl->AddLine(c, g, edge, edgeW);
+
+    const int r255 = static_cast<int>(std::lround(std::clamp(outline[0], 0.0f, 1.0f) * 255.0f));
+    const int g255 = static_cast<int>(std::lround(std::clamp(outline[1], 0.0f, 1.0f) * 255.0f));
+    const int b255 = static_cast<int>(std::lround(std::clamp(outline[2], 0.0f, 1.0f) * 255.0f));
+    char previewText[48] = {};
+    if (!enabled) {
+        std::snprintf(previewText, sizeof(previewText), "Block Outlines");
+    } else if (!inWorld) {
+        std::snprintf(previewText, sizeof(previewText), "World only");
+    } else if (!sdk::IsBlockOutlinesTargetingBlock()) {
+        std::snprintf(previewText, sizeof(previewText), "Target a block");
+    } else {
+        std::snprintf(previewText, sizeof(previewText), "#%02X%02X%02X  %d%%", r255, g255, b255,
+                      static_cast<int>(std::lround(std::clamp(outline[3], 0.0f, 1.0f) * 100.0f)));
+    }
+    // Contrast against the fill tint, like the Hit Color swatch text.
+    const float rawLum = 0.2126f * fill[0] + 0.7152f * fill[1] + 0.0722f * fill[2];
+    const float effectiveLum = fill[3] * rawLum + (1.0f - fill[3]) * 0.06f;
+    const ImVec4 textColor = effectiveLum > 0.62f ? ImVec4(0.03f, 0.04f, 0.06f, 1.0f) : kSilver;
+    ImFont* previewFont = PreviewTitleFont();
+    DrawCenteredText(dl, previewFont, previewFont->FontSize, geo.previewMin, geo.previewMax,
+                     !enabled ? Col(kMuted) : Col(textColor), previewText);
 }
 
 // ---------------------------------------------------------------------------
@@ -2469,8 +2695,32 @@ void DrawQolTab() {
                                 statusColor);
     }
 
-    const float bottom = cardsY + std::max(CardHeightForSettings(zoomKey, kInfoPanelH),
-                                           CardHeightForSettings(freeKey, kInfoPanelH));
+    const float row1Bottom = cardsY + std::max(CardHeightForSettings(zoomKey, kInfoPanelH),
+                                              CardHeightForSettings(freeKey, kInfoPanelH));
+    const float row2Y = row1Bottom + Px(12.0f);
+
+    // ---- Row 2: Block Outlines ----------------------------------------------
+    // Customizable RGBA selection outline tinted inside the 26.71
+    // LevelRendererPlayer selection-box renderers, plus an optional
+    // translucent DX12 box fill over the targeted block.
+    const char* blockKey = "block_outlines";
+    const ImVec2 blockMin(x, row2Y);
+    const ImVec2 blockSize(cardW, CardHeightForSettings(blockKey, kBlockOutlinesPanelH));
+    {
+        CardGeometry geo = DrawModuleCardShell(dl, blockMin, blockSize, blockKey, "Block Outlines",
+                                               "Custom RGBA selection outline + fill", kBlockOutlinesPanelH);
+        if (geo.settingsOpen) {
+            DrawBlockOutlinesSettings(geo);
+        }
+        DrawBlockOutlinesPreview(dl, geo, inWorld);
+        const bool enabled = sdk::IsBlockOutlinesEnabled();
+        const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
+        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
+        DrawApiCardToggleRow(blockMin, blockSize, "##block_outlines_toggle", &sdk::IsBlockOutlinesEnabled,
+                             &sdk::SetBlockOutlinesEnabled, &g_BlockOutlinesAnim, status, statusColor);
+    }
+
+    const float bottom = row2Y + blockSize.y;
     ImGui::SetCursorScreenPos(ImVec2(x, bottom + Px(10.0f)));
     ImGui::Dummy(ImVec2(width, Px(2.0f)));
 }

@@ -9,6 +9,7 @@
 #include "mc/bedrock.h"
 #include "mc/module.h"
 #include "render/motion_blur.h"
+#include "sdk/block_outlines.h"
 #include "ui.h"
 
 #include "imgui.h"
@@ -91,6 +92,11 @@ struct OverlayState {
     ID3D12RootSignature* spriteRootSig = nullptr;
     ID3D12PipelineState* spritePSO = nullptr;
     DXGI_FORMAT spritePsoFormat = DXGI_FORMAT_UNKNOWN;
+
+    // Block Outlines translucent box fill (pure DX12 projected pass).
+    ID3D12RootSignature* blockFillRootSig = nullptr;
+    ID3D12PipelineState* blockFillPSO = nullptr;
+    DXGI_FORMAT blockFillPsoFormat = DXGI_FORMAT_UNKNOWN;
 
     LARGE_INTEGER qpcFrequency{};
     LARGE_INTEGER lastFrameQpc{}; // per-frame dedup stamp
@@ -337,6 +343,9 @@ void ReleaseDeviceBoundObjects() {
     SafeRelease(g_Ov.spritePSO);
     SafeRelease(g_Ov.spriteRootSig);
     g_Ov.spritePsoFormat = DXGI_FORMAT_UNKNOWN;
+    SafeRelease(g_Ov.blockFillPSO);
+    SafeRelease(g_Ov.blockFillRootSig);
+    g_Ov.blockFillPsoFormat = DXGI_FORMAT_UNKNOWN;
     SafeRelease(g_Ov.cmdList);
     SafeRelease(g_Ov.cmdAllocator);
     SafeRelease(g_Ov.fence);
@@ -972,6 +981,191 @@ float4 PSMain(VSOut i) : SV_TARGET {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Block Outlines translucent box fill
+//
+// A tiny pure DX12 pass: the vertex shader builds the six faces of the
+// targeted block's AABB from SV_VertexID (no vertex buffer), transforms each
+// corner relative to the captured camera origin with the game's own combined
+// view-projection columns and the pixel shader outputs the resolved RGBA.
+// Alpha blending, no depth test, so the fill tints whatever the game already
+// rendered (world first, then motion blur, then Aetherium's UI).
+// ---------------------------------------------------------------------------
+
+bool EnsureBlockFillPipeline() {
+    if (g_Ov.device == nullptr || g_Ov.rtvFormat == DXGI_FORMAT_UNKNOWN) {
+        return false;
+    }
+    if (g_Ov.blockFillPSO != nullptr && g_Ov.blockFillRootSig != nullptr &&
+        g_Ov.blockFillPsoFormat == g_Ov.rtvFormat) {
+        return true;
+    }
+    SafeRelease(g_Ov.blockFillPSO);
+    g_Ov.blockFillPsoFormat = DXGI_FORMAT_UNKNOWN;
+
+    // 7 float4 root constants: clip x/y/w rows, camera origin, block low/high
+    // corners and the fill color. 28 32-bit values.
+    static const char* const kBlockFillShader = R"(
+cbuffer BlockFillConstants : register(b0) {
+    float4 gCol0;
+    float4 gCol1;
+    float4 gCol3;
+    float4 gOrigin;
+    float4 gLow;
+    float4 gHigh;
+    float4 gColor;
+};
+// Corner index bits: 1 = high x, 2 = high y, 4 = high z.
+static const uint kFaceIndices[36] = {
+    0, 1, 3,  0, 3, 2,   // -x
+    4, 6, 7,  4, 7, 5,   // +x
+    0, 4, 5,  0, 5, 1,   // -y
+    2, 3, 7,  2, 7, 6,   // +y
+    0, 2, 6,  0, 6, 4,   // -z
+    1, 5, 7,  1, 7, 3,   // +z
+};
+struct VSOut {
+    float4 pos : SV_POSITION;
+};
+VSOut VSMain(uint id : SV_VertexID) {
+    const uint c = kFaceIndices[id];
+    const float3 corner = float3((c & 1) != 0u ? gHigh.x : gLow.x,
+                                 (c & 2) != 0u ? gHigh.y : gLow.y,
+                                 (c & 4) != 0u ? gHigh.z : gLow.z);
+    const float4 d = float4(corner - gOrigin.xyz, 1.0);
+    VSOut o;
+    o.pos = float4(dot(d, gCol0), dot(d, gCol1), 0.0, dot(d, gCol3));
+    return o;
+}
+float4 PSMain(VSOut i) : SV_TARGET {
+    return gColor;
+}
+)";
+
+    if (g_Ov.blockFillRootSig == nullptr) {
+        D3D12_ROOT_PARAMETER params[1] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.ShaderRegister = 0;
+        params[0].Constants.RegisterSpace = 0;
+        params[0].Constants.Num32BitValues = 28;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
+        rsDesc.NumParameters = 1;
+        rsDesc.pParameters = params;
+        rsDesc.NumStaticSamplers = 0;
+        rsDesc.pStaticSamplers = nullptr;
+        rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+        ID3DBlob* sigBlob = nullptr;
+        ID3DBlob* errorBlob = nullptr;
+        HRESULT hr = D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errorBlob);
+        if (FAILED(hr) || sigBlob == nullptr) {
+            Log("Block fill: D3D12SerializeRootSignature failed: 0x%08lX %s", hr,
+                errorBlob != nullptr ? static_cast<const char*>(errorBlob->GetBufferPointer()) : "");
+            if (errorBlob != nullptr) errorBlob->Release();
+            if (sigBlob != nullptr) sigBlob->Release();
+            return false;
+        }
+        hr = g_Ov.device->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
+                                              IID_PPV_ARGS(&g_Ov.blockFillRootSig));
+        sigBlob->Release();
+        if (errorBlob != nullptr) errorBlob->Release();
+        if (FAILED(hr) || g_Ov.blockFillRootSig == nullptr) {
+            Log("Block fill: CreateRootSignature failed: 0x%08lX", hr);
+            return false;
+        }
+    }
+
+    ID3DBlob* vsBlob = nullptr;
+    ID3DBlob* psBlob = nullptr;
+    ID3DBlob* errBlob = nullptr;
+    HRESULT hr = D3DCompile(kBlockFillShader, std::strlen(kBlockFillShader), "block_fill_vs", nullptr, nullptr,
+                             "VSMain", "vs_5_0", 0, 0, &vsBlob, &errBlob);
+    if (FAILED(hr) || vsBlob == nullptr) {
+        Log("Block fill: vertex shader compile failed: 0x%08lX %s", hr,
+            errBlob != nullptr ? static_cast<const char*>(errBlob->GetBufferPointer()) : "");
+        if (errBlob != nullptr) errBlob->Release();
+        if (vsBlob != nullptr) vsBlob->Release();
+        return false;
+    }
+    if (errBlob != nullptr) { errBlob->Release(); errBlob = nullptr; }
+    hr = D3DCompile(kBlockFillShader, std::strlen(kBlockFillShader), "block_fill_ps", nullptr, nullptr, "PSMain",
+                    "ps_5_0", 0, 0, &psBlob, &errBlob);
+    if (FAILED(hr) || psBlob == nullptr) {
+        Log("Block fill: pixel shader compile failed: 0x%08lX %s", hr,
+            errBlob != nullptr ? static_cast<const char*>(errBlob->GetBufferPointer()) : "");
+        if (errBlob != nullptr) errBlob->Release();
+        if (psBlob != nullptr) psBlob->Release();
+        vsBlob->Release();
+        return false;
+    }
+    if (errBlob != nullptr) errBlob->Release();
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
+    psoDesc.pRootSignature = g_Ov.blockFillRootSig;
+    psoDesc.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+    psoDesc.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+    psoDesc.BlendState.RenderTarget[0].BlendEnable = TRUE;
+    psoDesc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+    psoDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+    psoDesc.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+    psoDesc.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+    psoDesc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+    psoDesc.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    psoDesc.SampleMask = UINT_MAX;
+    psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    psoDesc.RasterizerState.DepthClipEnable = TRUE;
+    psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    psoDesc.NumRenderTargets = 1;
+    psoDesc.RTVFormats[0] = g_Ov.rtvFormat;
+    psoDesc.SampleDesc.Count = 1;
+    psoDesc.DepthStencilState.DepthEnable = FALSE;
+    psoDesc.DepthStencilState.StencilEnable = FALSE;
+    hr = g_Ov.device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&g_Ov.blockFillPSO));
+    vsBlob->Release();
+    psBlob->Release();
+    if (FAILED(hr) || g_Ov.blockFillPSO == nullptr) {
+        Log("Block fill: CreateGraphicsPipelineState failed: 0x%08lX", hr);
+        return false;
+    }
+    g_Ov.blockFillPsoFormat = g_Ov.rtvFormat;
+    Log("Block fill pipeline ready (format=%d)", static_cast<int>(g_Ov.rtvFormat));
+    return true;
+}
+
+// Draws the targeted block's translucent fill (6 faces / 36 vertices) from the
+// snapshot captured during the game's own selection-box render call.
+void RenderBlockOutlinesFill(ID3D12GraphicsCommandList* cmdList, const D3D12_CPU_DESCRIPTOR_HANDLE& rtv,
+                             const sdk::BlockOutlinesFill& fill, UINT width, UINT height) {
+    if (cmdList == nullptr || width == 0 || height == 0 || !EnsureBlockFillPipeline()) {
+        return;
+    }
+    D3D12_VIEWPORT viewport = {};
+    viewport.Width = static_cast<float>(width);
+    viewport.Height = static_cast<float>(height);
+    viewport.MaxDepth = 1.0f;
+    D3D12_RECT scissor = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
+    cmdList->RSSetViewports(1, &viewport);
+    cmdList->RSSetScissorRects(1, &scissor);
+    cmdList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    cmdList->SetGraphicsRootSignature(g_Ov.blockFillRootSig);
+    cmdList->SetPipelineState(g_Ov.blockFillPSO);
+    cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const float constants[28] = {
+        fill.col0[0], fill.col0[1], fill.col0[2], fill.col0[3],
+        fill.col1[0], fill.col1[1], fill.col1[2], fill.col1[3],
+        fill.col3[0], fill.col3[1], fill.col3[2], fill.col3[3],
+        fill.origin[0], fill.origin[1], fill.origin[2], 0.0f,
+        fill.low[0], fill.low[1], fill.low[2], 0.0f,
+        fill.high[0], fill.high[1], fill.high[2], 0.0f,
+        fill.rgba[0], fill.rgba[1], fill.rgba[2], fill.rgba[3],
+    };
+    cmdList->SetGraphicsRoot32BitConstants(0, 28, constants, 0);
+    cmdList->DrawInstanced(36, 1, 0, 0);
+}
+
 // Draws queued pixel-art atlas sprites with point sampling so vanilla armour,
 // hotbar frames and item icons stay crisp. Background sprites (hotbar slot
 // frames) run before the Dear ImGui draw data; foreground sprites run after it.
@@ -1591,7 +1785,12 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
         render::ResetMotionBlurHistory();
     }
 
-    if (!hasUi && !motionBlurActive) {
+    // Block Outlines' translucent fill draws through its own pure DX12 pass
+    // and must keep rendering on frames with no UI draw data at all.
+    sdk::BlockOutlinesFill blockOutlinesFill{};
+    const bool blockOutlinesActive = sdk::GetBlockOutlinesFill(blockOutlinesFill);
+
+    if (!hasUi && !motionBlurActive && !blockOutlinesActive) {
         if (drawData == nullptr || drawData->DisplaySize.x <= 0.0f || drawData->DisplaySize.y <= 0.0f) {
             return; // minimized or zero-sized client area
         }
@@ -1645,6 +1844,17 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
         if (GetBackBufferSize(blurWidth, blurHeight)) {
             recordedGpuWork = render::ApplyMotionBlur(g_Ov.cmdList, g_Ov.device, backBuffer, rtv, blurWidth,
                                                       blurHeight, g_Ov.rtvFormat);
+        }
+    }
+
+    // Block Outlines fill belongs to the world layer: after the motion blur
+    // pass (it must not smear) and beneath every UI element.
+    if (blockOutlinesActive) {
+        UINT fillWidth = 0;
+        UINT fillHeight = 0;
+        if (GetBackBufferSize(fillWidth, fillHeight)) {
+            RenderBlockOutlinesFill(g_Ov.cmdList, rtv, blockOutlinesFill, fillWidth, fillHeight);
+            recordedGpuWork = true;
         }
     }
 
