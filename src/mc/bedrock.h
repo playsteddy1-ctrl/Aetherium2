@@ -92,6 +92,7 @@ struct HungerState {
     float hunger = 0.0f;     // 0..20
     float saturation = 0.0f; // 0..20
     float guiScale = 1.0f;   // Bedrock GUI scale multiplier
+    bool guiScaleKnown = false; // true when the scale was derived from GuiData
     // Raw framebuffer size reported by GuiData (diagnostics: the overlay
     // compares it against its own swapchain size).
     float guiWidth = 0.0f;
@@ -101,14 +102,20 @@ struct HungerState {
     unsigned int componentHash = 0;   // entt type hash the component was found under
     int mapKeyCount = 0;              // number of attribute IDs in the map
     unsigned int mapKeys[16] = {};    // first attribute IDs (diagnostics)
+    unsigned int hungerKey = 0;       // attribute ID identified as hunger (0 = none)
+    unsigned int saturationKey = 0;   // attribute ID identified as saturation (0 = none)
 };
 
 // Reads the local player's hunger/saturation attributes (fault-protected).
 // The reader discovers the attribute component by probing known entt type
 // hashes, then falls back to enumerating the registry's component storages
-// and validating the BaseAttributeMap structure. Returns true when both
-// attributes were resolved.
-bool ReadHungerState(HungerState& out);
+// and validating the BaseAttributeMap structure. Hunger/saturation are
+// identified by their value signatures (min 0, max 20, defaults 20 and 5)
+// rather than by attribute ID, so the read works across versions. When
+// displayWidth/displayHeight are passed (the overlay swapchain size), the
+// GUI scale is derived from the GuiData raw/scaled size ratio anchored to
+// the known display size. Returns true when both attributes were resolved.
+bool ReadHungerState(HungerState& out, float displayWidth = 0.0f, float displayHeight = 0.0f);
 
 // Applies sprint input flags to the local player's MoveInputComponent.
 // Returns false while no player/component is available.

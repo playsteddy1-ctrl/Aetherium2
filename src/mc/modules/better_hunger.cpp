@@ -68,21 +68,29 @@ void BetterHungerModule::OnTick() {
     g_LastPollMs = nowMs;
 
     HungerState state;
-    if (ReadHungerState(state) && state.valid) {
+    // Pass the overlay's swapchain size so the GUI scale is derived from the
+    // GuiData raw/scaled ratio anchored to the known display size.
+    ImGuiIO& io = ImGui::GetIO();
+    if (ReadHungerState(state, io.DisplaySize.x, io.DisplaySize.y) && state.valid) {
         g_Sample.valid = true;
         g_Sample.hunger = state.hunger;
         g_Sample.saturation = state.saturation;
         g_Sample.guiScale = state.guiScale;
+        g_Sample.guiScaleKnown = state.guiScaleKnown;
         g_Sample.rawWidth = state.guiWidth;
         g_Sample.rawHeight = state.guiHeight;
         g_Sample.stage = state.stage;
         g_Sample.componentHash = state.componentHash;
         g_Sample.mapKeyCount = state.mapKeyCount;
+        g_Sample.hungerKey = state.hungerKey;
+        g_Sample.saturationKey = state.saturationKey;
     } else {
         g_Sample.valid = false;
         g_Sample.stage = state.stage;
         g_Sample.componentHash = state.componentHash;
         g_Sample.mapKeyCount = state.mapKeyCount;
+        g_Sample.hungerKey = state.hungerKey;
+        g_Sample.saturationKey = state.saturationKey;
     }
 }
 
@@ -99,14 +107,14 @@ void BetterHungerModule::OnRender() {
     {
         ImGuiIO& dbgIo = ImGui::GetIO();
         ImDrawList* dbgDl = ImGui::GetForegroundDrawList();
-        char dbg[224] = {};
+        char dbg[256] = {};
         if (g_Sample.valid) {
             std::snprintf(dbg, sizeof(dbg),
-                          "BH dbg | ok | h=%.2f sat=%.2f | guiScale=%.3f | disp=%.0fx%.0f | gameGui=%.0fx%.0f | "
-                          "hash=0x%08X keys=%d",
-                          g_Sample.hunger, g_Sample.saturation, g_Sample.guiScale, dbgIo.DisplaySize.x,
-                          dbgIo.DisplaySize.y, g_Sample.rawWidth, g_Sample.rawHeight, g_Sample.componentHash,
-                          g_Sample.mapKeyCount);
+                          "BH dbg | ok | h=%.2f sat=%.2f hk=%u sk=%u | guiScale=%.3f known=%d | disp=%.0fx%.0f "
+                          "gameGui=%.0fx%.0f",
+                          g_Sample.hunger, g_Sample.saturation, g_Sample.hungerKey, g_Sample.saturationKey,
+                          g_Sample.guiScale, g_Sample.guiScaleKnown ? 1 : 0, dbgIo.DisplaySize.x,
+                          dbgIo.DisplaySize.y, g_Sample.rawWidth, g_Sample.rawHeight);
         } else {
             static const char* const kStageNames[5] = { "ok", "no player", "no component", "bad map layout",
                                                          "attrs not validated" };
@@ -121,6 +129,13 @@ void BetterHungerModule::OnRender() {
     }
 
     if (!g_Sample.valid) {
+        return;
+    }
+
+    // Only draw when the GUI scale was actually derived from GuiData; a
+    // misplaced overlay (scale fallback of 1.0) is worse than none. The debug
+    // readout shows guiScaleKnown=0 when this guard is active.
+    if (!g_Sample.guiScaleKnown) {
         return;
     }
 

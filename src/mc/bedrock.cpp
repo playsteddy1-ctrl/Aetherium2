@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <mutex>
@@ -990,6 +991,24 @@ void* GetGuiData(void* client) {
         int w = 0;
         int h = 0;
         if (ReadGuiDimensions(guiData, w, h)) {
+            return guiData;
+        }
+    }
+    // Version-proof fallback: scan the ClientInstance pointer fields for any
+    // object that reads back as a GuiData (plausible width/height pairs).
+    // Known offsets are tried first above; this rescues unknown versions.
+    for (std::int32_t offset = 0x400; offset <= 0xA00; offset += 8) {
+        void* guiData = SafeReadPointer(static_cast<unsigned char*>(client) + offset);
+        if (guiData == client) {
+            continue;
+        }
+        int w = 0;
+        int h = 0;
+        if (ReadGuiDimensions(guiData, w, h)) {
+            static ULONGLONG lastScanLog = 0;
+            if (ThrottleLog(lastScanLog)) {
+                Log("MC GuiData: resolved by pointer scan at ClientInstance+0x%X (%dx%d)", offset, w, h);
+            }
             return guiData;
         }
     }
@@ -2283,18 +2302,125 @@ bool ReadAttributeAtOffset(std::uintptr_t instance, std::size_t stride, std::siz
     return true;
 }
 
-// Reads hunger + saturation out of a BaseAttributeMap. Both known attribute
-// ID pairs are tried; a saturation default of exactly 5.0 (Bedrock's
-// player.saturation default) prefers the correct pair when both validate.
-bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation) {
+// Reads hunger + saturation out of a BaseAttributeMap by scanning every
+// attribute instance and identifying the pair by value signature instead of
+// by ID (which shifts between versions):
+//   * saturation: (current, 0, 20, default 5) - Bedrock's player.saturation
+//   * hunger:     (current, 0, 20, default 20) - Bedrock's player.hunger
+// Health shares hunger's signature, so when saturation is found, hunger is
+// preferred at the adjacent lower ID (hunger = saturation id - 1 in every
+// public dump); the smallest hunger-signature ID is the fallback. Falls
+// back to the documented ID pairs when no signature matches.
+bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, unsigned int* hungerKeyOut = nullptr,
+                       unsigned int* saturationKeyOut = nullptr) {
+    if (hungerKeyOut != nullptr) {
+        *hungerKeyOut = 0;
+    }
+    if (saturationKeyOut != nullptr) {
+        *saturationKeyOut = 0;
+    }
     AttributeMapLayout layout;
     if (!ParseAttributeMapLayout(attributeMap, layout)) {
         return false;
     }
+
+    struct Entry {
+        unsigned int key = 0;
+        float f[4] = {};
+        bool valid = false;
+    };
+    Entry entries[32] = {};
+    int entryCount = 0;
+    const int maxEntries = layout.keyCount < 32 ? static_cast<int>(layout.keyCount) : 32;
+    for (int i = 0; i < maxEntries; ++i) {
+        std::uint32_t key = 0;
+        if (!SafeReadU32(reinterpret_cast<void*>(layout.keysFirst + i * sizeof(std::uint32_t)), key)) {
+            break;
+        }
+        const std::uintptr_t instance = layout.valsFirst + i * layout.stride;
+        const std::size_t valueOffset = FindAttributeValueOffset(reinterpret_cast<void*>(instance), layout.stride);
+        if (valueOffset == static_cast<std::size_t>(-1)) {
+            continue;
+        }
+        Entry& e = entries[entryCount];
+        e.key = key;
+        if (SafeReadBytes(reinterpret_cast<void*>(instance + valueOffset), e.f, sizeof(e.f))) {
+            e.valid = true;
+            ++entryCount;
+        }
+    }
+
+    // One-time dump of every attribute quad so the log shows exactly what
+    // the map contains (key: current/min/max/default).
+    static bool dumpedOnce = false;
+    if (!dumpedOnce) {
+        dumpedOnce = true;
+        char line[512] = {};
+        int used = 0;
+        used += std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used), "MC Hunger: attribute dump (%d):", entryCount);
+        for (int i = 0; i < entryCount && used > 0 && used < static_cast<int>(sizeof(line)) - 32; ++i) {
+            used += std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used), " [%u:%.1f/%.1f/%.1f/%.1f]",
+                                 entries[i].key, entries[i].f[0], entries[i].f[1], entries[i].f[2], entries[i].f[3]);
+        }
+        Log("%s", line);
+    }
+
+    const auto isSaturation = [](const Entry& e) {
+        return e.valid && std::fabs(e.f[2] - 20.0f) < 0.5f && std::fabs(e.f[3] - 5.0f) < 0.01f;
+    };
+    const auto isHungerSignature = [](const Entry& e) {
+        return e.valid && std::fabs(e.f[1]) < 0.01f && std::fabs(e.f[2] - 20.0f) < 0.5f && std::fabs(e.f[3] - 20.0f) < 0.01f;
+    };
+
+    // Saturation is unambiguous (default 5 with max 20).
+    const Entry* sat = nullptr;
+    for (int i = 0; i < entryCount; ++i) {
+        if (isSaturation(entries[i])) {
+            sat = &entries[i];
+            break; // map keys are sorted; the first hit is the smallest ID
+        }
+    }
+
+    const Entry* hungerEntry = nullptr;
+    if (sat != nullptr) {
+        // Hunger sits at the adjacent lower ID in every public dump.
+        for (int i = 0; i < entryCount; ++i) {
+            if (entries[i].key == sat->key - 1 && isHungerSignature(entries[i])) {
+                hungerEntry = &entries[i];
+                break;
+            }
+        }
+        if (hungerEntry == nullptr) {
+            // Fall back to the smallest hunger-signature ID (health shares
+            // the shape but its ID is higher than hunger's in every dump).
+            for (int i = 0; i < entryCount; ++i) {
+                if (isHungerSignature(entries[i]) && entries[i].key != sat->key) {
+                    hungerEntry = &entries[i];
+                    break;
+                }
+            }
+        }
+    }
+
+    if (sat != nullptr && hungerEntry != nullptr) {
+        hunger = hungerEntry->f[0];
+        saturation = sat->f[0];
+        if (hungerKeyOut != nullptr) {
+            *hungerKeyOut = hungerEntry->key;
+        }
+        if (saturationKeyOut != nullptr) {
+            *saturationKeyOut = sat->key;
+        }
+        return true;
+    }
+
+    // Legacy fallback: documented ID pairs, still fully validated.
     float bestHunger = 0.0f;
     float bestSaturation = 0.0f;
     bool haveBest = false;
     bool bestHasSatDefault = false;
+    unsigned int bestHungerKey = 0;
+    unsigned int bestSatKey = 0;
     for (const auto& pair : kHungerAttributeIdPairs) {
         const std::uintptr_t hungerInstance = FindAttributeInstance(layout, pair[0]);
         const std::uintptr_t satInstance = FindAttributeInstance(layout, pair[1]);
@@ -2320,6 +2446,8 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation) {
             bestSaturation = s;
             haveBest = true;
             bestHasSatDefault = hasSatDefault;
+            bestHungerKey = pair[0];
+            bestSatKey = pair[1];
         }
         if (bestHasSatDefault) {
             break;
@@ -2330,6 +2458,12 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation) {
     }
     hunger = bestHunger;
     saturation = bestSaturation;
+    if (hungerKeyOut != nullptr) {
+        *hungerKeyOut = bestHungerKey;
+    }
+    if (saturationKeyOut != nullptr) {
+        *saturationKeyOut = bestSatKey;
+    }
     return true;
 }
 
@@ -2402,56 +2536,76 @@ void* FindAttributeMapByEnumeration(void* player, std::uint32_t& foundHash) {
 }
 
 // Derives the live GUI scale from GuiData by dividing the raw framebuffer
-// size by the scaled (GUI-unit) size. The x/y ratios must agree, which rules
-// out unrelated float pairs. Falls back to the direct mGuiScale float fields.
-bool ReadGuiScaleFromGuiData(void* guiData, float& out) {
+// size by the scaled (GUI-unit) size. When the overlay's display size is
+// passed in, the raw pair is identified by matching it, which makes the
+// ratio reliable at any DPI/window combination. Falls back to the direct
+// mGuiScale float fields.
+bool ReadGuiScaleFromGuiData(void* guiData, float& out, float displayW = 0.0f, float displayH = 0.0f) {
     out = 0.0f;
     if (guiData == nullptr || !IsReadableMemory(guiData, 0x60)) {
         return false;
     }
-    auto readPair = [guiData](std::int32_t offset, float& w, float& h) {
-        if (!SafeReadBytes(static_cast<unsigned char*>(guiData) + offset, &w, sizeof(w)) ||
-            !SafeReadBytes(static_cast<unsigned char*>(guiData) + offset + 4, &h, sizeof(h))) {
-            return false;
-        }
-        return std::isfinite(w) && std::isfinite(h) && w > 1.0f && h > 1.0f && w < 20000.0f && h < 20000.0f;
+    struct SizePair {
+        std::int32_t offset;
+        float w = 0.0f;
+        float h = 0.0f;
+        bool valid = false;
     };
-    // GuiData layout pairs: raw size at +0x40 (newer) / +0x30 (older), scaled
-    // size at +0x58 / +0x50.
-    const std::int32_t rawOffsets[] = { 0x40, 0x30 };
-    const std::int32_t scaledOffsets[] = { 0x58, 0x50 };
-    float bestScale = 0.0f;
-    float unityScale = 0.0f;
-    for (std::int32_t rawOff : rawOffsets) {
-        float rawW = 0.0f;
-        float rawH = 0.0f;
-        if (!readPair(rawOff, rawW, rawH)) {
+    const std::int32_t kPairOffsets[] = { 0x40, 0x30, 0x50, 0x58 };
+    SizePair pairs[4] = {};
+    for (int i = 0; i < 4; ++i) {
+        SizePair& p = pairs[i];
+        p.offset = kPairOffsets[i];
+        if (!SafeReadBytes(static_cast<unsigned char*>(guiData) + p.offset, &p.w, sizeof(p.w)) ||
+            !SafeReadBytes(static_cast<unsigned char*>(guiData) + p.offset + 4, &p.h, sizeof(p.h))) {
             continue;
         }
-        for (std::int32_t scaledOff : scaledOffsets) {
-            if (scaledOff == rawOff) {
-                continue;
+        p.valid = std::isfinite(p.w) && std::isfinite(p.h) && p.w > 1.0f && p.h > 1.0f && p.w < 20000.0f &&
+                  p.h < 20000.0f;
+    }
+
+    // Identify the raw (framebuffer) pair.
+    const SizePair* raw = nullptr;
+    if (displayW > 1.0f && displayH > 1.0f) {
+        for (const SizePair& p : pairs) {
+            if (p.valid && std::fabs(p.w - displayW) < 3.0f && std::fabs(p.h - displayH) < 3.0f) {
+                raw = &p;
+                break;
             }
-            float scaledW = 0.0f;
-            float scaledH = 0.0f;
-            if (!readPair(scaledOff, scaledW, scaledH)) {
-                continue;
+        }
+    }
+    if (raw == nullptr) {
+        // No display hint (or no match): the raw pair is the largest area.
+        for (const SizePair& p : pairs) {
+            if (p.valid && (raw == nullptr || p.w * p.h > raw->w * raw->h)) {
+                raw = &p;
             }
-            if (scaledW > rawW || scaledH > rawH) {
-                continue; // GUI-unit size can never exceed the framebuffer size
-            }
-            const float ratioX = rawW / scaledW;
-            const float ratioY = rawH / scaledH;
-            if (std::fabs(ratioX - ratioY) > 0.05f) {
-                continue; // ratios must agree: this is a genuine size pair
-            }
-            const float scale = (ratioX + ratioY) * 0.5f;
-            if (scale >= 0.25f && scale <= 8.0f) {
-                if (scale > 1.05f) {
-                    bestScale = scale; // a real magnification wins
-                } else if (unityScale == 0.0f) {
-                    unityScale = scale; // possibly a duplicated raw pair
-                }
+        }
+    }
+    if (raw == nullptr) {
+        return false;
+    }
+
+    float bestScale = 0.0f;
+    float unityScale = 0.0f;
+    for (const SizePair& p : pairs) {
+        if (!p.valid || p.offset == raw->offset) {
+            continue;
+        }
+        if (p.w > raw->w || p.h > raw->h) {
+            continue; // GUI-unit size can never exceed the framebuffer size
+        }
+        const float ratioX = raw->w / p.w;
+        const float ratioY = raw->h / p.h;
+        if (std::fabs(ratioX - ratioY) > 0.05f) {
+            continue; // ratios must agree: this is a genuine size pair
+        }
+        const float scale = (ratioX + ratioY) * 0.5f;
+        if (scale >= 0.25f && scale <= 8.0f) {
+            if (scale > 1.05f) {
+                bestScale = scale; // a real magnification wins
+            } else if (unityScale == 0.0f) {
+                unityScale = scale; // possibly a duplicated raw pair
             }
         }
     }
@@ -2475,7 +2629,7 @@ bool ReadGuiScaleFromGuiData(void* guiData, float& out) {
     return false;
 }
 
-bool ReadHungerState(HungerState& out) {
+bool ReadHungerState(HungerState& out, float displayWidth, float displayHeight) {
     out = HungerState{};
     if (!IsMinecraftProcess()) {
         return false;
@@ -2535,7 +2689,7 @@ bool ReadHungerState(HungerState& out) {
 
     float hunger = 0.0f;
     float saturation = 0.0f;
-    if (!ReadHungerFromMap(attributeMap, hunger, saturation)) {
+    if (!ReadHungerFromMap(attributeMap, hunger, saturation, &out.hungerKey, &out.saturationKey)) {
         out.stage = 4;
         static ULONGLONG lastAttrLog = 0;
         if (ThrottleLog(lastAttrLog)) {
@@ -2552,8 +2706,9 @@ bool ReadHungerState(HungerState& out) {
         void* guiData = GetGuiData(client);
         if (guiData != nullptr) {
             float scale = 0.0f;
-            if (ReadGuiScaleFromGuiData(guiData, scale)) {
+            if (ReadGuiScaleFromGuiData(guiData, scale, displayWidth, displayHeight)) {
                 out.guiScale = scale;
+                out.guiScaleKnown = true;
             }
             int w = 0;
             int h = 0;
@@ -2565,10 +2720,14 @@ bool ReadHungerState(HungerState& out) {
     }
     static ULONGLONG lastOkLog = 0;
     static float lastLoggedHunger = -1.0f;
-    if (ThrottleLog(lastOkLog) || std::fabs(out.hunger - lastLoggedHunger) > 0.75f) {
+    static unsigned int lastLoggedHungerKey = 0;
+    if (ThrottleLog(lastOkLog) || std::fabs(out.hunger - lastLoggedHunger) > 0.75f ||
+        out.hungerKey != lastLoggedHungerKey) {
         lastLoggedHunger = out.hunger;
-        Log("MC Hunger: ok h=%.2f sat=%.2f guiScale=%.3f gui=%dx%d", out.hunger, out.saturation, out.guiScale,
-            static_cast<int>(out.guiWidth), static_cast<int>(out.guiHeight));
+        lastLoggedHungerKey = out.hungerKey;
+        Log("MC Hunger: ok h=%.2f sat=%.2f (keys %u/%u) guiScale=%.3f gui=%dx%d", out.hunger, out.saturation,
+            out.hungerKey, out.saturationKey, out.guiScale, static_cast<int>(out.guiWidth),
+            static_cast<int>(out.guiHeight));
     }
     return out.valid;
 }
