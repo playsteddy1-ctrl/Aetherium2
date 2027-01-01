@@ -100,10 +100,11 @@ void BetterHungerModule::OnRender() {
                           g_Sample.hunger, g_Sample.saturation, g_Sample.guiScale, dbgIo.DisplaySize.x,
                           dbgIo.DisplaySize.y, g_Sample.rawWidth, g_Sample.rawHeight);
         } else {
-            std::snprintf(dbg, sizeof(dbg), "BH dbg | READ FAILED (see %TEMP%\\Aetherium.log)");
+            std::snprintf(dbg, sizeof(dbg), "BH dbg | READ FAILED (see Aetherium.log in TEMP)");
         }
         const ImVec2 dbgPos(12.0f, 64.0f);
-        dbgDl->AddText(dbgPos + ImVec2(1.0f, 1.0f), IM_COL32(0, 0, 0, 220), dbg);
+        const ImVec2 dbgShadow(dbgPos.x + 1.0f, dbgPos.y + 1.0f);
+        dbgDl->AddText(dbgShadow, IM_COL32(0, 0, 0, 220), dbg);
         dbgDl->AddText(dbgPos, IM_COL32(255, 255, 255, 255), dbg);
     }
 
