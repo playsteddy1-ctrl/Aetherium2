@@ -78,6 +78,7 @@ add_library(Aetherium SHARED
     src/log.cpp
     src/hooks.cpp
     src/overlay.cpp
+    src/render/motion_blur.cpp
     src/input.cpp
     src/input_hooks.cpp
     src/ui.cpp

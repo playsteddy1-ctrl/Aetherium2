@@ -8,6 +8,7 @@
 #include "logo_data.h"
 #include "mc/bedrock.h"
 #include "mc/module.h"
+#include "render/motion_blur.h"
 #include "ui.h"
 
 #include "imgui.h"
@@ -1290,6 +1291,10 @@ bool RebindSwapChain(IDXGISwapChain3* newSwapChain3) {
     // Finish all GPU work that references the old back buffers / device.
     WaitForOverlayGpu();
     ReleaseBackBufferViews();
+    // The Motion Blur accumulation textures track the back-buffer size (and
+    // its pipeline objects are device-bound); rebuild them on the new swap
+    // chain. Its SRV slots must be freed while this device's heap is alive.
+    render::ReleaseMotionBlurResources(!sameDevice);
 
     if (!sameDevice) {
         // Tear down everything bound to the old device, texture and backend
@@ -1429,6 +1434,14 @@ bool RebindSwapChain(IDXGISwapChain3* newSwapChain3) {
 
 bool IsOverlaySwapChain(IDXGISwapChain* pSwapChain) {
     return pSwapChain != nullptr && g_TrackedSwapChain.load(std::memory_order_acquire) == pSwapChain;
+}
+
+bool AllocOverlaySrvSlot(D3D12_CPU_DESCRIPTOR_HANDLE* outCpu, D3D12_GPU_DESCRIPTOR_HANDLE* outGpu) {
+    return AllocSrvSlot(outCpu, outGpu);
+}
+
+void FreeOverlaySrvSlot(D3D12_CPU_DESCRIPTOR_HANDLE cpu) {
+    FreeSrvSlot(cpu);
 }
 
 void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
@@ -1575,13 +1588,23 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
 
     ImGui::Render();
     ImDrawData* drawData = ImGui::GetDrawData();
-    if (drawData == nullptr || drawData->DisplaySize.x <= 0.0f || drawData->DisplaySize.y <= 0.0f) {
-        return; // minimized or zero-sized client area
+    const bool hasUi = drawData != nullptr && drawData->DisplaySize.x > 0.0f && drawData->DisplaySize.y > 0.0f &&
+                       drawData->CmdListsCount > 0 && drawData->TotalVtxCount > 0;
+
+    // Motion Blur runs only in a world with the ClickGUI closed. Whenever the
+    // pass does not run, drop its history so stale frames never ghost when it
+    // resumes (main menu, inventory browsing with the menu open, ...).
+    const bool motionBlurActive = render::ShouldApplyMotionBlur(menuOpen);
+    if (!motionBlurActive) {
+        render::ResetMotionBlurHistory();
     }
 
-    // Nothing visible this frame (badge expired and ClickGUI closed): skip all
-    // GPU work so the game's back buffer is presented completely untouched.
-    if (drawData->CmdListsCount <= 0 || drawData->TotalVtxCount <= 0) {
+    if (!hasUi && !motionBlurActive) {
+        if (drawData == nullptr || drawData->DisplaySize.x <= 0.0f || drawData->DisplaySize.y <= 0.0f) {
+            return; // minimized or zero-sized client area
+        }
+        // Nothing visible this frame (badge expired and ClickGUI closed): skip all
+        // GPU work so the game's back buffer is presented completely untouched.
         g_Ov.lastFrameSwapChain = pSwapChain;
         g_Ov.lastFrameBufferIndex = backBufferIndex;
         g_Ov.lastFrameQpc = nowQpc;
@@ -1618,12 +1641,38 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
     rtv.ptr += static_cast<SIZE_T>(backBufferIndex) * g_Ov.rtvDescriptorSize;
     g_Ov.cmdList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
 
-    // Bind the shader-visible CBV/SRV/UAV heap explicitly right before the draw data.
-    ID3D12DescriptorHeap* descriptorHeaps[] = { g_Ov.srvHeap };
-    g_Ov.cmdList->SetDescriptorHeaps(1, descriptorHeaps);
-    RenderArmourSprites(g_Ov.cmdList, drawData, rtv, true);
-    ImGui_ImplDX12_RenderDrawData(drawData, g_Ov.cmdList);
-    RenderArmourSprites(g_Ov.cmdList, drawData, rtv, false);
+    bool recordedGpuWork = false;
+
+    // Motion Blur temporal pass, recorded BEFORE any UI draw so the ClickGUI
+    // and HUD widgets stay razor-sharp on top of the blurred game frame. It
+    // also runs on frames without UI draw data (badge expired, menu closed),
+    // so the accumulation stays continuous while playing.
+    if (motionBlurActive) {
+        UINT blurWidth = 0;
+        UINT blurHeight = 0;
+        if (GetBackBufferSize(blurWidth, blurHeight)) {
+            recordedGpuWork = render::ApplyMotionBlur(g_Ov.cmdList, g_Ov.device, g_Ov.srvHeap, backBuffer, rtv,
+                                                      blurWidth, blurHeight, g_Ov.rtvFormat);
+        }
+    }
+
+    if (hasUi) {
+        // Bind the shader-visible CBV/SRV/UAV heap explicitly right before the draw data.
+        ID3D12DescriptorHeap* descriptorHeaps[] = { g_Ov.srvHeap };
+        g_Ov.cmdList->SetDescriptorHeaps(1, descriptorHeaps);
+        RenderArmourSprites(g_Ov.cmdList, drawData, rtv, true);
+        ImGui_ImplDX12_RenderDrawData(drawData, g_Ov.cmdList);
+        RenderArmourSprites(g_Ov.cmdList, drawData, rtv, false);
+        recordedGpuWork = true;
+    }
+
+    if (!recordedGpuWork) {
+        // Nothing was recorded (motion blur resources not ready, no UI):
+        // close the empty command list without executing it so the next frame
+        // can reset the allocator and list cleanly.
+        g_Ov.cmdList->Close();
+        return;
+    }
 
     // Back buffer: RENDER_TARGET -> PRESENT.
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -1674,9 +1723,12 @@ HRESULT ResizeTrackedSwapChain(const char* apiName, IDXGISwapChain* pSwapChain, 
 
     // 1. Finish overlay GPU work and release every back-buffer reference BEFORE
     //    handing control to DXGI. ResizeBuffers fails with DXGI_ERROR_INVALID_CALL
-    //    if any reference to a back buffer is still alive.
+    //    if any reference to a back buffer is still alive. The Motion Blur
+    //    accumulation textures are sized to the back buffer, so they are
+    //    recreated alongside the RTVs.
     WaitForOverlayGpu();
     ReleaseBackBufferViews();
+    render::ReleaseMotionBlurResources(false);
 
     const DXGI_FORMAT oldFormat = g_Ov.rtvFormat;
 

@@ -8,6 +8,7 @@
 #include "mc/module.h"
 #include "mc/modules/better_hunger.h"
 #include "mc/modules/modules.h"
+#include "render/motion_blur.h"
 
 #include "imgui.h"
 
@@ -147,6 +148,9 @@ float g_ZoomAnim = 0.0f;
 float g_FreelookAnim = 0.0f;
 float g_SprintAnim = 0.0f;
 float g_PingCoordsAnim = 0.0f;
+// Motion Blur card toggle animations (master + camera-scaling setting).
+float g_MotionBlurAnim = 0.0f;
+float g_MotionBlurCamAnim = 1.0f;
 // Live HUD metrics sampled once per rendered frame in DrawFrame().
 int g_DisplayFps = 0;
 int g_CpsLeft = 0;
@@ -171,6 +175,7 @@ constexpr float kInfoPanelH = 70.0f;
 constexpr float kScalePanelH = 104.0f;
 constexpr float kDualScalePanelH = 152.0f;
 constexpr float kGlassPanelH = 70.0f;
+constexpr float kMotionBlurPanelH = 156.0f;
 constexpr float kArmourPanelH = 583.0f;
 
 bool IsSettingsOpen(const char* key) {
@@ -1730,6 +1735,66 @@ void DrawModuleCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, cons
     }
 }
 
+// Toggle row for cards backed by a getter/setter API instead of an mc::Module
+// (Motion Blur lives in the render layer): reads through the getter, writes
+// through the setter on click.
+void DrawApiCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, const char* id, bool (*getter)(),
+                          void (*setter)(bool), float* animation, const char* status, const ImVec4& statusColor) {
+    const float switchH = Px(kCardSwitchHeight);
+    const ImVec2 switchPos(cardMin.x + Px(14.0f), cardMin.y + cardSize.y - Px(kCardBottomPad) - switchH);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* body = SmallFont();
+    const float statusFont = body->FontSize;
+    const ImVec2 statusSize = body->CalcTextSizeA(statusFont, FLT_MAX, 0.0f, status);
+    dl->AddText(body, statusFont,
+                ImVec2(cardMin.x + cardSize.x - Px(14.0f) - statusSize.x,
+                       switchPos.y + (switchH - statusSize.y) * 0.5f),
+                Col(statusColor), status);
+    ImGui::SetCursorScreenPos(switchPos);
+    bool enabled = getter != nullptr && getter();
+    const bool clicked = ToggleSwitch(id, &enabled, animation);
+    if (clicked && setter != nullptr) {
+        setter(enabled);
+    }
+}
+
+// Motion Blur gear panel: blur intensity slider plus the camera-motion
+// scaling toggle. All state lives in the render layer (motion_blur.h); this
+// only reads/writes through its API.
+void DrawMotionBlurSettings(const CardGeometry& geo) {
+    if (!geo.settingsOpen) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* labelFont = LabelFont();
+    ImFont* smallFont = SmallFont();
+    const float x = geo.settingsMin.x + Px(12.0f);
+    const float width = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
+    float y = geo.settingsMin.y + Px(12.0f);
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
+    y += Px(20.0f);
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted),
+                "Blends each frame into the last for smooth camera trails. Slightly reduces raw FPS.", nullptr,
+                width);
+    y += Px(38.0f);
+    char value[16] = {};
+    std::snprintf(value, sizeof(value), "%d%%",
+                  static_cast<int>(std::lround(std::clamp(render::GetMotionBlurIntensity(), 0.10f, 0.85f) * 100.0f)));
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Blur intensity", value);
+    y += Px(17.0f);
+    float intensity = render::GetMotionBlurIntensity();
+    if (PillSliderFloat("##motion_blur_intensity", ImVec2(x, y), width, &intensity, 0.10f, 0.85f)) {
+        render::SetMotionBlurIntensity(intensity);
+    }
+    y += Px(34.0f);
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y + Px(5.0f)), Col(kMuted), "Camera-motion scaling");
+    bool cameraScaling = render::IsMotionBlurCameraScalingEnabled();
+    ImGui::SetCursorScreenPos(ImVec2(geo.settingsMax.x - Px(12.0f) - Px(64.0f), y));
+    if (ToggleSwitch("##motion_blur_cam", &cameraScaling, &g_MotionBlurCamAnim)) {
+        render::SetMotionBlurCameraScalingEnabled(cameraScaling);
+    }
+}
+
 void DrawCardBottomNote(const ImVec2& cardMin, const ImVec2& cardSize, const char* left, const char* right) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImFont* body = SmallFont();
@@ -1903,13 +1968,16 @@ void DrawPerformanceTab() {
     const float width = ImGui::GetContentRegionAvail().x;
     const float x = origin.x;
     const float y = origin.y;
+    const bool inWorld = input::IsInWorld();
 
-    DrawEyebrowAndHeading(origin, "PERFORMANCE  /  INPUT VALIDATION", "Test Controls",
-                          "Toggle the switch and open the gear settings to confirm the ClickGUI receives input.");
+    DrawEyebrowAndHeading(origin, "PERFORMANCE  /  VISUALS", "Visuals & Validation",
+                          "Test the controls, then try the Motion Blur temporal pass in a world.");
 
     const float gap = Px(12.0f);
     const float cardW = (width - gap) * 0.5f;
     const float cardsY = y + Px(92.0f);
+    const ImVec4 worldOnlyColor(0.96f, 0.72f, 0.38f, 0.92f);
+    const ImVec4 disabledColor(0.84f, 0.88f, 0.94f, 0.42f);
 
     // ---- Test Toggle card ---------------------------------------------------
     const char* testKey = "test_toggle";
@@ -1950,7 +2018,43 @@ void DrawPerformanceTab() {
     }
     DrawCardBottomNote(opacityMin, opacitySize, "Smoked Obsidian", "Gear to adjust");
 
-    const float bottom = std::max(toggleMin.y + toggleSize.y, opacityMin.y + opacitySize.y);
+    const float row1Bottom = std::max(toggleMin.y + toggleSize.y, opacityMin.y + opacitySize.y);
+    const float row2Y = row1Bottom + Px(12.0f);
+
+    // ---- Motion Blur card ---------------------------------------------------
+    // Pure DX12 temporal frame accumulation; the pass runs before the UI draws
+    // so the ClickGUI and HUD widgets stay razor-sharp on top of the blur.
+    const char* blurKey = "motion_blur";
+    const ImVec2 blurMin(x, row2Y);
+    const ImVec2 blurSize(cardW, CardHeightForSettings(blurKey, kMotionBlurPanelH));
+    CardGeometry blurGeo = DrawModuleCardShell(dl, blurMin, blurSize, blurKey, "Motion Blur",
+                                               "Temporal frame smoothing · slight FPS cost", kMotionBlurPanelH);
+    if (blurGeo.settingsOpen) {
+        DrawMotionBlurSettings(blurGeo);
+    }
+    {
+        const bool blurOn = render::IsMotionBlurEnabled();
+        const bool camScale = render::IsMotionBlurCameraScalingEnabled();
+        char blurText[64] = {};
+        if (!blurOn) {
+            std::snprintf(blurText, sizeof(blurText), "Disabled");
+        } else if (!inWorld) {
+            std::snprintf(blurText, sizeof(blurText), "World only");
+        } else {
+            std::snprintf(blurText, sizeof(blurText), "Active %d%%%s",
+                          static_cast<int>(std::lround(render::GetMotionBlurIntensity() * 100.0f)),
+                          camScale ? " · cam" : "");
+        }
+        DrawCenteredText(dl, title, title->FontSize, blurGeo.previewMin, blurGeo.previewMax,
+                         blurOn && inWorld ? Col(Accent()) : Col(blurOn ? ImVec4(0.96f, 0.72f, 0.38f, 0.92f) : kMuted),
+                         blurText);
+        const char* status = !blurOn ? "Disabled" : (inWorld ? "Active" : "World only");
+        const ImVec4 statusColor = !blurOn ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
+        DrawApiCardToggleRow(blurMin, blurSize, "##motion_blur_toggle", &render::IsMotionBlurEnabled,
+                             &render::SetMotionBlurEnabled, &g_MotionBlurAnim, status, statusColor);
+    }
+
+    const float bottom = std::max(row1Bottom, blurMin.y + blurSize.y);
     ImGui::SetCursorScreenPos(ImVec2(x, bottom + Px(10.0f)));
     ImGui::Dummy(ImVec2(width, Px(2.0f)));
 }

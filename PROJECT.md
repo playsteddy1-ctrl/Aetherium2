@@ -56,6 +56,18 @@ Aetherium Client is a pure DirectX 12 + Dear ImGui x64 Windows overlay for Minec
 - **Freelook**: hold V or Left Alt for 360° camera orbit
 - HUD modules only display in-world; cards report Disabled / World only / Active
 
+## Motion Blur (Performance tab)
+
+- **Pure DirectX 12 temporal frame accumulation** - implemented 100% natively inside the existing Present / Present1 pipeline; no D3D11On12, no compute shaders, no external dependencies, so it runs cleanly on Blockintosh (GPTK 4 / D3DMetal)
+- **How it works**: two ping-pong accumulation textures matching the swap chain's back-buffer format and resolution (recreated alongside the RTVs in ResizeBuffers / ResizeBuffers1). Each frame, a lightweight HLSL fullscreen-triangle pixel shader - compiled at runtime via `d3dcompiler` - blends the current game back buffer with the previous frame's accumulation buffer and writes the result back; never reading and writing the same resource in one pass (no UAVs needed)
+- **Framerate-independent decay**: `pow(1.0 - intensity, deltaTime * 60.0)` keeps the perceived trail length consistent at 60, 120 or 240 FPS
+- **UI stays razor-sharp**: the blur pass is recorded before the ClickGUI and HUD widgets render, so text and UI never smear
+- **World-only activation**: the pass runs only while actively in a world/server; the main menu and an open ClickGUI bypass it automatically (history is dropped so stale frames never ghost)
+- **ClickGUI controls** (Performance tab card, matching the glass theme):
+  - Master toggle, default **off** (the pass slightly reduces raw FPS)
+  - Blur Intensity slider: 0.10 (subtle) to 0.85 (cinematic), default 0.45
+  - Camera-Motion Scaling toggle: dynamically scales blur strength with raw `WM_INPUT` mouse-delta velocity, so fast 180° PvP flicks smear while standing still stays crisp
+
 ## Implementation Details
 
 ### Data source (`src/mc`)
@@ -77,6 +89,7 @@ Aetherium Client is a pure DirectX 12 + Dear ImGui x64 Windows overlay for Minec
 - Slot frames queued in the background pass; icons and readouts drawn above UI
 - Embedded logo uploaded as a separate smooth linear-filtered texture
 - Embedded DM Sans UI fonts rasterized at exact scaled pixel heights (see `THIRD_PARTY_NOTICES.md`)
+- Motion Blur temporal pass (`src/render/motion_blur.cpp`): runtime-compiled fullscreen-triangle HLSL, two-draw ping-pong blend (no CopyResource, no UAVs), recorded into the overlay's command list before the UI draw data; accumulation textures and SRV slots are released and recreated in ResizeBuffers / ResizeBuffers1 and swap-chain rebinds alongside the back-buffer views
 
 ## Version
 

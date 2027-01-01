@@ -42,6 +42,12 @@ bool IsGameplayInputActive();
 void SetSwallowWheel(bool swallow);
 int ConsumeWheelSteps();
 
+// Accumulated raw mouse movement (WM_INPUT, relative mode) since the last
+// consume, in raw counts. The game still receives every message; this is a
+// passive tap for camera-turn velocity (Motion Blur). Atomic: accumulated on
+// the window thread, consumed on the render thread.
+void ConsumeRawMouseDelta(long& dx, long& dy);
+
 // While the ClickGUI is open: neutral ShowCursor probe that keeps the OS cursor
 // visible and unclips it. No-op while closed.
 void EnforceOpenState();
