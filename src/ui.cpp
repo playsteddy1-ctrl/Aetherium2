@@ -2085,21 +2085,28 @@ void DrawHudTab() {
     mc::Module* bhModule = mc::ModuleManager::Get().Find("Better Hunger");
     {
         const ImVec2 bhMin(x, row3Y + rowGap);
-        const ImVec2 bhSize(cardW, CardHeightForSettings(bhKey, kScalePanelH));
+        const ImVec2 bhSize(cardW, CardHeightForSettings(bhKey, kInfoPanelH));
         CardGeometry bhGeo = DrawModuleCardShell(dl, bhMin, bhSize, bhKey, "Better Hunger",
-                                                 "AppleSkin-style hunger & saturation display", kScalePanelH);
+                                                 "AppleSkin saturation overlay", kInfoPanelH);
         if (bhGeo.settingsOpen) {
-            DrawHudScaleSettings(bhGeo, "Resize the AppleSkin hunger icon row. Drag the icons while the ClickGUI "
-                                         "is open to move the widget.",
-                                  mc::GetBetterHungerScalePtr(), "##better_hunger_scale");
+            DrawInfoSettingsContent(
+                bhGeo, "Draws the golden AppleSkin saturation icons directly over the vanilla hunger bar. It "
+                       "follows the game's own GUI scale automatically - no positioning needed.");
         }
         {
-            const char* previewText =
-                (bhModule != nullptr && bhModule->IsEnabled()) ? "Hunger tracker active" : "Better Hunger";
+            char bhText[48] = {};
+            const mc::BetterHungerSample& sample = mc::GetBetterHungerSample();
+            const bool active = bhModule != nullptr && bhModule->IsEnabled();
+            if (active && inWorld && sample.valid) {
+                std::snprintf(bhText, sizeof(bhText), "Hunger %.0f  ·  Sat %.1f", sample.hunger, sample.saturation);
+            } else if (active) {
+                std::snprintf(bhText, sizeof(bhText), "Awaiting game data");
+            } else {
+                std::snprintf(bhText, sizeof(bhText), "Better Hunger");
+            }
             ImFont* previewFont = PreviewTitleFont();
             DrawCenteredText(dl, previewFont, previewFont->FontSize, bhGeo.previewMin, bhGeo.previewMax,
-                             (bhModule != nullptr && bhModule->IsEnabled()) ? Col(Accent()) : Col(kMuted),
-                             previewText);
+                             (active && inWorld && sample.valid) ? Col(Accent()) : Col(kMuted), bhText);
         }
         {
             const bool enabled = bhModule != nullptr && bhModule->IsEnabled();

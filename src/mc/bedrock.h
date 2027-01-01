@@ -85,6 +85,19 @@ void GetGuiSize(int& width, int& height);
 // Reads the local player's live position, velocity, rotation and sprint flag.
 bool ReadPlayerSnapshot(PlayerSnapshot& out);
 
+// Live hunger/saturation attributes plus the game's current GUI scale, used
+// by the AppleSkin-style saturation overlay to align with the vanilla bar.
+struct HungerState {
+    bool valid = false;
+    float hunger = 0.0f;     // 0..20
+    float saturation = 0.0f; // 0..20
+    float guiScale = 1.0f;   // Bedrock GUI scale multiplier
+};
+
+// Reads the local player's hunger/saturation attributes (fault-protected).
+// Returns true when both attributes were resolved.
+bool ReadHungerState(HungerState& out);
+
 // Applies sprint input flags to the local player's MoveInputComponent.
 // Returns false while no player/component is available.
 bool SetSprintInput(bool active);

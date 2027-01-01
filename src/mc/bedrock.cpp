@@ -32,6 +32,18 @@ constexpr std::size_t kCameraComponentSize = 0x128;
 constexpr std::uintptr_t kCameraFovOffset = 0x58;
 constexpr std::uint32_t kCameraPerspectiveComponentHash = 0xD5B28BF2u;
 constexpr std::size_t kCameraPerspectiveComponentSize = 4;
+// AttributesComponent / AttributeComponent entt type hashes (FNV-1a 32 of the
+// component type name). Both spellings are probed; the flat_map structure and
+// attribute value ranges validate the hit.
+constexpr std::uint32_t kAttributesComponentHash = 0xFD3B0613u;
+constexpr std::uint32_t kAttributeComponentHash = 0x6B898BAAu;
+constexpr std::size_t kAttributesComponentSize = 0x58; // BaseAttributeMap (88 bytes)
+constexpr std::uintptr_t kAttributeInstanceValueOffset = 0x88;
+// Bedrock attribute IDs: 1.21.13x+ uses hunger=2/saturation=3; older
+// builds use 1/2. Both pairs are tried and validated against the 0..20 range.
+constexpr std::uint32_t kHungerAttributeIds[2] = { 2u, 1u };
+// GuiData::mGuiScale across layouts (float).
+constexpr std::int32_t kGuiScaleOffsets[] = { 0x5C, 0x4C };
 
 // Verified Minecraft Bedrock 1.26.71 build constants.
 constexpr std::uintptr_t kClientInstanceVtableRva2671 = 0x105DB3E0ULL;
@@ -2129,6 +2141,120 @@ bool ReadArmourState(ArmourState& out) {
     return true;
 }
 
+
+// Reads one attribute value out of the BaseAttributeMap flat_map
+// (1.21.13x+ layout: keys vector at +0x00, values vector at +0x18). Keys are
+// attribute IDs; values are AttributeInstance slots whose current value lives
+// at +0x88. The stride is derived from the live vectors, never hardcoded.
+bool ReadAttributeFloat(void* attributeMap, std::uint32_t id, float& out) {
+    out = 0.0f;
+    if (attributeMap == nullptr || !IsReadableMemory(attributeMap, kAttributesComponentSize)) {
+        return false;
+    }
+    std::uintptr_t keysFirst = 0;
+    std::uintptr_t keysLast = 0;
+    std::uintptr_t valsFirst = 0;
+    std::uintptr_t valsLast = 0;
+    if (!SafeReadBytes(attributeMap, &keysFirst, sizeof(keysFirst)) ||
+        !SafeReadBytes(static_cast<unsigned char*>(attributeMap) + 0x08, &keysLast, sizeof(keysLast)) ||
+        !SafeReadBytes(static_cast<unsigned char*>(attributeMap) + 0x18, &valsFirst, sizeof(valsFirst)) ||
+        !SafeReadBytes(static_cast<unsigned char*>(attributeMap) + 0x20, &valsLast, sizeof(valsLast))) {
+        return false;
+    }
+    if (keysFirst == 0 || keysLast < keysFirst || valsFirst == 0 || valsLast < valsFirst) {
+        return false;
+    }
+    const std::size_t keyBytes = static_cast<std::size_t>(keysLast - keysFirst);
+    if (keyBytes == 0 || (keyBytes % sizeof(std::uint32_t)) != 0) {
+        return false;
+    }
+    const std::size_t count = keyBytes / sizeof(std::uint32_t);
+    if (count == 0 || count > 200) {
+        return false;
+    }
+    const std::size_t valBytes = static_cast<std::size_t>(valsLast - valsFirst);
+    const std::size_t stride = valBytes / count;
+    if (stride < 0x40 || stride > 0x200) {
+        return false;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        std::uint32_t key = 0;
+        if (!SafeReadU32(reinterpret_cast<void*>(keysFirst + i * sizeof(std::uint32_t)), key)) {
+            return false;
+        }
+        if (key == id) {
+            float value = 0.0f;
+            if (!SafeReadBytes(reinterpret_cast<void*>(valsFirst + i * stride + kAttributeInstanceValueOffset),
+                               &value, sizeof(value))) {
+                return false;
+            }
+            if (!std::isfinite(value)) {
+                return false;
+            }
+            out = value;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ReadHungerState(HungerState& out) {
+    out = HungerState{};
+    if (!IsMinecraftProcess()) {
+        return false;
+    }
+    EnsureSignatures();
+    void* player = ResolveLocalPlayerForModule();
+    if (player == nullptr) {
+        return false;
+    }
+
+    void* attributeMap = nullptr;
+    for (std::uint32_t hash : { kAttributesComponentHash, kAttributeComponentHash }) {
+        attributeMap = LookupActorComponent(player, hash, kAttributesComponentSize);
+        if (attributeMap != nullptr) {
+            break;
+        }
+    }
+    if (attributeMap == nullptr) {
+        return false;
+    }
+
+    for (std::uint32_t hungerId : kHungerAttributeIds) {
+        float hunger = 0.0f;
+        float saturation = 0.0f;
+        if (!ReadAttributeFloat(attributeMap, hungerId, hunger) ||
+            !ReadAttributeFloat(attributeMap, hungerId + 1, saturation)) {
+            continue;
+        }
+        if (hunger < 0.0f || hunger > 20.0f || saturation < 0.0f || saturation > 20.0f) {
+            continue;
+        }
+        out.hunger = hunger;
+        out.saturation = saturation;
+        out.valid = true;
+        break;
+    }
+    if (!out.valid) {
+        return false;
+    }
+
+    void* client = GetClientInstance();
+    if (client != nullptr) {
+        void* guiData = GetGuiData(client);
+        if (guiData != nullptr) {
+            for (std::int32_t offset : kGuiScaleOffsets) {
+                float scale = 0.0f;
+                if (SafeReadBytes(static_cast<unsigned char*>(guiData) + offset, &scale, sizeof(scale)) &&
+                    std::isfinite(scale) && scale > 0.25f && scale < 8.0f) {
+                    out.guiScale = scale;
+                    break;
+                }
+            }
+        }
+    }
+    return out.valid;
+}
 
 bool ReadPlayerSnapshot(PlayerSnapshot& out) {
     out = PlayerSnapshot{};
