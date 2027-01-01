@@ -7,8 +7,6 @@
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 
-#include <algorithm>
-
 // imgui_impl_win32.h intentionally leaves this declaration inside an `#if 0`
 // block (to avoid pulling <windows.h> into the header). Forward declare it here
 // exactly as the Dear ImGui examples do.
@@ -31,47 +29,6 @@ bool g_LKeyWasDown = false;
 // game's window thread; ConsumeWheelSteps runs on the render thread.
 std::atomic<int> g_WheelDelta{0};
 std::atomic<bool> g_SwallowWheel{false};
-
-// Raw mouse movement tapped from WM_INPUT (relative mode only) for the Motion
-// Blur camera-velocity scaling. OverlayWndProc accumulates on the window
-// thread; ConsumeRawMouseDelta exchanges on the render thread.
-std::atomic<long long> g_RawMouseDx{0};
-std::atomic<long long> g_RawMouseDy{0};
-
-// Passive tap on a WM_INPUT report: extracts the relative mouse delta and
-// accumulates it. The message itself is still delivered to the game - the
-// game's own GetRawInputData call reads the same report independently.
-void AccumulateRawMouseDelta(WPARAM wParam, LPARAM lParam) {
-    if (GET_RAWINPUT_CODE_WPARAM(wParam) != RIM_INPUT) {
-        return; // RIM_INPUTSINK (background) is ignored: not gameplay input
-    }
-    UINT size = 0;
-    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) ==
-            static_cast<UINT>(-1) ||
-        size == 0) {
-        return;
-    }
-    // A RAWINPUT mouse report is ~48 bytes; 256 covers every raw HID header
-    // shape seen in practice while staying trivially stack-allocated.
-    alignas(RAWINPUT) BYTE buffer[256] = {};
-    if (size > sizeof(buffer)) {
-        return; // never a mouse report; do not read past the buffer
-    }
-    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, buffer, &size, sizeof(RAWINPUTHEADER)) ==
-        static_cast<UINT>(-1)) {
-        return;
-    }
-    const RAWINPUT* raw = reinterpret_cast<const RAWINPUT*>(buffer);
-    if (raw->header.dwType != RIM_TYPEMOUSE) {
-        return;
-    }
-    const RAWMOUSE& mouse = raw->data.mouse;
-    if ((mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0) {
-        return; // absolute pointing (tablet / remote); not camera turn speed
-    }
-    g_RawMouseDx.fetch_add(mouse.lLastX, std::memory_order_relaxed);
-    g_RawMouseDy.fetch_add(mouse.lLastY, std::memory_order_relaxed);
-}
 
 // World/server activity tracking. Gameplay hides or clips the OS cursor; main
 // menus leave it visible and free. The state is latched for a grace period so
@@ -278,12 +235,6 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
 
-    if (!menuOpen && msg == WM_INPUT) {
-        // Passive tap for the camera-turn velocity (Motion Blur); the message
-        // still falls through to the original WndProc for the game.
-        AccumulateRawMouseDelta(wParam, lParam);
-    }
-
     // Closed menu: every message passes straight through to the game. Open
     // menu: only non-input messages (focus, sizing, close, ...) pass through.
     const WNDPROC original = g_OriginalWndProc.load(std::memory_order_acquire);
@@ -414,14 +365,6 @@ int ConsumeWheelSteps() {
         g_WheelDelta.store(0, std::memory_order_relaxed);
     }
     return steps;
-}
-
-void ConsumeRawMouseDelta(long& dx, long& dy) {
-    const long long rawDx = g_RawMouseDx.exchange(0, std::memory_order_relaxed);
-    const long long rawDy = g_RawMouseDy.exchange(0, std::memory_order_relaxed);
-    // Clamp into LONG range (practically unreachable; guards the cast).
-    dx = static_cast<long>(std::clamp(rawDx, static_cast<long long>(LONG_MIN), static_cast<long long>(LONG_MAX)));
-    dy = static_cast<long>(std::clamp(rawDy, static_cast<long long>(LONG_MIN), static_cast<long long>(LONG_MAX)));
 }
 
 void UpdateGameplayState() {

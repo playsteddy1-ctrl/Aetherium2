@@ -58,15 +58,16 @@ Aetherium Client is a pure DirectX 12 + Dear ImGui x64 Windows overlay for Minec
 
 ## Motion Blur (Performance tab)
 
-- **Pure DirectX 12 temporal frame accumulation** - implemented 100% natively inside the existing Present / Present1 pipeline; no D3D11On12, no compute shaders, no external dependencies, so it runs cleanly on Blockintosh (GPTK 4 / D3DMetal)
-- **How it works**: two ping-pong accumulation textures matching the swap chain's back-buffer format and resolution (recreated alongside the RTVs in ResizeBuffers / ResizeBuffers1). Each frame, a lightweight HLSL fullscreen-triangle pixel shader - compiled at runtime via `d3dcompiler` - reads exact pixels with `Texture.Load` (no samplers, no half-pixel offset), blends the current game back buffer with the previous frame's accumulation buffer in approximately linear space (squared values for 8/10-bit swap chains, linear for FP16) and writes the result back; never reading and writing the same resource in one pass (no UAVs needed). Unchanged pixels stay bit-for-bit sharp; only moving content trails
-- **Framerate-independent decay**: `weight = pow(intensity, deltaTime * 60.0)` keeps trail duration consistent at 60, 120 or 240 FPS
-- **UI stays razor-sharp**: the blur pass is recorded before the ClickGUI and HUD widgets render, so text and UI never smear
-- **World-only activation**: the pass runs only while actively in a world/server; the main menu and an open ClickGUI bypass it automatically (history is dropped so stale frames never ghost)
-- **ClickGUI controls** (Performance tab card, matching the glass theme):
-  - Master toggle, default **off** (the pass slightly reduces raw FPS)
-  - Blur Intensity slider: 0.10 (subtle) to 0.85 (cinematic), default 0.45
-  - Camera-Motion Scaling toggle: dynamically scales blur strength with raw `WM_INPUT` mouse-delta velocity, so fast 180° PvP flicks smear while standing still stays crisp
+- **Port of sh-ayu/MotionBlur (MIT License)** - standalone Direct3D 12 frame-accumulation pass ported into Aetherium's CMake + MinHook + pure DX12 + Dear ImGui pipeline (LeviLamina / xmake / ModMenuBE stripped; see `THIRD_PARTY_NOTICES.md` and `refs/MotionBlur` for the reference sources)
+- **Pure DirectX 12** - runs 100% natively inside the existing Present / Present1 pipeline with no D3D11On12, no compute shaders and no external dependencies, so it runs cleanly on Blockintosh (GPTK 4 / D3DMetal)
+- **How it works**: matches the actual swap-chain DXGI format (R8G8B8A8_UNORM, B8G8R8A8_UNORM or R16G16B16A16_FLOAT) and resolution. Each frame the untouched back buffer is copied to a `cur` texture, an HLSL fullscreen-triangle shader - compiled at runtime via `d3dcompiler` - blends `cur` and the previous `hist` texture back into the back buffer (`lerp(current, history, w)` in linear space for FP16 / scRGB swap chains, squared-space gamma approximation for UNORM 8/10-bit swap chains), then the blended result is copied into `hist` for the next frame. Exact integer `Texture.Load` reads mean unchanged pixels stay sharp and only moving content leaves a trail. The `cur`/`hist` textures and descriptors are released in ResizeBuffers / ResizeBuffers1 and recreated after resize
+- **Frame-rate independent weight**: `w = pow(strength / 100.0, 60.0 * frameSeconds)` keeps trail duration identical at 60, 120 and 240 FPS
+- **UI stays razor-sharp**: the blur pass is recorded before `ImGui_ImplDX12_RenderDrawData` and the HUD widget draws, so Aetherium's ClickGUI and widgets never smear
+- **Only While In-World**: default on - automatically bypasses the pass on the main menu, loading screens and while the ClickGUI (L) is open (history is dropped so stale frames never ghost)
+- **ClickGUI controls** (Performance tab card, matching the glass theme; settings persist in `%LOCALAPPDATA%\Aetherium\config.json`):
+  - Master toggle (Enable / Disable), default **off**
+  - Strength slider: 0% to 90%, default 50%
+  - Only While In-World toggle, default **on**
 
 ## Implementation Details
 
@@ -89,7 +90,7 @@ Aetherium Client is a pure DirectX 12 + Dear ImGui x64 Windows overlay for Minec
 - Slot frames queued in the background pass; icons and readouts drawn above UI
 - Embedded logo uploaded as a separate smooth linear-filtered texture
 - Embedded DM Sans UI fonts rasterized at exact scaled pixel heights (see `THIRD_PARTY_NOTICES.md`)
-- Motion Blur temporal pass (`src/render/motion_blur.cpp`): runtime-compiled fullscreen-triangle HLSL, two-draw ping-pong blend (no CopyResource, no UAVs), recorded into the overlay's command list before the UI draw data; accumulation textures and SRV slots are released and recreated in ResizeBuffers / ResizeBuffers1 and swap-chain rebinds alongside the back-buffer views
+- Motion Blur pass (`src/render/motion_blur.cpp`): port of sh-ayu/MotionBlur's D3D12 renderer - one SRV descriptor table (cur/hist) + root constants root signature, runtime-compiled fullscreen-triangle HLSL using exact `Texture.Load`, back-buffer copy -> blend -> history copy with the reference barrier transitions, recorded into the overlay's command list before the UI draw data; history textures and descriptors are released and recreated in ResizeBuffers / ResizeBuffers1 and swap-chain rebinds alongside the back-buffer views
 
 ## Version
 

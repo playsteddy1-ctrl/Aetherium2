@@ -1,86 +1,211 @@
+// Motion Blur - pure DirectX 12 temporal frame accumulation.
+//
+// Ported from sh-ayu/MotionBlur (MIT License, Copyright (c) 2026 sh-ayu,
+// https://github.com/sh-ayu/MotionBlur). The standalone D3D12 renderer
+// (root signature, PSO, HLSL shader, history back-buffer copy and barrier
+// transitions) is adapted to Aetherium's captured ID3D12Device and DIRECT
+// queue, running inside RenderOverlay before the ClickGUI / HUD UI draw.
+// LeviLamina / xmake / ModMenuBE dependencies are stripped.
+
 #include "render/motion_blur.h"
 
 #include "input.h"
 #include "log.h"
-#include "overlay.h"
 
 #include <d3dcompiler.h>
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
+#include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <string>
 
 namespace aetherium::render {
 namespace {
 
-// Settings. Only touched on the render thread (ClickGUI drawing and the
-// Present hook both run under the overlay's ImGui mutex).
-bool g_Enabled = false;          // master toggle, default off
-float g_Intensity = 0.45f;        // 0.10 subtle .. 0.85 cinematic
-bool g_CameraScaling = true;     // scale strength with camera turn velocity
+// ---------------------------------------------------------------------------
+// Settings + JSON config persistence
+// ---------------------------------------------------------------------------
 
-constexpr float kMinIntensity = 0.10f;
-constexpr float kMaxIntensity = 0.85f;
-// Raw mouse speed (px/s) that reaches full intensity with camera scaling on.
-constexpr float kCameraFullSpeedPxPerSec = 1400.0f;
-// Exponential smoothing rate (per second) for the camera motion factor.
-constexpr float kCameraSmoothingPerSec = 10.0f;
+// Defaults match the spec: master toggle off, 50% strength (as in
+// sh-ayu/MotionBlur), only-while-in-world on.
+bool g_Enabled = false;
+int g_Strength = 50;
+bool g_OnlyWhilePlaying = true;
 
-// GPU-owned state. The two accumulation textures ping-pong: one holds the
-// previous frames' blend (history), the other receives this frame's blend
-// (scratch) and becomes the next history after the copy back to the back
-// buffer. Both rest in D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE between
-// frames, so a pass only ever transitions its own targets.
+constexpr int kMaxStrength = 90;
+
+// Exact shader/HLSL from sh-ayu/MotionBlur: integer pixel loads, squared-space
+// blend for UNORM swap chains, linear for FP16.
+constexpr char kShader[] = R"(
+Texture2D<float4> gCur  : register(t0);
+Texture2D<float4> gHist : register(t1);
+cbuffer Params : register(b0) { float gWeight; float gLinear; float2 gPad; };
+
+float4 VSMain(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+
+float4 PSMain(float4 pos : SV_Position) : SV_Target {
+    int3   p = int3(pos.xy, 0);
+    float4 c = gCur.Load(p);
+    float3 h = gHist.Load(p).rgb;
+    float3 o = gLinear > 0.5 ? lerp(c.rgb, h, gWeight)
+                             : sqrt(lerp(c.rgb * c.rgb, h * h, gWeight));
+    return float4(o, c.a);
+}
+)";
+
+// Weight of the accumulated history for a frame that took `frameSeconds`.
+// strength/100 is the weight at 60 FPS; w = s^(60*dt) keeps the decay per
+// second constant (identical trail length at 60 / 120 / 240 FPS).
+float HistoryWeight(int strengthPercent, double frameSeconds) {
+    const int clamped = std::clamp(strengthPercent, 0, kMaxStrength);
+    const double s = clamped / 100.0;
+    if (s <= 0.0) {
+        return 0.0f;
+    }
+    const double dt = std::clamp(frameSeconds, 1.0 / 1000.0, 0.1);
+    return static_cast<float>(std::pow(s, 60.0 * dt));
+}
+
+std::wstring ConfigPath() {
+    wchar_t localAppData[MAX_PATH] = {};
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+    if (length > 0 && length < MAX_PATH) {
+        std::wstring dir(localAppData);
+        dir += L"\\Aetherium";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return dir + L"\\config.json";
+    }
+    wchar_t tempPath[MAX_PATH] = {};
+    const DWORD tempLength = GetTempPathW(MAX_PATH, tempPath);
+    if (tempLength > 0 && tempLength < MAX_PATH) {
+        std::wstring path(tempPath);
+        return path + L"Aetherium.json";
+    }
+    return L"Aetherium.json";
+}
+
+// Minimal JSON value extraction for our own flat keys. The config file is
+// written by SaveConfig() below, so a full parser is unnecessary.
+bool FindJsonValue(const std::string& text, const char* key, std::string& value) {
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t pos = text.find(needle);
+    while (pos != std::string::npos) {
+        pos += needle.size();
+        while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n')) {
+            ++pos;
+        }
+        if (pos >= text.size() || text[pos] != ':') {
+            pos = text.find(needle, pos);
+            continue;
+        }
+        ++pos;
+        while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n')) {
+            ++pos;
+        }
+        const size_t start = pos;
+        while (pos < text.size() && text[pos] != ',' && text[pos] != '}' && text[pos] != '\n' && text[pos] != '\r') {
+            ++pos;
+        }
+        size_t end = pos;
+        while (end > start && (text[end - 1] == ' ' || text[end - 1] == '\t')) {
+            --end;
+        }
+        if (end > start) {
+            value = text.substr(start, end - start);
+            return true;
+        }
+        pos = text.find(needle, pos);
+    }
+    return false;
+}
+
+void LoadConfigOnce() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        const std::wstring path = ConfigPath();
+        std::ifstream file(path.c_str(), std::ios::binary);
+        if (!file.is_open()) {
+            return; // first run: keep defaults
+        }
+        std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        file.close();
+
+        std::string value;
+        if (FindJsonValue(text, "motion_blur_enabled", value)) {
+            g_Enabled = value == "true";
+        }
+        if (FindJsonValue(text, "motion_blur_strength", value)) {
+            try {
+                g_Strength = std::clamp(std::stoi(value), 0, kMaxStrength);
+            } catch (...) {
+                g_Strength = 50;
+            }
+        }
+        if (FindJsonValue(text, "motion_blur_only_while_playing", value)) {
+            g_OnlyWhilePlaying = value == "true";
+        }
+        Log("Motion blur: loaded config (enabled=%d strength=%d onlyWhilePlaying=%d)", g_Enabled ? 1 : 0,
+            g_Strength, g_OnlyWhilePlaying ? 1 : 0);
+    });
+}
+
+void SaveConfig() {
+    const std::wstring path = ConfigPath();
+    std::ofstream file(path.c_str(), std::ios::binary | std::ios::trunc);
+    if (!file.is_open()) {
+        Log("Motion blur: could not write config");
+        return;
+    }
+    file << "{\n"
+         << "  \"motion_blur_enabled\": " << (g_Enabled ? "true" : "false") << ",\n"
+         << "  \"motion_blur_strength\": " << g_Strength << ",\n"
+         << "  \"motion_blur_only_while_playing\": " << (g_OnlyWhilePlaying ? "true" : "false") << "\n"
+         << "}\n";
+    file.close();
+}
+
+// ---------------------------------------------------------------------------
+// GPU state (device-bound pipeline objects + swap-chain-sized history)
+// ---------------------------------------------------------------------------
+
 struct MotionBlurGpu {
-    ID3D12Resource* tex[2] = {};       // accumulation textures (owning refs)
-    ID3D12DescriptorHeap* rtvHeap = nullptr;
-    D3D12_CPU_DESCRIPTOR_HANDLE rtvCpu[2] = {};
-    // Persistent per-texture SRVs (slots in the overlay's shader-visible heap).
-    D3D12_CPU_DESCRIPTOR_HANDLE texSrvCpu[2] = {};
-    D3D12_GPU_DESCRIPTOR_HANDLE texSrvGpu[2] = {};
-    bool texSrvAllocated = false;
-    // Rewritten every frame for the current back buffer (safe: the overlay
-    // waits for its previous submission before recording a new one).
-    D3D12_CPU_DESCRIPTOR_HANDLE backBufferSrvCpu{};
-    D3D12_GPU_DESCRIPTOR_HANDLE backBufferSrvGpu{};
-    bool backBufferSrvAllocated = false;
+    ID3D12Device* device = nullptr;
 
-    ID3D12RootSignature* rootSig = nullptr; // device-bound
-    ID3D12PipelineState* pso = nullptr;     // device- and format-bound
-    ID3D12Device* psoDevice = nullptr;
+    ID3D12RootSignature* rootSig = nullptr;
+    ID3D12PipelineState* pso = nullptr;
     DXGI_FORMAT psoFormat = DXGI_FORMAT_UNKNOWN;
-    bool pipelineFailed = false;
 
-    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    // Private shader-visible heap with the two SRVs (cur = t0, hist = t1) in
+    // one contiguous descriptor table, matching the reference root signature.
+    ID3D12DescriptorHeap* srvHeap = nullptr;
+    UINT srvStride = 0;
+
+    // Current frame copy and history accumulation, matching the swap chain's
+    // exact format and resolution. Created in COPY_DEST like the reference.
+    ID3D12Resource* cur = nullptr;
+    ID3D12Resource* hist = nullptr;
+    D3D12_RESOURCE_STATES curState = D3D12_RESOURCE_STATE_COPY_DEST;
+    D3D12_RESOURCE_STATES histState = D3D12_RESOURCE_STATE_COPY_DEST;
     UINT width = 0;
     UINT height = 0;
-    int historyIndex = 0;  // tex[historyIndex] holds the current history
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+
     bool historyValid = false;
+    LARGE_INTEGER lastTime = {};
+
+    bool failed = false; // do not retry a broken pipeline every frame
 };
 
 MotionBlurGpu g_Gpu;
 
-// Camera-motion factor, exponentially smoothed in [0, 1].
-float g_MotionFactorSmooth = 0.0f;
-
-LARGE_INTEGER g_QpcFrequency = {};
-LARGE_INTEGER g_LastFrameQpc = {};
-bool g_QpcInitialized = false;
-
-// Frame-rate independent history weight: the fraction of the previous frame's
-// accumulated image kept this frame. At 60 FPS this equals the slider value
-// (0.10 subtle .. 0.85 cinematic); at any other frame rate the per-frame weight
-// is rescaled so the trail lasts the same amount of real time:
-//     weight(dt) = intensity ^ (dt * 60)
-// After t seconds the retained history is intensity ^ (t * 60), independent of
-// how many frames were rendered in that time.
-float ComputeHistoryWeight(float intensity, double deltaTimeSeconds) {
-    const float clamped = std::clamp(intensity, 0.0f, 0.99f);
-    if (clamped <= 0.0001f) {
-        return 0.0f;
-    }
-    return std::pow(clamped, static_cast<float>(deltaTimeSeconds * 60.0));
-}
+ID3DBlob* g_VS = nullptr;
+ID3DBlob* g_PS = nullptr;
 
 void SafeReleaseResource(ID3D12Resource*& resource) {
     if (resource != nullptr) {
@@ -89,138 +214,159 @@ void SafeReleaseResource(ID3D12Resource*& resource) {
     }
 }
 
-void ReleaseTexturesOnly() {
-    SafeReleaseResource(g_Gpu.tex[0]);
-    SafeReleaseResource(g_Gpu.tex[1]);
-    if (g_Gpu.rtvHeap != nullptr) {
-        g_Gpu.rtvHeap->Release();
-        g_Gpu.rtvHeap = nullptr;
-    }
-    for (int i = 0; i < 2; ++i) {
-        g_Gpu.rtvCpu[i] = {};
-    }
-    // Free the persistent SRV slots before dropping their CPU handles.
-    if (g_Gpu.texSrvAllocated) {
-        for (int i = 0; i < 2; ++i) {
-            aetherium::FreeOverlaySrvSlot(g_Gpu.texSrvCpu[i]);
-            g_Gpu.texSrvCpu[i] = {};
-            g_Gpu.texSrvGpu[i] = {};
-        }
-        g_Gpu.texSrvAllocated = false;
-    }
+void ReleaseTargets() {
+    SafeReleaseResource(g_Gpu.cur);
+    SafeReleaseResource(g_Gpu.hist);
+    g_Gpu.curState = D3D12_RESOURCE_STATE_COPY_DEST;
+    g_Gpu.histState = D3D12_RESOURCE_STATE_COPY_DEST;
     g_Gpu.width = 0;
     g_Gpu.height = 0;
     g_Gpu.format = DXGI_FORMAT_UNKNOWN;
-    g_Gpu.historyIndex = 0;
     g_Gpu.historyValid = false;
+    g_Gpu.lastTime = {};
 }
 
-// ---------------------------------------------------------------------------
-// Runtime-compiled HLSL: one fullscreen triangle, current + history in, one
-// blended color out. Compiled on first use with D3DCompile, exactly like the
-// overlay's sprite pipeline (no offline fxc step, no external shader files).
-// ---------------------------------------------------------------------------
-
-constexpr const char* const kBlurShaderSource = R"(
-cbuffer BlurConstants : register(b0) {
-    // x = history weight (0..1), y = linear swap-chain flag,
-    // z = copy-only mode (pass 2), w = hasHistory
-    float4 params;
-};
-Texture2D<float4> currentTex : register(t0);
-Texture2D<float4> historyTex : register(t1);
-struct VSOut {
-    float4 pos : SV_POSITION;
-};
-VSOut VSMain(uint id : SV_VertexID) {
-    // Fullscreen triangle covering the viewport: (-1,-1), (3,-1), (-1,3).
-    float2 p = float2(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0);
-    VSOut o;
-    o.pos = float4(p, 0.0, 1.0);
-    return o;
+bool CompileShaders() {
+    if (g_VS != nullptr && g_PS != nullptr) {
+        return true;
+    }
+    auto compile = [](const char* entry, const char* target, ID3DBlob** out) {
+        ID3DBlob* errors = nullptr;
+        const HRESULT hr = D3DCompile(kShader, sizeof(kShader) - 1, "MotionBlur", nullptr, nullptr, entry, target,
+                                      D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &errors);
+        if (FAILED(hr)) {
+            Log("Motion blur: shader compile failed (%s): %s", entry,
+                errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : "unknown error");
+            if (errors != nullptr) {
+                errors->Release();
+            }
+            return false;
+        }
+        if (errors != nullptr) {
+            errors->Release();
+        }
+        return true;
+    };
+    return compile("VSMain", "vs_5_0", &g_VS) && compile("PSMain", "ps_5_0", &g_PS);
 }
-float4 PSMain(float4 pos : SV_POSITION) : SV_TARGET {
-    // SV_POSITION is the pixel center (x + 0.5, y + 0.5): truncating gives the
-    // exact integer pixel coordinate. Texture.Load samples that pixel 1:1 with
-    // no filtering or half-pixel offset, so pixels that do not change between
-    // frames stay bit-for-bit sharp (no whole-screen softening).
-    int3 p = int3((int2)pos.xy, 0);
-    float4 cur = currentTex.Load(p);
-    if (params.z > 0.5) {
-        return cur; // pass 2: copy the blended scratch back to the back buffer
-    }
-    if (params.w < 0.5) {
-        return cur; // no valid history yet: seed with the current frame
-    }
-    float4 hist = historyTex.Load(p);
-    float w = saturate(params.x);
-    if (params.y > 0.5) {
-        // FP16 / scRGB swap chains are already linear.
-        return float4(lerp(cur.rgb, hist.rgb, w), cur.a);
-    }
-    // 8/10-bit UNORM swap chains: blend in approximately linear space
-    // (gamma 2.0) so moving edges keep their brightness instead of leaving
-    // dark halos the way naive gamma-space accumulation does.
-    float3 blended = lerp(cur.rgb * cur.rgb, hist.rgb * hist.rgb, w);
-    return float4(sqrt(saturate(blended)), cur.a);
-}
-)";
 
-bool EnsureBlurPipeline(ID3D12Device* device, DXGI_FORMAT format) {
+void ReleaseDeviceObjects() {
+    if (g_Gpu.pso != nullptr) {
+        g_Gpu.pso->Release();
+        g_Gpu.pso = nullptr;
+    }
+    if (g_Gpu.rootSig != nullptr) {
+        g_Gpu.rootSig->Release();
+        g_Gpu.rootSig = nullptr;
+    }
+    if (g_Gpu.srvHeap != nullptr) {
+        g_Gpu.srvHeap->Release();
+        g_Gpu.srvHeap = nullptr;
+    }
+    g_Gpu.srvStride = 0;
+    g_Gpu.device = nullptr;
+    g_Gpu.psoFormat = DXGI_FORMAT_UNKNOWN;
+    g_Gpu.failed = false;
+}
+
+bool CreatePipeline(ID3D12Device* device, DXGI_FORMAT format) {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+    desc.pRootSignature = g_Gpu.rootSig;
+    desc.VS = { g_VS->GetBufferPointer(), g_VS->GetBufferSize() };
+    desc.PS = { g_PS->GetBufferPointer(), g_PS->GetBufferSize() };
+
+    D3D12_RENDER_TARGET_BLEND_DESC& blend = desc.BlendState.RenderTarget[0];
+    blend.BlendEnable = FALSE;
+    blend.SrcBlend = D3D12_BLEND_ONE;
+    blend.DestBlend = D3D12_BLEND_ZERO;
+    blend.BlendOp = D3D12_BLEND_OP_ADD;
+    blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+    blend.DestBlendAlpha = D3D12_BLEND_ZERO;
+    blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    blend.LogicOp = D3D12_LOGIC_OP_NOOP;
+    blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+
+    desc.SampleMask = UINT_MAX;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.NumRenderTargets = 1;
+    desc.RTVFormats[0] = format;
+    desc.SampleDesc.Count = 1;
+    desc.DepthStencilState.DepthEnable = FALSE;
+    desc.DepthStencilState.StencilEnable = FALSE;
+
+    if (g_Gpu.pso != nullptr) {
+        g_Gpu.pso->Release();
+        g_Gpu.pso = nullptr;
+    }
+    const HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&g_Gpu.pso));
+    if (FAILED(hr) || g_Gpu.pso == nullptr) {
+        Log("Motion blur: CreateGraphicsPipelineState failed for format %d: 0x%08lX", static_cast<int>(format), hr);
+        return false;
+    }
+    g_Gpu.psoFormat = format;
+    return true;
+}
+
+bool EnsureDeviceObjects(ID3D12Device* device, DXGI_FORMAT format) {
     if (device == nullptr || format == DXGI_FORMAT_UNKNOWN) {
         return false;
     }
-    if (g_Gpu.pso != nullptr && g_Gpu.rootSig != nullptr && g_Gpu.psoDevice == device &&
-        g_Gpu.psoFormat == format) {
-        return true;
+    if (g_Gpu.device != nullptr && g_Gpu.device != device) {
+        // Device changed: drop everything bound to the old device.
+        ReleaseTargets();
+        ReleaseDeviceObjects();
+    }
+    if (g_Gpu.device == nullptr) {
+        g_Gpu.device = device;
+    }
+    if (!CompileShaders()) {
+        return false;
     }
 
-    // Root signature: [0] 4 root constants, [1] t0 table, [2] t1 table. The
-    // shader uses Texture.Load (exact integer pixel reads), so no sampler is
-    // needed at all.
-    if (g_Gpu.rootSig == nullptr || g_Gpu.psoDevice != device) {
-        if (g_Gpu.rootSig != nullptr) {
-            g_Gpu.rootSig->Release();
-            g_Gpu.rootSig = nullptr;
+    if (g_Gpu.srvHeap == nullptr) {
+        D3D12_DESCRIPTOR_HEAP_DESC srv = {};
+        srv.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        srv.NumDescriptors = 2;
+        srv.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        const HRESULT hr = device->CreateDescriptorHeap(&srv, IID_PPV_ARGS(&g_Gpu.srvHeap));
+        if (FAILED(hr) || g_Gpu.srvHeap == nullptr) {
+            Log("Motion blur: could not create descriptor heap: 0x%08lX", hr);
+            return false;
         }
-        if (g_Gpu.pso != nullptr) {
-            g_Gpu.pso->Release();
-            g_Gpu.pso = nullptr;
-        }
+        g_Gpu.srvStride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
 
-        D3D12_DESCRIPTOR_RANGE ranges[2] = {};
-        ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        ranges[0].NumDescriptors = 1;
-        ranges[0].BaseShaderRegister = 0;
-        ranges[0].RegisterSpace = 0;
-        ranges[0].OffsetInDescriptorsFromTableStart = 0;
-        ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        ranges[1].NumDescriptors = 1;
-        ranges[1].BaseShaderRegister = 1;
-        ranges[1].RegisterSpace = 0;
-        ranges[1].OffsetInDescriptorsFromTableStart = 0;
+    if (g_Gpu.rootSig == nullptr) {
+        // Exact reference root signature: one descriptor table holding the two
+        // SRVs (t0 = current, t1 = history) plus 4 root constants for the
+        // blend params. No samplers (the shader uses Texture.Load).
+        D3D12_DESCRIPTOR_RANGE range = {};
+        range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        range.NumDescriptors = 2;
+        range.BaseShaderRegister = 0;
+        range.RegisterSpace = 0;
+        range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
-        D3D12_ROOT_PARAMETER params[3] = {};
-        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants.ShaderRegister = 0;
-        params[0].Constants.RegisterSpace = 0;
-        params[0].Constants.Num32BitValues = 4;
-        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        params[1].DescriptorTable.NumDescriptorRanges = 1;
-        params[1].DescriptorTable.pDescriptorRanges = &ranges[0];
+        D3D12_ROOT_PARAMETER params[2] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[0].DescriptorTable.NumDescriptorRanges = 1;
+        params[0].DescriptorTable.pDescriptorRanges = &range;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[1].Constants.ShaderRegister = 0;
+        params[1].Constants.RegisterSpace = 0;
+        params[1].Constants.Num32BitValues = 4;
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        params[2].DescriptorTable.NumDescriptorRanges = 1;
-        params[2].DescriptorTable.pDescriptorRanges = &ranges[1];
-        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
         D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
-        rsDesc.NumParameters = 3;
+        rsDesc.NumParameters = 2;
         rsDesc.pParameters = params;
         rsDesc.NumStaticSamplers = 0;
         rsDesc.pStaticSamplers = nullptr;
-        rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE; // no input assembler input layout
+        rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 
         ID3DBlob* sigBlob = nullptr;
         ID3DBlob* errorBlob = nullptr;
@@ -242,397 +388,248 @@ bool EnsureBlurPipeline(ID3D12Device* device, DXGI_FORMAT format) {
         }
     }
 
-    if (g_Gpu.pso != nullptr) {
-        g_Gpu.pso->Release();
-        g_Gpu.pso = nullptr;
+    if (g_Gpu.pso == nullptr || g_Gpu.psoFormat != format) {
+        if (!CreatePipeline(device, format)) {
+            return false;
+        }
+        Log("Motion blur: pipeline ready (format=%d)", static_cast<int>(format));
     }
-
-    ID3DBlob* vsBlob = nullptr;
-    ID3DBlob* psBlob = nullptr;
-    ID3DBlob* errBlob = nullptr;
-    HRESULT hr = D3DCompile(kBlurShaderSource, std::strlen(kBlurShaderSource), "motion_blur_vs", nullptr, nullptr,
-                            "VSMain", "vs_5_0", 0, 0, &vsBlob, &errBlob);
-    if (FAILED(hr) || vsBlob == nullptr) {
-        Log("Motion blur: vertex shader compile failed: 0x%08lX %s", hr,
-            errBlob != nullptr ? static_cast<const char*>(errBlob->GetBufferPointer()) : "");
-        if (errBlob != nullptr) errBlob->Release();
-        if (vsBlob != nullptr) vsBlob->Release();
-        return false;
-    }
-    if (errBlob != nullptr) {
-        errBlob->Release();
-        errBlob = nullptr;
-    }
-    hr = D3DCompile(kBlurShaderSource, std::strlen(kBlurShaderSource), "motion_blur_ps", nullptr, nullptr, "PSMain",
-                    "ps_5_0", 0, 0, &psBlob, &errBlob);
-    if (FAILED(hr) || psBlob == nullptr) {
-        Log("Motion blur: pixel shader compile failed: 0x%08lX %s", hr,
-            errBlob != nullptr ? static_cast<const char*>(errBlob->GetBufferPointer()) : "");
-        if (errBlob != nullptr) errBlob->Release();
-        if (psBlob != nullptr) psBlob->Release();
-        if (vsBlob != nullptr) vsBlob->Release();
-        return false;
-    }
-    if (errBlob != nullptr) errBlob->Release();
-
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
-    psoDesc.pRootSignature = g_Gpu.rootSig;
-    psoDesc.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
-    psoDesc.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
-    // The pass fully overwrites its render target each draw - no blending.
-    psoDesc.BlendState.RenderTarget[0].BlendEnable = FALSE;
-    psoDesc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
-    psoDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO;
-    psoDesc.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
-    psoDesc.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
-    psoDesc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
-    psoDesc.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
-    psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-    psoDesc.SampleMask = UINT_MAX;
-    psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-    psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-    psoDesc.RasterizerState.DepthClipEnable = TRUE;
-    psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    psoDesc.NumRenderTargets = 1;
-    psoDesc.RTVFormats[0] = format;
-    psoDesc.SampleDesc.Count = 1;
-    psoDesc.DepthStencilState.DepthEnable = FALSE;
-    psoDesc.DepthStencilState.StencilEnable = FALSE;
-    hr = device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&g_Gpu.pso));
-    vsBlob->Release();
-    psBlob->Release();
-    if (FAILED(hr) || g_Gpu.pso == nullptr) {
-        Log("Motion blur: CreateGraphicsPipelineState failed: 0x%08lX", hr);
-        return false;
-    }
-
-    g_Gpu.psoDevice = device;
-    g_Gpu.psoFormat = format;
-    Log("Motion blur: pipeline ready (format=%d)", static_cast<int>(format));
     return true;
 }
 
-bool EnsureAccumulationTextures(ID3D12Device* device, ID3D12DescriptorHeap* srvHeap, UINT width, UINT height,
-                                DXGI_FORMAT format) {
-    if (device == nullptr || srvHeap == nullptr || width == 0 || height == 0 || format == DXGI_FORMAT_UNKNOWN) {
-        return false;
-    }
-    if (g_Gpu.tex[0] != nullptr && g_Gpu.tex[1] != nullptr && g_Gpu.width == width && g_Gpu.height == height &&
+bool EnsureTargets(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format) {
+    if (g_Gpu.cur != nullptr && g_Gpu.hist != nullptr && g_Gpu.width == width && g_Gpu.height == height &&
         g_Gpu.format == format) {
         return true;
     }
+    ReleaseTargets();
 
-    ReleaseTexturesOnly();
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = width;
+    desc.Height = height;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-    // The accumulation buffer must match the swap chain's back buffer exactly
-    // so the pass can sample it 1:1 and copy the blend back.
-    D3D12_HEAP_PROPERTIES defaultHeap = {};
-    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC texDesc = {};
-    texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    texDesc.Width = width;
-    texDesc.Height = height;
-    texDesc.DepthOrArraySize = 1;
-    texDesc.MipLevels = 1;
-    texDesc.Format = format;
-    texDesc.SampleDesc.Count = 1;
-    texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    texDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-
-    for (int i = 0; i < 2; ++i) {
-        HRESULT hr = device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
-                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
-                                                     IID_PPV_ARGS(&g_Gpu.tex[i]));
-        if (FAILED(hr) || g_Gpu.tex[i] == nullptr) {
-            Log("Motion blur: CreateCommittedResource(accumulation %d, %ux%u fmt=%d) failed: 0x%08lX", i, width,
-                height, static_cast<int>(format), hr);
-            ReleaseTexturesOnly();
+    for (ID3D12Resource** target : { &g_Gpu.cur, &g_Gpu.hist }) {
+        const HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                           D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                           IID_PPV_ARGS(target));
+        if (FAILED(hr) || *target == nullptr) {
+            Log("Motion blur: could not create %ux%u blur texture (format %d): 0x%08lX", width, height,
+                static_cast<int>(format), hr);
+            ReleaseTargets();
             return false;
         }
     }
 
-    D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
-    rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    rtvHeapDesc.NumDescriptors = 2;
-    rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-    HRESULT hr = device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&g_Gpu.rtvHeap));
-    if (FAILED(hr) || g_Gpu.rtvHeap == nullptr) {
-        Log("Motion blur: CreateDescriptorHeap(RTV) failed: 0x%08lX", hr);
-        ReleaseTexturesOnly();
-        return false;
-    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+    srv.Format = format;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 1;
+    D3D12_CPU_DESCRIPTOR_HANDLE handle = g_Gpu.srvHeap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateShaderResourceView(g_Gpu.cur, &srv, handle);
+    handle.ptr += g_Gpu.srvStride;
+    device->CreateShaderResourceView(g_Gpu.hist, &srv, handle);
 
-    const UINT rtvIncrement = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    for (int i = 0; i < 2; ++i) {
-        g_Gpu.rtvCpu[i].ptr = g_Gpu.rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr +
-                              static_cast<SIZE_T>(i) * rtvIncrement;
-        D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
-        rtvDesc.Format = format;
-        rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-        device->CreateRenderTargetView(g_Gpu.tex[i], &rtvDesc, g_Gpu.rtvCpu[i]);
-    }
-
-    // Persistent SRVs for both textures, allocated from the overlay's shared
-    // shader-visible heap (the same heap ImGui and the sprite pass use).
-    if (!g_Gpu.texSrvAllocated) {
-        bool bothAllocated = true;
-        for (int i = 0; i < 2; ++i) {
-            if (!aetherium::AllocOverlaySrvSlot(&g_Gpu.texSrvCpu[i], &g_Gpu.texSrvGpu[i])) {
-                bothAllocated = false;
-                break;
-            }
-        }
-        if (!bothAllocated) {
-            Log("Motion blur: failed to allocate SRV descriptor slots");
-            for (int i = 0; i < 2; ++i) {
-                if (g_Gpu.texSrvCpu[i].ptr != 0) {
-                    aetherium::FreeOverlaySrvSlot(g_Gpu.texSrvCpu[i]);
-                    g_Gpu.texSrvCpu[i] = {};
-                    g_Gpu.texSrvGpu[i] = {};
-                }
-            }
-            ReleaseTexturesOnly();
-            return false;
-        }
-        g_Gpu.texSrvAllocated = true;
-    }
-    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-    srvDesc.Format = format;
-    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srvDesc.Texture2D.MipLevels = 1;
-    for (int i = 0; i < 2; ++i) {
-        device->CreateShaderResourceView(g_Gpu.tex[i], &srvDesc, g_Gpu.texSrvCpu[i]);
-    }
-
-    if (!g_Gpu.backBufferSrvAllocated) {
-        if (!aetherium::AllocOverlaySrvSlot(&g_Gpu.backBufferSrvCpu, &g_Gpu.backBufferSrvGpu)) {
-            Log("Motion blur: failed to allocate the back-buffer SRV slot");
-            ReleaseTexturesOnly();
-            return false;
-        }
-        g_Gpu.backBufferSrvAllocated = true;
-    }
-
+    g_Gpu.curState = D3D12_RESOURCE_STATE_COPY_DEST;
+    g_Gpu.histState = D3D12_RESOURCE_STATE_COPY_DEST;
     g_Gpu.width = width;
     g_Gpu.height = height;
     g_Gpu.format = format;
-    g_Gpu.historyIndex = 0;
-    g_Gpu.historyValid = false; // fresh texture: seed with the current frame
-    Log("Motion blur: accumulation textures ready (%ux%u fmt=%d)", width, height, static_cast<int>(format));
+    g_Gpu.historyValid = false;
+    g_Gpu.lastTime = {};
+    Log("Motion blur: targets ready (%ux%u, format=%d)", width, height, static_cast<int>(format));
     return true;
+}
+
+// Compact barrier helper matching the reference's state-transition pattern.
+void Barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
+             D3D12_RESOURCE_STATES after) {
+    if (before == after) {
+        return;
+    }
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    barrier.Transition.pResource = resource;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = before;
+    barrier.Transition.StateAfter = after;
+    list->ResourceBarrier(1, &barrier);
 }
 
 } // namespace
 
 // ---------------------------------------------------------------------------
-// Settings
+// Settings API
 // ---------------------------------------------------------------------------
 
 bool IsMotionBlurEnabled() {
+    LoadConfigOnce();
     return g_Enabled;
 }
 
 void SetMotionBlurEnabled(bool enabled) {
+    LoadConfigOnce();
     if (g_Enabled == enabled) {
         return;
     }
     g_Enabled = enabled;
     ResetMotionBlurHistory();
+    SaveConfig();
     Log("Motion blur: %s", enabled ? "enabled" : "disabled");
 }
 
-float GetMotionBlurIntensity() {
-    return g_Intensity;
+int GetMotionBlurStrength() {
+    LoadConfigOnce();
+    return g_Strength;
 }
 
-void SetMotionBlurIntensity(float intensity) {
-    g_Intensity = std::clamp(intensity, kMinIntensity, kMaxIntensity);
+void SetMotionBlurStrength(int percent) {
+    LoadConfigOnce();
+    const int clamped = std::clamp(percent, 0, kMaxStrength);
+    if (g_Strength == clamped) {
+        return;
+    }
+    g_Strength = clamped;
+    SaveConfig();
 }
 
-bool IsMotionBlurCameraScalingEnabled() {
-    return g_CameraScaling;
+bool IsMotionBlurOnlyWhilePlaying() {
+    LoadConfigOnce();
+    return g_OnlyWhilePlaying;
 }
 
-void SetMotionBlurCameraScalingEnabled(bool enabled) {
-    g_CameraScaling = enabled;
+void SetMotionBlurOnlyWhilePlaying(bool onlyWhilePlaying) {
+    LoadConfigOnce();
+    if (g_OnlyWhilePlaying == onlyWhilePlaying) {
+        return;
+    }
+    g_OnlyWhilePlaying = onlyWhilePlaying;
+    ResetMotionBlurHistory();
+    SaveConfig();
 }
 
 bool ShouldApplyMotionBlur(bool menuOpen) {
-    return g_Enabled && !menuOpen && input::IsInWorld();
+    LoadConfigOnce();
+    if (!g_Enabled || g_Strength <= 0) {
+        return false;
+    }
+    if (g_OnlyWhilePlaying) {
+        return !menuOpen && input::IsInWorld();
+    }
+    return true;
 }
 
 void ResetMotionBlurHistory() {
     g_Gpu.historyValid = false;
-    g_MotionFactorSmooth = 0.0f;
+    g_Gpu.lastTime = {};
 }
 
 // ---------------------------------------------------------------------------
 // Render pass
 // ---------------------------------------------------------------------------
 
-bool ApplyMotionBlur(ID3D12GraphicsCommandList* cmdList, ID3D12Device* device, ID3D12DescriptorHeap* srvHeap,
-                     ID3D12Resource* backBuffer, const D3D12_CPU_DESCRIPTOR_HANDLE& backBufferRtv, UINT width,
-                     UINT height, DXGI_FORMAT format) {
-    if (cmdList == nullptr || device == nullptr || srvHeap == nullptr || backBuffer == nullptr ||
-        backBufferRtv.ptr == 0 || width == 0 || height == 0 || format == DXGI_FORMAT_UNKNOWN) {
+bool ApplyMotionBlur(ID3D12GraphicsCommandList* cmdList, ID3D12Device* device, ID3D12Resource* backBuffer,
+                     const D3D12_CPU_DESCRIPTOR_HANDLE& backBufferRtv, UINT width, UINT height, DXGI_FORMAT format) {
+    if (cmdList == nullptr || device == nullptr || backBuffer == nullptr || backBufferRtv.ptr == 0 || width == 0 ||
+        height == 0 || format == DXGI_FORMAT_UNKNOWN) {
         return false;
     }
-    if (g_Gpu.pipelineFailed) {
+    if (g_Gpu.failed) {
         return false;
     }
-    if (!EnsureBlurPipeline(device, format)) {
-        g_Gpu.pipelineFailed = true; // do not retry the compile every frame
+    if (!EnsureDeviceObjects(device, format)) {
+        g_Gpu.failed = true;
         return false;
     }
-    if (!EnsureAccumulationTextures(device, srvHeap, width, height, format)) {
+    if (!EnsureTargets(device, width, height, format)) {
         return false;
     }
 
-    // Frame delta time, clamped so hitches can never collapse the trail to a
-    // single frame or freeze it into a permanent ghost.
-    double deltaTime = 1.0 / 60.0;
-    if (!g_QpcInitialized) {
-        QueryPerformanceFrequency(&g_QpcFrequency);
-        g_QpcInitialized = true;
-    } else if (g_QpcFrequency.QuadPart > 0) {
-        LARGE_INTEGER now = {};
-        QueryPerformanceCounter(&now);
-        const double elapsed = static_cast<double>(now.QuadPart - g_LastFrameQpc.QuadPart) /
-                               static_cast<double>(g_QpcFrequency.QuadPart);
-        deltaTime = std::clamp(elapsed, 0.001, 0.25);
-    }
-    QueryPerformanceCounter(&g_LastFrameQpc);
+    LoadConfigOnce();
 
-    // Effective intensity: optionally scaled by the smoothed camera turn
-    // velocity so fast flicks smear while standing still stays crisp. The
-    // mouse delta is consumed every frame even when scaling is off so stale
-    // movement never accumulates into a burst when the toggle is re-enabled.
-    long dx = 0;
-    long dy = 0;
-    input::ConsumeRawMouseDelta(dx, dy);
-    float intensity = g_Intensity;
-    if (g_CameraScaling) {
-        const double dxSq = static_cast<double>(dx) * static_cast<double>(dx);
-        const double dySq = static_cast<double>(dy) * static_cast<double>(dy);
-        const float speed = static_cast<float>(std::sqrt(dxSq + dySq) / std::max(deltaTime, 0.0001));
-        const float target = std::clamp(speed / kCameraFullSpeedPxPerSec, 0.0f, 1.0f);
-        const float rate = std::min(1.0f, static_cast<float>(deltaTime) * kCameraSmoothingPerSec);
-        g_MotionFactorSmooth += (target - g_MotionFactorSmooth) * rate;
-        intensity *= g_MotionFactorSmooth;
+    LARGE_INTEGER now = {};
+    LARGE_INTEGER freq = {};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    double frameSeconds = 1.0 / 60.0;
+    if (g_Gpu.lastTime.QuadPart != 0 && freq.QuadPart > 0) {
+        frameSeconds = static_cast<double>(now.QuadPart - g_Gpu.lastTime.QuadPart) /
+                       static_cast<double>(freq.QuadPart);
+    }
+    g_Gpu.lastTime = now;
+
+    const D3D12_RESOURCE_STATES RT = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    const D3D12_RESOURCE_STATES CS = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    const D3D12_RESOURCE_STATES CD = D3D12_RESOURCE_STATE_COPY_DEST;
+    const D3D12_RESOURCE_STATES SR = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+    if (g_Gpu.historyValid) {
+        // Copy the untouched current frame into `cur`, then blend `cur` and
+        // `hist` back into the back buffer (squared-space for UNORM, linear
+        // for FP16), then copy the blended result into the history texture.
+        Barrier(cmdList, backBuffer, RT, CS);
+        Barrier(cmdList, g_Gpu.cur, g_Gpu.curState, CD);
+        cmdList->CopyResource(g_Gpu.cur, backBuffer);
+
+        Barrier(cmdList, backBuffer, CS, RT);
+        Barrier(cmdList, g_Gpu.cur, CD, SR);
+        Barrier(cmdList, g_Gpu.hist, g_Gpu.histState, SR);
+        g_Gpu.curState = SR;
+        g_Gpu.histState = SR;
+
+        const float weight = HistoryWeight(g_Strength, frameSeconds);
+        const float params[4] = { weight, format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1.0f : 0.0f, 0.0f, 0.0f };
+        ID3D12DescriptorHeap* heaps[] = { g_Gpu.srvHeap };
+        const D3D12_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height),
+                                          0.0f, 1.0f };
+        const D3D12_RECT scissor = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
+
+        cmdList->SetGraphicsRootSignature(g_Gpu.rootSig);
+        cmdList->SetPipelineState(g_Gpu.pso);
+        cmdList->SetDescriptorHeaps(1, heaps);
+        cmdList->SetGraphicsRootDescriptorTable(0, g_Gpu.srvHeap->GetGPUDescriptorHandleForHeapStart());
+        cmdList->SetGraphicsRoot32BitConstants(1, 4, params, 0);
+        cmdList->RSSetViewports(1, &viewport);
+        cmdList->RSSetScissorRects(1, &scissor);
+        cmdList->OMSetRenderTargets(1, &backBufferRtv, FALSE, nullptr);
+        cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmdList->DrawInstanced(3, 1, 0, 0);
+
+        Barrier(cmdList, backBuffer, RT, CS);
+        Barrier(cmdList, g_Gpu.hist, SR, CD);
+        cmdList->CopyResource(g_Gpu.hist, backBuffer);
+        Barrier(cmdList, backBuffer, CS, RT);
+        Barrier(cmdList, g_Gpu.hist, CD, SR);
+        g_Gpu.histState = SR;
     } else {
-        g_MotionFactorSmooth = 0.0f;
+        // First frame (or after a reset/resize): seed history with the
+        // current frame; no blend yet.
+        Barrier(cmdList, backBuffer, RT, CS);
+        Barrier(cmdList, g_Gpu.hist, g_Gpu.histState, CD);
+        cmdList->CopyResource(g_Gpu.hist, backBuffer);
+        Barrier(cmdList, backBuffer, CS, RT);
+        Barrier(cmdList, g_Gpu.hist, CD, SR);
+        g_Gpu.histState = SR;
     }
 
-    // History weight this frame. Without valid history the pass seeds the
-    // accumulation buffer with the untouched current frame.
-    const bool hasHistory = g_Gpu.historyValid;
-    const float historyWeight = hasHistory ? ComputeHistoryWeight(intensity, deltaTime) : 0.0f;
-    const float linearSwapChain =
-        (format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R32G32B32A32_FLOAT) ? 1.0f : 0.0f;
-
-    const int historyIndex = g_Gpu.historyIndex;
-    const int scratchIndex = 1 - historyIndex;
-    ID3D12Resource* const scratch = g_Gpu.tex[scratchIndex];
-
-    // SRV for this frame's back buffer. Safe to rewrite: the overlay waited
-    // for its previous GPU submission before recording this command list.
-    D3D12_SHADER_RESOURCE_VIEW_DESC bbSrvDesc = {};
-    bbSrvDesc.Format = format;
-    bbSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    bbSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    bbSrvDesc.Texture2D.MipLevels = 1;
-    device->CreateShaderResourceView(backBuffer, &bbSrvDesc, g_Gpu.backBufferSrvCpu);
-
-    // Pass 1 barriers: back buffer RENDER_TARGET -> SRV (sampled), scratch
-    // SRV -> RENDER_TARGET (destination). The history stays in SRV state.
-    D3D12_RESOURCE_BARRIER prePassBarriers[2] = {};
-    prePassBarriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    prePassBarriers[0].Transition.pResource = backBuffer;
-    prePassBarriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    prePassBarriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    prePassBarriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    prePassBarriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    prePassBarriers[1].Transition.pResource = scratch;
-    prePassBarriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    prePassBarriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    prePassBarriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    cmdList->ResourceBarrier(2, prePassBarriers);
-
-    D3D12_VIEWPORT viewport = {};
-    viewport.Width = static_cast<float>(width);
-    viewport.Height = static_cast<float>(height);
-    viewport.MaxDepth = 1.0f;
-    D3D12_RECT scissor = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
-    cmdList->RSSetViewports(1, &viewport);
-    cmdList->RSSetScissorRects(1, &scissor);
-    cmdList->SetDescriptorHeaps(1, &srvHeap);
-    cmdList->SetGraphicsRootSignature(g_Gpu.rootSig);
-    cmdList->SetPipelineState(g_Gpu.pso);
-    cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-
-    // Pass 1: blended = lerp(current, history, historyWeight) -> scratch.
-    cmdList->OMSetRenderTargets(1, &g_Gpu.rtvCpu[scratchIndex], FALSE, nullptr);
-    const float pass1Constants[4] = { historyWeight, linearSwapChain, 0.0f, hasHistory ? 1.0f : 0.0f };
-    cmdList->SetGraphicsRoot32BitConstants(0, 4, pass1Constants, 0);
-    cmdList->SetGraphicsRootDescriptorTable(1, g_Gpu.backBufferSrvGpu);
-    cmdList->SetGraphicsRootDescriptorTable(2, g_Gpu.texSrvGpu[historyIndex]);
-    cmdList->DrawInstanced(3, 1, 0, 0);
-
-    // Between the passes: scratch RENDER_TARGET -> SRV (it is sampled next),
-    // back buffer SRV -> RENDER_TARGET (it receives the blend). Draw order
-    // within the list guarantees pass 1 finished reading/writing first.
-    D3D12_RESOURCE_BARRIER midPassBarriers[2] = {};
-    midPassBarriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    midPassBarriers[0].Transition.pResource = scratch;
-    midPassBarriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    midPassBarriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    midPassBarriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    midPassBarriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    midPassBarriers[1].Transition.pResource = backBuffer;
-    midPassBarriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    midPassBarriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    midPassBarriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    cmdList->ResourceBarrier(2, midPassBarriers);
-
-    // Pass 2: copy the blend (scratch) back over the back buffer with exact
-    // pixel Loads. Copy mode lets the same PSO do it without a CopyResource
-    // (one PSO, two fullscreen draws, tiled-GPU friendly under D3DMetal).
-    cmdList->OMSetRenderTargets(1, &backBufferRtv, FALSE, nullptr);
-    const float pass2Constants[4] = { 0.0f, linearSwapChain, 1.0f, 0.0f };
-    cmdList->SetGraphicsRoot32BitConstants(0, 4, pass2Constants, 0);
-    cmdList->SetGraphicsRootDescriptorTable(1, g_Gpu.texSrvGpu[scratchIndex]);
-    cmdList->SetGraphicsRootDescriptorTable(2, g_Gpu.texSrvGpu[scratchIndex]);
-    cmdList->DrawInstanced(3, 1, 0, 0);
-
-    // The scratch now holds the freshest blend: it becomes the next history.
-    // Both textures rest in PIXEL_SHADER_RESOURCE, matching next frame's
-    // expectations, and the back buffer is back in RENDER_TARGET for the UI.
-    g_Gpu.historyIndex = scratchIndex;
     g_Gpu.historyValid = true;
     return true;
 }
 
 void ReleaseMotionBlurResources(bool releasePipeline) {
-    ReleaseTexturesOnly();
-    if (g_Gpu.backBufferSrvAllocated) {
-        aetherium::FreeOverlaySrvSlot(g_Gpu.backBufferSrvCpu);
-        g_Gpu.backBufferSrvCpu = {};
-        g_Gpu.backBufferSrvGpu = {};
-        g_Gpu.backBufferSrvAllocated = false;
-    }
+    ReleaseTargets();
     if (releasePipeline) {
-        if (g_Gpu.pso != nullptr) {
-            g_Gpu.pso->Release();
-            g_Gpu.pso = nullptr;
-        }
-        if (g_Gpu.rootSig != nullptr) {
-            g_Gpu.rootSig->Release();
-            g_Gpu.rootSig = nullptr;
-        }
-        g_Gpu.psoDevice = nullptr;
-        g_Gpu.psoFormat = DXGI_FORMAT_UNKNOWN;
-        g_Gpu.pipelineFailed = false;
+        ReleaseDeviceObjects();
     }
 }
 

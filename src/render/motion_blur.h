@@ -5,65 +5,61 @@
 namespace aetherium::render {
 
 // ---------------------------------------------------------------------------
-// Motion Blur - pure DirectX 12 temporal frame accumulation.
+// Motion Blur - pure DirectX 12 temporal frame accumulation ported from
+// sh-ayu/MotionBlur (MIT, https://github.com/sh-ayu/MotionBlur).
 //
-// Each frame (before the ClickGUI / HUD widgets are drawn, so the UI and its
-// text stay razor-sharp) the game's back buffer is blended with the previous
-// frame's accumulation texture using exact integer pixel loads:
+// Each presented frame is blended with the previously presented frame:
 //
-//     blended = lerp(current, history, weight)
-//     weight  = pow(intensity, deltaTime * 60.0)
+//     out = lerp(current, history, w)
+//     w   = pow(strength / 100.0, 60.0 * frameSeconds)
 //
-// Pixels that did not change stay bit-for-bit sharp; only moving content
-// leaves a trail. Blending happens in approximately linear space (squared
-// values for 8/10-bit swap chains, linear for FP16), and the time-rescaled
-// weight keeps the trail length consistent at any frame rate. The blended
-// result is written back into the back buffer and kept as the new history
-// (ping-pong accumulation textures - never reading and writing the same
-// resource in one pass, no UAVs, no compute shaders, no samplers, so it runs
-// cleanly under Blockintosh / GPTK 4 / D3DMetal).
+// Pixels that do not move between frames (the HUD while looking around, a
+// still scene, Aetherium's own ClickGUI) stay sharp; only moving content
+// leaves a trail. The weight is rescaled by frame time so the trail lasts as
+// long at 240 FPS as it does at 60 FPS. Blending happens in approximately
+// linear space (squared values) for UNORM swap chains and directly for FP16
+// (scRGB) swap chains. The HLSL fullscreen-triangle shaders are compiled at
+// runtime via d3dcompiler (no external .cso / dxc).
 //
-// The pass only runs while the master toggle is on, the ClickGUI is closed
-// and the player is in a world/server; everything else (main menu, inventory
-// browsing with the menu open) bypasses the blur automatically.
+// The pass is recorded inside RenderOverlay BEFORE the ClickGUI / HUD widgets
+// are drawn, so Aetherium's UI always renders razor-sharp on top of the
+// blurred game frame.
 // ---------------------------------------------------------------------------
 
-// ---- Settings (written by the ClickGUI, read by the render pipeline; both
-// run on the render thread under the overlay's ImGui mutex) ----
+// ---- Settings (written by the ClickGUI, persisted to JSON config) ----
 
-bool IsMotionBlurEnabled();
+bool IsMotionBlurEnabled();                 // master toggle, default off
 void SetMotionBlurEnabled(bool enabled);
 
-// Blur strength, 0.10 (subtle) .. 0.85 (cinematic). Default 0.45.
-float GetMotionBlurIntensity();
-void SetMotionBlurIntensity(float intensity); // clamps into the range
+// Strength in percent: how much of the previous frame is kept at 60 FPS
+// (0..90, default 50, matching sh-ayu/MotionBlur).
+int GetMotionBlurStrength();
+void SetMotionBlurStrength(int percent);
 
-// When on, blur strength scales with the camera turn velocity (raw WM_INPUT
-// mouse deltas): fast 180-degree PvP flicks smear, standing still stays crisp.
-bool IsMotionBlurCameraScalingEnabled();
-void SetMotionBlurCameraScalingEnabled(bool enabled);
+// Only blur while in a world/server (bypasses the pass on the main menu,
+// loading screens and while the ClickGUI is open). Default on.
+bool IsMotionBlurOnlyWhilePlaying();
+void SetMotionBlurOnlyWhilePlaying(bool onlyWhilePlaying);
 
-// True when the blur pass should run this frame: master toggle on, ClickGUI
-// closed and the player is in a world/server.
+// True when the blur pass should run this frame: master toggle on, strength
+// above zero, and (if Only While In-World is enabled) in a world with the
+// ClickGUI closed.
 bool ShouldApplyMotionBlur(bool menuOpen);
 
-// Records the temporal accumulation pass onto cmdList. backBuffer must be in
-// D3D12_RESOURCE_STATE_RENDER_TARGET on entry and is returned in that state
-// holding the blended frame, ready for the UI draw. Returns false without
-// recording anything when the resources are not ready (the command list is
-// then untouched).
-bool ApplyMotionBlur(ID3D12GraphicsCommandList* cmdList, ID3D12Device* device, ID3D12DescriptorHeap* srvHeap,
-                     ID3D12Resource* backBuffer, const D3D12_CPU_DESCRIPTOR_HANDLE& backBufferRtv, UINT width,
-                     UINT height, DXGI_FORMAT format);
+// Records the temporal accumulation pass onto cmdList. On entry the back
+// buffer must be in D3D12_RESOURCE_STATE_RENDER_TARGET; on return it is back
+// in RENDER_TARGET holding the blended frame, ready for the UI draw. Returns
+// false without recording anything when the resources are not ready.
+bool ApplyMotionBlur(ID3D12GraphicsCommandList* cmdList, ID3D12Device* device, ID3D12Resource* backBuffer,
+                     const D3D12_CPU_DESCRIPTOR_HANDLE& backBufferRtv, UINT width, UINT height, DXGI_FORMAT format);
 
-// Drops the accumulated history (ClickGUI opened, left the world, ...) so
-// stale frames never ghost when the pass resumes.
+// Drops the accumulated history so stale frames never ghost when the pass
+// resumes.
 void ResetMotionBlurHistory();
 
-// Frees every GPU resource the module owns. Call on ResizeBuffers /
-// ResizeBuffers1 and swap-chain rebinds, alongside the back-buffer views;
-// pass releasePipeline = true when the underlying D3D12 device changes (or
-// the pipeline objects die with it).
+// Frees the history/current textures and descriptors. Call on ResizeBuffers /
+// ResizeBuffers1 and swap-chain rebinds alongside the back-buffer views; pass
+// releasePipeline = true when the underlying D3D12 device changes.
 void ReleaseMotionBlurResources(bool releasePipeline = false);
 
 } // namespace aetherium::render

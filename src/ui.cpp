@@ -148,9 +148,9 @@ float g_ZoomAnim = 0.0f;
 float g_FreelookAnim = 0.0f;
 float g_SprintAnim = 0.0f;
 float g_PingCoordsAnim = 0.0f;
-// Motion Blur card toggle animations (master + camera-scaling setting).
+// Motion Blur card toggle animations (master + only-while-in-world setting).
 float g_MotionBlurAnim = 0.0f;
-float g_MotionBlurCamAnim = 1.0f;
+float g_MotionBlurWorldAnim = 1.0f;
 // Live HUD metrics sampled once per rendered frame in DrawFrame().
 int g_DisplayFps = 0;
 int g_CpsLeft = 0;
@@ -1758,9 +1758,9 @@ void DrawApiCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, const c
     }
 }
 
-// Motion Blur gear panel: blur intensity slider plus the camera-motion
-// scaling toggle. All state lives in the render layer (motion_blur.h); this
-// only reads/writes through its API.
+// Motion Blur gear panel: strength slider (0-90%) plus the Only While In-World
+// toggle. All state lives in the render layer (motion_blur.h), persisted to
+// Aetherium's JSON config; this only reads/writes through its API.
 void DrawMotionBlurSettings(const CardGeometry& geo) {
     if (!geo.settingsOpen) {
         return;
@@ -1774,24 +1774,23 @@ void DrawMotionBlurSettings(const CardGeometry& geo) {
     dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
     y += Px(20.0f);
     dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted),
-                "Blends moving pixels with the previous frame for smooth trails. Static scene and UI stay sharp; slightly reduces raw FPS.",
+                "Blends moving pixels with the previous frame. Menus and Aetherium's UI stay sharp.",
                 nullptr, width);
     y += Px(38.0f);
     char value[16] = {};
-    std::snprintf(value, sizeof(value), "%d%%",
-                  static_cast<int>(std::lround(std::clamp(render::GetMotionBlurIntensity(), 0.10f, 0.85f) * 100.0f)));
-    DrawSettingLabel(dl, ImVec2(x, y), width, "Blur intensity", value);
+    std::snprintf(value, sizeof(value), "%d%%", render::GetMotionBlurStrength());
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Strength", value);
     y += Px(17.0f);
-    float intensity = render::GetMotionBlurIntensity();
-    if (PillSliderFloat("##motion_blur_intensity", ImVec2(x, y), width, &intensity, 0.10f, 0.85f)) {
-        render::SetMotionBlurIntensity(intensity);
+    int strength = render::GetMotionBlurStrength();
+    if (PillSliderInt("##motion_blur_strength", ImVec2(x, y), width, &strength, 0, 90, 1)) {
+        render::SetMotionBlurStrength(strength);
     }
     y += Px(34.0f);
-    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y + Px(5.0f)), Col(kMuted), "Camera-motion scaling");
-    bool cameraScaling = render::IsMotionBlurCameraScalingEnabled();
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y + Px(5.0f)), Col(kMuted), "Only while in-world");
+    bool onlyWhilePlaying = render::IsMotionBlurOnlyWhilePlaying();
     ImGui::SetCursorScreenPos(ImVec2(geo.settingsMax.x - Px(12.0f) - Px(64.0f), y));
-    if (ToggleSwitch("##motion_blur_cam", &cameraScaling, &g_MotionBlurCamAnim)) {
-        render::SetMotionBlurCameraScalingEnabled(cameraScaling);
+    if (ToggleSwitch("##motion_blur_world", &onlyWhilePlaying, &g_MotionBlurWorldAnim)) {
+        render::SetMotionBlurOnlyWhilePlaying(onlyWhilePlaying);
     }
 }
 
@@ -2028,28 +2027,31 @@ void DrawPerformanceTab() {
     const ImVec2 blurMin(x, row2Y);
     const ImVec2 blurSize(cardW, CardHeightForSettings(blurKey, kMotionBlurPanelH));
     CardGeometry blurGeo = DrawModuleCardShell(dl, blurMin, blurSize, blurKey, "Motion Blur",
-                                               "Temporal frame smoothing · slight FPS cost", kMotionBlurPanelH);
+                                               "Temporal frame blending · UI stays sharp", kMotionBlurPanelH);
     if (blurGeo.settingsOpen) {
         DrawMotionBlurSettings(blurGeo);
     }
     {
         const bool blurOn = render::IsMotionBlurEnabled();
-        const bool camScale = render::IsMotionBlurCameraScalingEnabled();
+        const int strength = render::GetMotionBlurStrength();
+        const bool onlyWorld = render::IsMotionBlurOnlyWhilePlaying();
+        const bool bypassedForMenu = onlyWorld && !inWorld;
         char blurText[64] = {};
-        if (!blurOn) {
+        if (!blurOn || strength <= 0) {
             std::snprintf(blurText, sizeof(blurText), "Disabled");
-        } else if (!inWorld) {
+        } else if (bypassedForMenu) {
             std::snprintf(blurText, sizeof(blurText), "World only");
         } else {
-            std::snprintf(blurText, sizeof(blurText), "Active %d%%%s",
-                          static_cast<int>(std::lround(render::GetMotionBlurIntensity() * 100.0f)),
-                          camScale ? " · cam" : "");
+            std::snprintf(blurText, sizeof(blurText), "Active %d%%", strength);
         }
         DrawCenteredText(dl, title, title->FontSize, blurGeo.previewMin, blurGeo.previewMax,
-                         blurOn && inWorld ? Col(Accent()) : Col(blurOn ? ImVec4(0.96f, 0.72f, 0.38f, 0.92f) : kMuted),
+                         blurOn && !bypassedForMenu && strength > 0
+                             ? Col(Accent())
+                             : Col(blurOn ? ImVec4(0.96f, 0.72f, 0.38f, 0.92f) : kMuted),
                          blurText);
-        const char* status = !blurOn ? "Disabled" : (inWorld ? "Active" : "World only");
-        const ImVec4 statusColor = !blurOn ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
+        const char* status = (!blurOn || strength <= 0) ? "Disabled" : (bypassedForMenu ? "World only" : "Active");
+        const ImVec4 statusColor =
+            (!blurOn || strength <= 0) ? disabledColor : (bypassedForMenu ? worldOnlyColor : Accent());
         DrawApiCardToggleRow(blurMin, blurSize, "##motion_blur_toggle", &render::IsMotionBlurEnabled,
                              &render::SetMotionBlurEnabled, &g_MotionBlurAnim, status, statusColor);
     }

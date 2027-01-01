@@ -1436,14 +1436,6 @@ bool IsOverlaySwapChain(IDXGISwapChain* pSwapChain) {
     return pSwapChain != nullptr && g_TrackedSwapChain.load(std::memory_order_acquire) == pSwapChain;
 }
 
-bool AllocOverlaySrvSlot(D3D12_CPU_DESCRIPTOR_HANDLE* outCpu, D3D12_GPU_DESCRIPTOR_HANDLE* outGpu) {
-    return AllocSrvSlot(outCpu, outGpu);
-}
-
-void FreeOverlaySrvSlot(D3D12_CPU_DESCRIPTOR_HANDLE cpu) {
-    FreeSrvSlot(cpu);
-}
-
 void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
     if (pSwapChain3 == nullptr) {
         return;
@@ -1651,8 +1643,8 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
         UINT blurWidth = 0;
         UINT blurHeight = 0;
         if (GetBackBufferSize(blurWidth, blurHeight)) {
-            recordedGpuWork = render::ApplyMotionBlur(g_Ov.cmdList, g_Ov.device, g_Ov.srvHeap, backBuffer, rtv,
-                                                      blurWidth, blurHeight, g_Ov.rtvFormat);
+            recordedGpuWork = render::ApplyMotionBlur(g_Ov.cmdList, g_Ov.device, backBuffer, rtv, blurWidth,
+                                                      blurHeight, g_Ov.rtvFormat);
         }
     }
 
