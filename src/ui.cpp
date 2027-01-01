@@ -9,6 +9,7 @@
 #include "mc/modules/better_hunger.h"
 #include "mc/modules/modules.h"
 #include "render/motion_blur.h"
+#include "sdk/hit_color.h"
 
 #include "imgui.h"
 
@@ -151,6 +152,9 @@ float g_PingCoordsAnim = 0.0f;
 // Motion Blur card toggle animations (master + only-while-in-world setting).
 float g_MotionBlurAnim = 0.0f;
 float g_MotionBlurWorldAnim = 1.0f;
+// Hit Color card toggle animations (master + Players Only setting).
+float g_HitColorAnim = 0.0f;
+float g_HitColorPlayersAnim = 0.0f;
 // Live HUD metrics sampled once per rendered frame in DrawFrame().
 int g_DisplayFps = 0;
 int g_CpsLeft = 0;
@@ -176,6 +180,7 @@ constexpr float kScalePanelH = 104.0f;
 constexpr float kDualScalePanelH = 152.0f;
 constexpr float kGlassPanelH = 70.0f;
 constexpr float kMotionBlurPanelH = 156.0f;
+constexpr float kHitColorPanelH = 338.0f;
 constexpr float kArmourPanelH = 583.0f;
 
 bool IsSettingsOpen(const char* key) {
@@ -1794,6 +1799,99 @@ void DrawMotionBlurSettings(const CardGeometry& geo) {
     }
 }
 
+// Hit Color gear panel: ImGui::ColorEdit4 RGBA picker, opacity slider synced
+// with the picker alpha, colour presets and the Players Only filter. All
+// state lives in the 26.71 SDK module (hit_color.h) and persists to JSON.
+void DrawHitColorSettings(const CardGeometry& geo) {
+    if (!geo.settingsOpen) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* labelFont = LabelFont();
+    ImFont* smallFont = SmallFont();
+    const float x = geo.settingsMin.x + Px(12.0f);
+    const float width = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
+    float y = geo.settingsMin.y + Px(12.0f);
+
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
+    y += Px(20.0f);
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted),
+                "Custom RGBA tint for the vanilla damage flash. Applies only to hurt entities.",
+                nullptr, width);
+    y += Px(34.0f);
+
+    float rgba[4] = {};
+    sdk::GetHitColor(rgba);
+    const int r255 = static_cast<int>(std::lround(std::clamp(rgba[0], 0.0f, 1.0f) * 255.0f));
+    const int g255 = static_cast<int>(std::lround(std::clamp(rgba[1], 0.0f, 1.0f) * 255.0f));
+    const int b255 = static_cast<int>(std::lround(std::clamp(rgba[2], 0.0f, 1.0f) * 255.0f));
+    char hex[16] = {};
+    std::snprintf(hex, sizeof(hex), "#%02X%02X%02X", r255, g255, b255);
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Color", hex);
+    y += Px(17.0f);
+    ImGui::SetCursorScreenPos(ImVec2(x, y));
+    ImGui::SetNextItemWidth(width);
+    if (ImGui::ColorEdit4("##hit_color_picker", rgba,
+                          ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf)) {
+        sdk::SetHitColor(rgba[0], rgba[1], rgba[2], rgba[3]);
+    }
+    y += Px(34.0f);
+
+    const float opacity = sdk::GetHitColorOpacity();
+    char opacityText[16] = {};
+    std::snprintf(opacityText, sizeof(opacityText), "%d%%",
+                  static_cast<int>(std::lround(opacity * 100.0f)));
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Opacity", opacityText);
+    y += Px(17.0f);
+    float nextOpacity = opacity;
+    if (PillSliderFloat("##hit_color_opacity", ImVec2(x, y), width, &nextOpacity, sdk::kHitColorMinOpacity,
+                        sdk::kHitColorMaxOpacity)) {
+        sdk::SetHitColorOpacity(nextOpacity);
+    }
+    y += Px(34.0f);
+
+    struct HitColorPreset {
+        const char* name;
+        float r;
+        float g;
+        float b;
+    };
+    static constexpr HitColorPreset kPresets[] = {
+        { "Aetherium Crimson", 239.0f / 255.0f, 68.0f / 255.0f, 68.0f / 255.0f },
+        { "Electric Cyan", 34.0f / 255.0f, 211.0f / 255.0f, 238.0f / 255.0f },
+        { "Emerald Mint", 52.0f / 255.0f, 211.0f / 255.0f, 153.0f / 255.0f },
+        { "Royal Violet", 139.0f / 255.0f, 92.0f / 255.0f, 246.0f / 255.0f },
+        { "Pure White", 1.0f, 1.0f, 1.0f },
+    };
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Presets", nullptr);
+    y += Px(17.0f);
+    const float presetGap = Px(4.0f);
+    const float presetH = Px(26.0f);
+    const float presetW = (width - presetGap) * 0.5f;
+    constexpr int kPresetCount = static_cast<int>(sizeof(kPresets) / sizeof(kPresets[0]));
+    for (int i = 0; i < kPresetCount; ++i) {
+        const int row = i / 2;
+        const int col = i % 2;
+        const bool selected = std::fabs(rgba[0] - kPresets[i].r) < 0.004f &&
+                              std::fabs(rgba[1] - kPresets[i].g) < 0.004f &&
+                              std::fabs(rgba[2] - kPresets[i].b) < 0.004f;
+        ImGui::SetCursorScreenPos(
+            ImVec2(x + static_cast<float>(col) * (presetW + presetGap),
+                   y + static_cast<float>(row) * (presetH + presetGap)));
+        if (OptionChip("##hit_color_preset", kPresets[i].name, selected, ImVec2(presetW, presetH))) {
+            sdk::SetHitColor(kPresets[i].r, kPresets[i].g, kPresets[i].b, opacity);
+        }
+    }
+    y += Px(3.0f * 26.0f + 2.0f * 4.0f + 10.0f);
+
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y + Px(5.0f)), Col(kMuted), "Players only");
+    bool playersOnly = sdk::IsHitColorPlayersOnly();
+    ImGui::SetCursorScreenPos(ImVec2(geo.settingsMax.x - Px(12.0f) - Px(64.0f), y));
+    if (ToggleSwitch("##hit_color_players_only", &playersOnly, &g_HitColorPlayersAnim)) {
+        sdk::SetHitColorPlayersOnly(playersOnly);
+    }
+}
+
 void DrawCardBottomNote(const ImVec2& cardMin, const ImVec2& cardSize, const char* left, const char* right) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImFont* body = SmallFont();
@@ -2247,9 +2345,11 @@ void DrawPvPTab() {
 
     mc::Module* sprint = mc::ModuleManager::Get().Find("Toggle Sprint");
     const char* sprintKey = "toggle_sprint";
+    const ImVec2 sprintMin(x, cardsY);
+    const ImVec2 sprintSize(cardW, CardHeightForSettings(sprintKey, kInfoPanelH));
     {
-        const ImVec2 cardMin(x, cardsY);
-        const ImVec2 cardSize(cardW, CardHeightForSettings(sprintKey, kInfoPanelH));
+        const ImVec2 cardMin = sprintMin;
+        const ImVec2 cardSize = sprintSize;
         CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, sprintKey, "Toggle Sprint",
                                                "Auto sprint while moving forward", kInfoPanelH);
         if (geo.settingsOpen) {
@@ -2266,9 +2366,49 @@ void DrawPvPTab() {
         const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
         DrawModuleCardToggleRow(cardMin, cardSize, "##toggle_sprint_module", sprint, &g_SprintAnim, status,
                                 statusColor);
-        ImGui::SetCursorScreenPos(ImVec2(x, cardMin.y + cardSize.y + Px(10.0f)));
-        ImGui::Dummy(ImVec2(width, Px(2.0f)));
     }
+
+    // ---- Hit Color card -----------------------------------------------------
+    // Customizable RGBA damage-flash tint hooked through ActorRender::Extract
+    // on 26.71; only hurts entities with MobHurtTimeComponent > 0.
+    const char* hitKey = "hit_color";
+    const ImVec2 hitMin(x + cardW + gap, cardsY);
+    const ImVec2 hitSize(cardW, CardHeightForSettings(hitKey, kHitColorPanelH));
+    {
+        CardGeometry geo = DrawModuleCardShell(dl, hitMin, hitSize, hitKey, "Hit Color",
+                                               "Custom RGBA damage flash tint", kHitColorPanelH);
+        if (geo.settingsOpen) {
+            DrawHitColorSettings(geo);
+        }
+        float rgba[4] = {};
+        sdk::GetHitColor(rgba);
+        const ImVec2 swMin = Add(geo.previewMin, Px2(8.0f, 8.0f));
+        const ImVec2 swMax(geo.previewMax.x - Px(8.0f), geo.previewMax.y - Px(8.0f));
+        dl->AddRectFilled(swMin, swMax,
+                          ImGui::ColorConvertFloat4ToU32(ImVec4(rgba[0], rgba[1], rgba[2], rgba[3])), Px(9.0f));
+        dl->AddRect(swMin, swMax, Col(kBorder, 0.62f), Px(9.0f), 0, Px(1.0f));
+        const int r255 = static_cast<int>(std::lround(std::clamp(rgba[0], 0.0f, 1.0f) * 255.0f));
+        const int g255 = static_cast<int>(std::lround(std::clamp(rgba[1], 0.0f, 1.0f) * 255.0f));
+        const int b255 = static_cast<int>(std::lround(std::clamp(rgba[2], 0.0f, 1.0f) * 255.0f));
+        char previewText[48] = {};
+        std::snprintf(previewText, sizeof(previewText), "#%02X%02X%02X  %d%%", r255, g255, b255,
+                      static_cast<int>(std::lround(std::clamp(rgba[3], 0.0f, 1.0f) * 100.0f)));
+        const float rawLum = 0.2126f * rgba[0] + 0.7152f * rgba[1] + 0.0722f * rgba[2];
+        const float effectiveLum = rgba[3] * rawLum + (1.0f - rgba[3]) * 0.06f;
+        const ImVec4 previewColor = effectiveLum > 0.62f ? ImVec4(0.03f, 0.04f, 0.06f, 1.0f) : kSilver;
+        ImFont* previewFont = PreviewTitleFont();
+        DrawCenteredText(dl, previewFont, previewFont->FontSize, geo.previewMin, geo.previewMax,
+                         Col(previewColor), previewText);
+        const bool enabled = sdk::IsHitColorEnabled();
+        const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
+        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
+        DrawApiCardToggleRow(hitMin, hitSize, "##hit_color_toggle", &sdk::IsHitColorEnabled,
+                             &sdk::SetHitColorEnabled, &g_HitColorAnim, status, statusColor);
+    }
+
+    const float bottom = cardsY + std::max(sprintSize.y, hitSize.y);
+    ImGui::SetCursorScreenPos(ImVec2(x, bottom + Px(10.0f)));
+    ImGui::Dummy(ImVec2(width, Px(2.0f)));
 }
 
 void DrawQolTab() {

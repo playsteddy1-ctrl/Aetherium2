@@ -9,6 +9,7 @@
 
 #include "render/motion_blur.h"
 
+#include "config.h"
 #include "input.h"
 #include "log.h"
 
@@ -17,8 +18,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <fstream>
-#include <iterator>
 #include <mutex>
 #include <string>
 
@@ -72,82 +71,26 @@ float HistoryWeight(int strengthPercent, double frameSeconds) {
     return static_cast<float>(std::pow(s, 60.0 * dt));
 }
 
-std::wstring ConfigPath() {
-    wchar_t localAppData[MAX_PATH] = {};
-    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
-    if (length > 0 && length < MAX_PATH) {
-        std::wstring dir(localAppData);
-        dir += L"\\Aetherium";
-        CreateDirectoryW(dir.c_str(), nullptr);
-        return dir + L"\\config.json";
-    }
-    wchar_t tempPath[MAX_PATH] = {};
-    const DWORD tempLength = GetTempPathW(MAX_PATH, tempPath);
-    if (tempLength > 0 && tempLength < MAX_PATH) {
-        std::wstring path(tempPath);
-        return path + L"Aetherium.json";
-    }
-    return L"Aetherium.json";
-}
-
-// Minimal JSON value extraction for our own flat keys. The config file is
-// written by SaveConfig() below, so a full parser is unnecessary.
-bool FindJsonValue(const std::string& text, const char* key, std::string& value) {
-    const std::string needle = std::string("\"") + key + "\"";
-    size_t pos = text.find(needle);
-    while (pos != std::string::npos) {
-        pos += needle.size();
-        while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n')) {
-            ++pos;
-        }
-        if (pos >= text.size() || text[pos] != ':') {
-            pos = text.find(needle, pos);
-            continue;
-        }
-        ++pos;
-        while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n')) {
-            ++pos;
-        }
-        const size_t start = pos;
-        while (pos < text.size() && text[pos] != ',' && text[pos] != '}' && text[pos] != '\n' && text[pos] != '\r') {
-            ++pos;
-        }
-        size_t end = pos;
-        while (end > start && (text[end - 1] == ' ' || text[end - 1] == '\t')) {
-            --end;
-        }
-        if (end > start) {
-            value = text.substr(start, end - start);
-            return true;
-        }
-        pos = text.find(needle, pos);
-    }
-    return false;
-}
-
 void LoadConfigOnce() {
     static std::once_flag once;
     std::call_once(once, []() {
-        const std::wstring path = ConfigPath();
-        std::ifstream file(path.c_str(), std::ios::binary);
-        if (!file.is_open()) {
+        const std::string text = config::LoadText();
+        if (text.empty()) {
             return; // first run: keep defaults
         }
-        std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-        file.close();
 
         std::string value;
-        if (FindJsonValue(text, "motion_blur_enabled", value)) {
+        if (config::FindJsonValue(text, "motion_blur_enabled", value)) {
             g_Enabled = value == "true";
         }
-        if (FindJsonValue(text, "motion_blur_strength", value)) {
+        if (config::FindJsonValue(text, "motion_blur_strength", value)) {
             try {
                 g_Strength = std::clamp(std::stoi(value), 0, kMaxStrength);
             } catch (...) {
                 g_Strength = 50;
             }
         }
-        if (FindJsonValue(text, "motion_blur_only_while_playing", value)) {
+        if (config::FindJsonValue(text, "motion_blur_only_while_playing", value)) {
             g_OnlyWhilePlaying = value == "true";
         }
         Log("Motion blur: loaded config (enabled=%d strength=%d onlyWhilePlaying=%d)", g_Enabled ? 1 : 0,
@@ -156,18 +99,13 @@ void LoadConfigOnce() {
 }
 
 void SaveConfig() {
-    const std::wstring path = ConfigPath();
-    std::ofstream file(path.c_str(), std::ios::binary | std::ios::trunc);
-    if (!file.is_open()) {
+    std::string text = config::LoadText();
+    config::SetFlatValue(text, "motion_blur_enabled", g_Enabled ? "true" : "false");
+    config::SetFlatValue(text, "motion_blur_strength", std::to_string(g_Strength));
+    config::SetFlatValue(text, "motion_blur_only_while_playing", g_OnlyWhilePlaying ? "true" : "false");
+    if (!config::SaveText(text)) {
         Log("Motion blur: could not write config");
-        return;
     }
-    file << "{\n"
-         << "  \"motion_blur_enabled\": " << (g_Enabled ? "true" : "false") << ",\n"
-         << "  \"motion_blur_strength\": " << g_Strength << ",\n"
-         << "  \"motion_blur_only_while_playing\": " << (g_OnlyWhilePlaying ? "true" : "false") << "\n"
-         << "}\n";
-    file.close();
 }
 
 // ---------------------------------------------------------------------------

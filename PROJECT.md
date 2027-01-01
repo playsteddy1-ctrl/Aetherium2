@@ -56,6 +56,21 @@ Aetherium Client is a pure DirectX 12 + Dear ImGui x64 Windows overlay for Minec
 - **Freelook**: hold V or Left Alt for 360° camera orbit
 - HUD modules only display in-world; cards report Disabled / World only / Active
 
+## Hit Color (PvP tab)
+
+- **Customizable RGBA damage flash tint** for Minecraft Bedrock 26.71, hooked directly inside `ActorRender::Extract`'s hurt-overlay color path
+- **Hurt-only**: overrides the damage tint only while the entity's `MobHurtTimeComponent` (`0xD7A3585C`) is `> 0`; non-damaged entities (`hurtTime == 0`) are never modified, and when the module is disabled the original vanilla red flash passes through untouched
+- **Safe mid-function hooks**: three MinHook detours (`OverlayActor` `0x5F7C00A`, `OverlayColor` `0x5F7C7B6`, `OverlayStore` `0x5F7C7F5`) with 32-byte fingerprint checks, SEH-guarded memory access and MASM register-preserving stubs (`src/sdk/hit_color_stub.asm`) that save/restore all GPRs, RFLAGS and XMM0-XMM15 before tail-jumping to the trampoline
+- **26.71 component hashes**: `MobHurtTimeComponent` `0xD7A3585C` (int32), `PlayerComponent` `0xF95D258F` (presence), `TintColorComponent` `0x0009802E`, `SkipRedFlashComponent` `0x420989B8`, `FireAnimationTrackerComponent` `0xE44BA1DA`; entt registry/storage layout (`+0x10` registry, `+0x18` entity id) read through SEH-safe sparse-index lookups
+- **Exact tint path**: the hook writes the configured RGBA into the stack overlay color `float[4]` at `[rbp+0x2C0]` before `OverlayColor`; on the vector grow path the stack color is copied verbatim, and on the no-allocation path where vanilla hardcodes R=0.8 at `[rdx]`, `OverlayStore` restamps the full RGBA at the destination before the vector end advances by `0x10`
+- **ClickGUI controls** (PvP tab card, matching the glass theme; settings persist in `%LOCALAPPDATA%\Aetherium\config.json`):
+  - Master toggle (Enable / Disable), default **off**, with a live RGBA swatch preview (`#HEX  NN%`) and Active / Disabled / World only status
+  - `ImGui::ColorEdit4` RGBA picker defaulting to Aetherium Crimson `#EF4444` at alpha `0.45`
+  - Opacity slider `0.05` to `1.00`, kept in sync with the picker's alpha
+  - Presets: Aetherium Crimson, Electric Cyan, Emerald Mint, Royal Violet, Pure White
+  - Players Only toggle (players via `PlayerComponent` vs all hurt entities/mobs), default **off**
+  - Config keys: `hit_color_enabled`, `hit_color_players_only`, `hit_color_r`, `hit_color_g`, `hit_color_b`, `hit_color_a`
+
 ## Motion Blur (Performance tab)
 
 - **Port of sh-ayu/MotionBlur (MIT License)** - standalone Direct3D 12 frame-accumulation pass ported into Aetherium's CMake + MinHook + pure DX12 + Dear ImGui pipeline (LeviLamina / xmake / ModMenuBE stripped; see `THIRD_PARTY_NOTICES.md` and `refs/MotionBlur` for the reference sources)
@@ -91,6 +106,8 @@ Aetherium Client is a pure DirectX 12 + Dear ImGui x64 Windows overlay for Minec
 - Embedded logo uploaded as a separate smooth linear-filtered texture
 - Embedded DM Sans UI fonts rasterized at exact scaled pixel heights (see `THIRD_PARTY_NOTICES.md`)
 - Motion Blur pass (`src/render/motion_blur.cpp`): port of sh-ayu/MotionBlur's D3D12 renderer - one SRV descriptor table (cur/hist) + root constants root signature, runtime-compiled fullscreen-triangle HLSL using exact `Texture.Load`, back-buffer copy -> blend -> history copy with the reference barrier transitions, recorded into the overlay's command list before the UI draw data; history textures and descriptors are released and recreated in ResizeBuffers / ResizeBuffers1 and swap-chain rebinds alongside the back-buffer views
+- Hit Color (`src/sdk/hit_color.cpp`, `src/sdk/hit_color_stub.asm`): 26.71 version-gated (`versionParts[1] == 26 && versionParts[2] == 71`), fingerprint-validated MinHook mid-detours installed from `src/hooks.cpp` after `MH_Initialize()` and before `MH_EnableHook(MH_ALL_HOOKS)`. Per-actor selection is stored in `thread_local` state reset at each `OverlayActor`; `MobHurtTimeComponent > 0` and optional `PlayerComponent` filter gate the override. Stub frame layout is `sub rsp, 0x1A8` (0x20 shadow + 0x180 `HitColorRegisters` + 8-byte alignment pad) and restores full register state before jumping to the MinHook trampoline
+- Shared flat JSON config helper (`src/config.h` / `src/config.cpp`) used by both Motion Blur and Hit Color: reads/writes `%LOCALAPPDATA%\Aetherium\config.json` while preserving unrelated keys on save
 
 ## Version
 

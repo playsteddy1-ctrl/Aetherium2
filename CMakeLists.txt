@@ -12,6 +12,11 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(MSVC)
+    # MASM x64 stubs for mid-function (register-preserving) detours.
+    enable_language(ASM_MASM)
+endif()
+
 # One predictable output location for every generator and configuration:
 #   <build>/bin/Aetherium.dll
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
@@ -86,6 +91,7 @@ add_library(Aetherium SHARED
     src/logo_data.cpp
     src/armour_icons.cpp
     src/armorhud_atlas.cpp
+    src/config.cpp
     src/mc/sdk.cpp
     src/mc/module.cpp
     src/mc/bedrock.cpp
@@ -95,6 +101,8 @@ add_library(Aetherium SHARED
     src/mc/modules/toggle_sprint.cpp
     src/mc/modules/ping_coordinates.cpp
     src/mc/modules/better_hunger.cpp
+    src/sdk/hit_color.cpp
+    src/sdk/hit_color_stub.asm
 )
 
 target_include_directories(Aetherium PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
