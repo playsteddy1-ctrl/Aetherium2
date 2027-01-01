@@ -2369,11 +2369,16 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, uns
         return e.f[0];
     };
 
-    // One-time dump of every attribute window plus the resolved current, so
-    // the log shows exactly what the map contains (key: f0/f1/f2/f3 -> cur).
-    static bool dumpedOnce = false;
-    if (!dumpedOnce) {
-        dumpedOnce = true;
+    // Periodic dump of every attribute window plus the resolved current so
+    // the log captures the map across states (full hunger, after eating,
+    // key-count changes such as transient attributes added while eating).
+    static ULONGLONG lastDumpMs = 0;
+    static int lastDumpKeyCount = -1;
+    const ULONGLONG nowDumpMs = GetTickCount64();
+    if (lastDumpMs == 0 || nowDumpMs - lastDumpMs >= 20000 ||
+        lastDumpKeyCount != static_cast<int>(layout.keyCount)) {
+        lastDumpMs = nowDumpMs;
+        lastDumpKeyCount = static_cast<int>(layout.keyCount);
         char line[1024] = {};
         int used = 0;
         used += std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used),
@@ -2395,42 +2400,93 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, uns
                       std::fabs(entries[i].f[2] - 20.0f) < 0.5f;
     }
 
-    // Hunger and saturation are adjacent keys in every known dump (8/9 on
-    // this build). Among adjacent food-scale pairs, apply two rules:
-    //   * the second member must not exceed the first (saturation can never
-    //     exceed hunger - this also rejects the (saturation, exhaustion)
-    //     pair whenever exhaustion outranks saturation),
-    //   * an exact 5.0 second member wins outright (fresh-world saturation),
-    //     otherwise the pair with the larger second member wins (saturation
-    //     is normally above the near-zero absorption/exhaustion readings).
-    const Entry* hungerEntry = nullptr;
-    const Entry* sat = nullptr;
-    bool haveExactFive = false;
-    float bestSecond = -1.0f;
-    for (int i = 0; i + 1 < entryCount; ++i) {
-        if (!foodScale[i] || !foodScale[i + 1]) {
-            continue;
-        }
-        if (entries[i + 1].key != entries[i].key + 1) {
-            continue; // not adjacent
-        }
+    const auto pairSurvives = [&](int i) {
         const float first = currentValue(entries[i]);
         const float second = currentValue(entries[i + 1]);
-        if (second > first + 0.01f) {
-            continue; // violates saturation <= hunger
+        return second <= first + 0.01f; // saturation can never exceed hunger
+    };
+
+    // Sticky identification: once a confident pair is acquired (fresh 5.0
+    // saturation, or any saturation >= 1), it is reused directly on later
+    // polls. This keeps the read stable through ambiguous states - e.g.
+    // saturation drained to 0 next to absorption/exhaustion pairs that all
+    // read zero - and through transient map changes while eating.
+    static unsigned int lockedHungerKey = 0;
+    static unsigned int lockedSatKey = 0;
+    static int lockMissCount = 0;
+
+    const Entry* hungerEntry = nullptr;
+    const Entry* sat = nullptr;
+    if (lockedHungerKey != 0) {
+        for (int i = 0; i + 1 < entryCount; ++i) {
+            if (entries[i].key != lockedHungerKey || entries[i + 1].key != lockedSatKey) {
+                continue;
+            }
+            if (foodScale[i] && foodScale[i + 1] && pairSurvives(i)) {
+                hungerEntry = &entries[i];
+                sat = &entries[i + 1];
+                lockMissCount = 0;
+            } else {
+                ++lockMissCount;
+            }
+            break;
         }
-        const bool exactFive = std::fabs(second - 5.0f) < 0.01f;
-        if (exactFive && !haveExactFive) {
-            hungerEntry = &entries[i];
-            sat = &entries[i + 1];
-            haveExactFive = true;
-            bestSecond = second;
-            continue;
+        if (hungerEntry == nullptr && lockMissCount >= 3) {
+            lockedHungerKey = 0;
+            lockedSatKey = 0;
+            lockMissCount = 0;
         }
-        if (!haveExactFive && second > bestSecond) {
-            bestSecond = second;
-            hungerEntry = &entries[i];
-            sat = &entries[i + 1];
+    }
+
+    if (hungerEntry == nullptr) {
+        // Acquire a pair from scratch. Among adjacent food-scale pairs:
+        //   * an exact 5.0 second member wins outright (fresh-world
+        //     saturation),
+        //   * otherwise the largest second member wins (saturation is
+        //     normally above the near-zero absorption/exhaustion readings),
+        //   * ties broken by the largest first member.
+        // Only confident picks (exact 5.0 or second >= 1) lock the keys.
+        bool haveExactFive = false;
+        float bestSecond = -1.0f;
+        float bestFirst = -1.0f;
+        for (int i = 0; i + 1 < entryCount; ++i) {
+            if (!foodScale[i] || !foodScale[i + 1]) {
+                continue;
+            }
+            if (entries[i + 1].key != entries[i].key + 1) {
+                continue; // not adjacent
+            }
+            if (!pairSurvives(i)) {
+                continue;
+            }
+            const float first = currentValue(entries[i]);
+            const float second = currentValue(entries[i + 1]);
+            const bool exactFive = std::fabs(second - 5.0f) < 0.01f;
+            if (exactFive && !haveExactFive) {
+                hungerEntry = &entries[i];
+                sat = &entries[i + 1];
+                haveExactFive = true;
+                bestSecond = second;
+                bestFirst = first;
+                continue;
+            }
+            if (haveExactFive) {
+                continue;
+            }
+            const bool better = second > bestSecond + 0.001f ||
+                                (std::fabs(second - bestSecond) <= 0.001f && first > bestFirst + 0.001f);
+            if (better) {
+                bestSecond = second;
+                bestFirst = first;
+                hungerEntry = &entries[i];
+                sat = &entries[i + 1];
+            }
+        }
+        if (hungerEntry != nullptr &&
+            (std::fabs(currentValue(*sat) - 5.0f) < 0.01f || currentValue(*sat) >= 1.0f)) {
+            lockedHungerKey = hungerEntry->key;
+            lockedSatKey = sat->key;
+            lockMissCount = 0;
         }
     }
 

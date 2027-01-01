@@ -3,6 +3,7 @@
 #include "mc/bedrock.h"
 
 #include "input.h"
+#include "log.h"
 
 #include "imgui.h"
 
@@ -18,6 +19,10 @@ namespace {
 // reads in overlay.cpp) so the render loop stays cheap.
 BetterHungerSample g_Sample;
 ULONGLONG g_LastPollMs = 0;
+// Last time a full read succeeded; transient failures hold the previous
+// sample for up to two seconds (eating mutates the game's attribute map).
+ULONGLONG g_LastGoodMs = 0;
+bool g_StaleShown = false;
 
 // Vanilla hunger bar geometry in Bedrock GUI units (matches the AppleSkin
 // resource pack's hud_screen.json anchors and Flarial's proven layout):
@@ -52,6 +57,8 @@ BetterHungerModule::BetterHungerModule()
 void BetterHungerModule::OnEnable() {
     g_Sample = BetterHungerSample{};
     g_LastPollMs = 0;
+    g_LastGoodMs = 0;
+    g_StaleShown = false;
 }
 
 void BetterHungerModule::OnDisable() {}
@@ -84,8 +91,21 @@ void BetterHungerModule::OnTick() {
         g_Sample.mapKeyCount = state.mapKeyCount;
         g_Sample.hungerKey = state.hungerKey;
         g_Sample.saturationKey = state.saturationKey;
+        g_LastGoodMs = GetTickCount64();
+        g_StaleShown = false;
     } else {
-        g_Sample.valid = false;
+        // Transient read failures are expected while eating (the game mutates
+        // the attribute map). Keep serving the last good sample for up to two
+        // seconds so the overlay stays stable; only then flag as invalid.
+        const ULONGLONG nowMs = GetTickCount64();
+        if (g_LastGoodMs != 0 && nowMs - g_LastGoodMs < 2000) {
+            if (!g_StaleShown) {
+                g_StaleShown = true;
+                Log("MC Hunger: holding last good sample through transient read failure (stage %d)", state.stage);
+            }
+        } else {
+            g_Sample.valid = false;
+        }
         g_Sample.stage = state.stage;
         g_Sample.componentHash = state.componentHash;
         g_Sample.mapKeyCount = state.mapKeyCount;
