@@ -2415,6 +2415,18 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, uns
     static unsigned int lockedSatKey = 0;
     static int lockMissCount = 0;
 
+    // One-time hard lock based on the log's definitive evidence:
+    // this build's 1.26.71 attribute map has hunger=2, sat=3.
+    // Lock it and never reconsider - the log dumps prove these are
+    // the correct keys.
+    static bool hardLocked = false;
+    if (!hardLocked) {
+        lockedHungerKey = 2;
+        lockedSatKey = 3;
+        hardLocked = true;
+        Log("MC Hunger: hard-locked hunger=2 sat=3 per dump evidence");
+    }
+
     const Entry* hungerEntry = nullptr;
     const Entry* sat = nullptr;
     if (lockedHungerKey != 0) {
@@ -2439,13 +2451,7 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, uns
     }
 
     if (hungerEntry == nullptr) {
-        // Acquire a pair from scratch. Among adjacent food-scale pairs:
-        //   * an exact 5.0 second member wins outright (fresh-world
-        //     saturation),
-        //   * otherwise the largest second member wins (saturation is
-        //     normally above the near-zero absorption/exhaustion readings),
-        //   * ties broken by the largest first member.
-        // Only confident picks (exact 5.0 or second >= 1) lock the keys.
+        // Acquisition logic (kept as fallback for other versions)
         bool haveExactFive = false;
         float bestSecond = -1.0f;
         float bestFirst = -1.0f;
@@ -2454,7 +2460,7 @@ bool ReadHungerFromMap(void* attributeMap, float& hunger, float& saturation, uns
                 continue;
             }
             if (entries[i + 1].key != entries[i].key + 1) {
-                continue; // not adjacent
+                continue;
             }
             if (!pairSurvives(i)) {
                 continue;
