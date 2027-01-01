@@ -2198,6 +2198,80 @@ bool ReadAttributeFloat(void* attributeMap, std::uint32_t id, float& out) {
     return false;
 }
 
+// Derives the live GUI scale from GuiData by dividing the raw framebuffer
+// size by the scaled (GUI-unit) size. The x/y ratios must agree, which rules
+// out unrelated float pairs. Falls back to the direct mGuiScale float fields.
+bool ReadGuiScaleFromGuiData(void* guiData, float& out) {
+    out = 0.0f;
+    if (guiData == nullptr || !IsReadableMemory(guiData, 0x60)) {
+        return false;
+    }
+    auto readPair = [guiData](std::int32_t offset, float& w, float& h) {
+        if (!SafeReadBytes(static_cast<unsigned char*>(guiData) + offset, &w, sizeof(w)) ||
+            !SafeReadBytes(static_cast<unsigned char*>(guiData) + offset + 4, &h, sizeof(h))) {
+            return false;
+        }
+        return std::isfinite(w) && std::isfinite(h) && w > 1.0f && h > 1.0f && w < 20000.0f && h < 20000.0f;
+    };
+    // GuiData layout pairs: raw size at +0x40 (newer) / +0x30 (older), scaled
+    // size at +0x58 / +0x50.
+    const std::int32_t rawOffsets[] = { 0x40, 0x30 };
+    const std::int32_t scaledOffsets[] = { 0x58, 0x50 };
+    float bestScale = 0.0f;
+    float unityScale = 0.0f;
+    for (std::int32_t rawOff : rawOffsets) {
+        float rawW = 0.0f;
+        float rawH = 0.0f;
+        if (!readPair(rawOff, rawW, rawH)) {
+            continue;
+        }
+        for (std::int32_t scaledOff : scaledOffsets) {
+            if (scaledOff == rawOff) {
+                continue;
+            }
+            float scaledW = 0.0f;
+            float scaledH = 0.0f;
+            if (!readPair(scaledOff, scaledW, scaledH)) {
+                continue;
+            }
+            if (scaledW > rawW || scaledH > rawH) {
+                continue; // GUI-unit size can never exceed the framebuffer size
+            }
+            const float ratioX = rawW / scaledW;
+            const float ratioY = rawH / scaledH;
+            if (std::fabs(ratioX - ratioY) > 0.05f) {
+                continue; // ratios must agree: this is a genuine size pair
+            }
+            const float scale = (ratioX + ratioY) * 0.5f;
+            if (scale >= 0.25f && scale <= 8.0f) {
+                if (scale > 1.05f) {
+                    bestScale = scale; // a real magnification wins
+                } else if (unityScale == 0.0f) {
+                    unityScale = scale; // possibly a duplicated raw pair
+                }
+            }
+        }
+    }
+    if (bestScale > 0.0f) {
+        out = bestScale;
+        return true;
+    }
+    if (unityScale > 0.0f) {
+        out = unityScale;
+        return true;
+    }
+    // Last resort: direct GuiData::mGuiScale float (Flarial offsets).
+    for (std::int32_t offset : kGuiScaleOffsets) {
+        float scale = 0.0f;
+        if (SafeReadBytes(static_cast<unsigned char*>(guiData) + offset, &scale, sizeof(scale)) &&
+            std::isfinite(scale) && scale > 0.25f && scale < 8.0f) {
+            out = scale;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ReadHungerState(HungerState& out) {
     out = HungerState{};
     if (!IsMinecraftProcess()) {
@@ -2217,6 +2291,10 @@ bool ReadHungerState(HungerState& out) {
         }
     }
     if (attributeMap == nullptr) {
+        static ULONGLONG lastAttrLog = 0;
+        if (ThrottleLog(lastAttrLog)) {
+            Log("MC Hunger: AttributesComponent not resolved for the local player");
+        }
         return false;
     }
 
@@ -2236,6 +2314,10 @@ bool ReadHungerState(HungerState& out) {
         break;
     }
     if (!out.valid) {
+        static ULONGLONG lastRangeLog = 0;
+        if (ThrottleLog(lastRangeLog)) {
+            Log("MC Hunger: attributes found but values failed validation");
+        }
         return false;
     }
 
@@ -2243,15 +2325,24 @@ bool ReadHungerState(HungerState& out) {
     if (client != nullptr) {
         void* guiData = GetGuiData(client);
         if (guiData != nullptr) {
-            for (std::int32_t offset : kGuiScaleOffsets) {
-                float scale = 0.0f;
-                if (SafeReadBytes(static_cast<unsigned char*>(guiData) + offset, &scale, sizeof(scale)) &&
-                    std::isfinite(scale) && scale > 0.25f && scale < 8.0f) {
-                    out.guiScale = scale;
-                    break;
-                }
+            float scale = 0.0f;
+            if (ReadGuiScaleFromGuiData(guiData, scale)) {
+                out.guiScale = scale;
+            }
+            int w = 0;
+            int h = 0;
+            if (ReadGuiDimensions(guiData, w, h)) {
+                out.guiWidth = static_cast<float>(w);
+                out.guiHeight = static_cast<float>(h);
             }
         }
+    }
+    static ULONGLONG lastOkLog = 0;
+    static float lastLoggedHunger = -1.0f;
+    if (ThrottleLog(lastOkLog) || std::fabs(out.hunger - lastLoggedHunger) > 0.75f) {
+        lastLoggedHunger = out.hunger;
+        Log("MC Hunger: ok h=%.2f sat=%.2f guiScale=%.3f gui=%dx%d", out.hunger, out.saturation, out.guiScale,
+            static_cast<int>(out.guiWidth), static_cast<int>(out.guiHeight));
     }
     return out.valid;
 }

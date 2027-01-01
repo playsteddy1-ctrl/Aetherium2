@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace aetherium::mc {
 
@@ -72,6 +73,8 @@ void BetterHungerModule::OnTick() {
         g_Sample.hunger = state.hunger;
         g_Sample.saturation = state.saturation;
         g_Sample.guiScale = state.guiScale;
+        g_Sample.rawWidth = state.guiWidth;
+        g_Sample.rawHeight = state.guiHeight;
     } else {
         g_Sample.valid = false;
     }
@@ -82,7 +85,29 @@ void BetterHungerModule::OnTick() {
 // ---------------------------------------------------------------------------
 
 void BetterHungerModule::OnRender() {
-    if (!input::IsInWorld() || !input::IsGameForeground() || !g_Sample.valid) {
+    if (!input::IsInWorld() || !input::IsGameForeground()) {
+        return;
+    }
+
+    // ---- TEMPORARY diagnostic readout (remove once alignment is verified) --
+    {
+        ImGuiIO& dbgIo = ImGui::GetIO();
+        ImDrawList* dbgDl = ImGui::GetForegroundDrawList();
+        char dbg[192] = {};
+        if (g_Sample.valid) {
+            std::snprintf(dbg, sizeof(dbg),
+                          "BH dbg | ok | h=%.2f sat=%.2f | guiScale=%.3f | disp=%.0fx%.0f | gameGui=%.0fx%.0f",
+                          g_Sample.hunger, g_Sample.saturation, g_Sample.guiScale, dbgIo.DisplaySize.x,
+                          dbgIo.DisplaySize.y, g_Sample.rawWidth, g_Sample.rawHeight);
+        } else {
+            std::snprintf(dbg, sizeof(dbg), "BH dbg | READ FAILED (see %TEMP%\\Aetherium.log)");
+        }
+        const ImVec2 dbgPos(12.0f, 64.0f);
+        dbgDl->AddText(dbgPos + ImVec2(1.0f, 1.0f), IM_COL32(0, 0, 0, 220), dbg);
+        dbgDl->AddText(dbgPos, IM_COL32(255, 255, 255, 255), dbg);
+    }
+
+    if (!g_Sample.valid) {
         return;
     }
 

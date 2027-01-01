@@ -9,7 +9,9 @@ struct BetterHungerSample {
     bool valid = false;
     float hunger = 0.0f;
     float saturation = 0.0f;
-    float guiScale = 1.0f; // game's live GUI scale (vanilla bar alignment)
+    float guiScale = 1.0f;  // game's live GUI scale (vanilla bar alignment)
+    float rawWidth = 0.0f;  // GuiData framebuffer size (diagnostics)
+    float rawHeight = 0.0f;
 };
 
 // Latest sample for other modules/UI to query.

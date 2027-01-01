@@ -92,6 +92,10 @@ struct HungerState {
     float hunger = 0.0f;     // 0..20
     float saturation = 0.0f; // 0..20
     float guiScale = 1.0f;   // Bedrock GUI scale multiplier
+    // Raw framebuffer size reported by GuiData (diagnostics: the overlay
+    // compares it against its own swapchain size).
+    float guiWidth = 0.0f;
+    float guiHeight = 0.0f;
 };
 
 // Reads the local player's hunger/saturation attributes (fault-protected).
