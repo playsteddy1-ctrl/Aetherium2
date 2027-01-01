@@ -9,16 +9,19 @@ namespace aetherium::render {
 //
 // Each frame (before the ClickGUI / HUD widgets are drawn, so the UI and its
 // text stay razor-sharp) the game's back buffer is blended with the previous
-// frame's accumulation texture:
+// frame's accumulation texture using exact integer pixel loads:
 //
-//     blended = lerp(history, current, decay)
-//     decay  = pow(1.0 - intensity, deltaTime * 60.0)
+//     blended = lerp(current, history, weight)
+//     weight  = pow(intensity, deltaTime * 60.0)
 //
-// The frame-delta decay keeps the perceived trail length consistent from
-// 60 FPS to 240 FPS. The blended result is written back into the back buffer
-// and kept as the new history (ping-pong accumulation textures - never
-// reading and writing the same resource in one pass, no UAVs, no compute
-// shaders, so it runs cleanly under Blockintosh / GPTK 4 / D3DMetal).
+// Pixels that did not change stay bit-for-bit sharp; only moving content
+// leaves a trail. Blending happens in approximately linear space (squared
+// values for 8/10-bit swap chains, linear for FP16), and the time-rescaled
+// weight keeps the trail length consistent at any frame rate. The blended
+// result is written back into the back buffer and kept as the new history
+// (ping-pong accumulation textures - never reading and writing the same
+// resource in one pass, no UAVs, no compute shaders, no samplers, so it runs
+// cleanly under Blockintosh / GPTK 4 / D3DMetal).
 //
 // The pass only runs while the master toggle is on, the ClickGUI is closed
 // and the player is in a world/server; everything else (main menu, inventory

@@ -67,11 +67,19 @@ LARGE_INTEGER g_QpcFrequency = {};
 LARGE_INTEGER g_LastFrameQpc = {};
 bool g_QpcInitialized = false;
 
-// Frame-delta decay: the weight of the CURRENT frame. intensity 0.10 keeps
-// 90% history per normalized frame (subtle), 0.85 keeps 15% (cinematic).
-float ComputeDecay(float intensity, double deltaTimeSeconds) {
+// Frame-rate independent history weight: the fraction of the previous frame's
+// accumulated image kept this frame. At 60 FPS this equals the slider value
+// (0.10 subtle .. 0.85 cinematic); at any other frame rate the per-frame weight
+// is rescaled so the trail lasts the same amount of real time:
+//     weight(dt) = intensity ^ (dt * 60)
+// After t seconds the retained history is intensity ^ (t * 60), independent of
+// how many frames were rendered in that time.
+float ComputeHistoryWeight(float intensity, double deltaTimeSeconds) {
     const float clamped = std::clamp(intensity, 0.0f, 0.99f);
-    return std::pow(1.0f - clamped, static_cast<float>(deltaTimeSeconds * 60.0));
+    if (clamped <= 0.0001f) {
+        return 0.0f;
+    }
+    return std::pow(clamped, static_cast<float>(deltaTimeSeconds * 60.0));
 }
 
 void SafeReleaseResource(ID3D12Resource*& resource) {
@@ -115,8 +123,12 @@ void ReleaseTexturesOnly() {
 
 constexpr const char* const kBlurShaderSource = R"(
 cbuffer BlurConstants : register(b0) {
-    float4 params; // x = current-frame weight (decay), y = hasHistory, z = width, w = height
+    // x = history weight (0..1), y = linear swap-chain flag,
+    // z = copy-only mode (pass 2), w = hasHistory
+    float4 params;
 };
+Texture2D<float4> currentTex : register(t0);
+Texture2D<float4> historyTex : register(t1);
 struct VSOut {
     float4 pos : SV_POSITION;
 };
@@ -127,22 +139,30 @@ VSOut VSMain(uint id : SV_VertexID) {
     o.pos = float4(p, 0.0, 1.0);
     return o;
 }
-Texture2D currentTex : register(t0);
-Texture2D historyTex : register(t1);
-SamplerState blurSampler : register(s0);
 float4 PSMain(float4 pos : SV_POSITION) : SV_TARGET {
-    float2 uv = (pos.xy + 0.5) / params.zw;
-    float4 cur = currentTex.Sample(blurSampler, uv);
-    // params.y == 0: no valid history yet (first frame / after a resize or
-    // menu toggle) - return the untouched current frame rather than blending
-    // with uninitialized texture memory.
-    if (params.y < 0.5) {
-        return cur;
+    // SV_POSITION is the pixel center (x + 0.5, y + 0.5): truncating gives the
+    // exact integer pixel coordinate. Texture.Load samples that pixel 1:1 with
+    // no filtering or half-pixel offset, so pixels that do not change between
+    // frames stay bit-for-bit sharp (no whole-screen softening).
+    int3 p = int3((int2)pos.xy, 0);
+    float4 cur = currentTex.Load(p);
+    if (params.z > 0.5) {
+        return cur; // pass 2: copy the blended scratch back to the back buffer
     }
-    float4 hist = historyTex.Sample(blurSampler, uv);
-    // params.x == 0 in the second pass (both tables bound to the scratch):
-    // lerp(x, x, 0) == x, so the same PSO copies the blend to the back buffer.
-    return lerp(hist, cur, params.x);
+    if (params.w < 0.5) {
+        return cur; // no valid history yet: seed with the current frame
+    }
+    float4 hist = historyTex.Load(p);
+    float w = saturate(params.x);
+    if (params.y > 0.5) {
+        // FP16 / scRGB swap chains are already linear.
+        return float4(lerp(cur.rgb, hist.rgb, w), cur.a);
+    }
+    // 8/10-bit UNORM swap chains: blend in approximately linear space
+    // (gamma 2.0) so moving edges keep their brightness instead of leaving
+    // dark halos the way naive gamma-space accumulation does.
+    float3 blended = lerp(cur.rgb * cur.rgb, hist.rgb * hist.rgb, w);
+    return float4(sqrt(saturate(blended)), cur.a);
 }
 )";
 
@@ -155,9 +175,9 @@ bool EnsureBlurPipeline(ID3D12Device* device, DXGI_FORMAT format) {
         return true;
     }
 
-    // Root signature: [0] 4 root constants, [1] t0 table, [2] t1 table, plus
-    // one static point sampler. Point sampling is exact for the 1:1 copy the
-    // pass performs (same resolution in and out).
+    // Root signature: [0] 4 root constants, [1] t0 table, [2] t1 table. The
+    // shader uses Texture.Load (exact integer pixel reads), so no sampler is
+    // needed at all.
     if (g_Gpu.rootSig == nullptr || g_Gpu.psoDevice != device) {
         if (g_Gpu.rootSig != nullptr) {
             g_Gpu.rootSig->Release();
@@ -195,26 +215,11 @@ bool EnsureBlurPipeline(ID3D12Device* device, DXGI_FORMAT format) {
         params[2].DescriptorTable.pDescriptorRanges = &ranges[1];
         params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
-        D3D12_STATIC_SAMPLER_DESC sampler = {};
-        sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
-        sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-        sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-        sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-        sampler.MipLODBias = 0.0f;
-        sampler.MaxAnisotropy = 1;
-        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-        sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
-        sampler.MinLOD = 0.0f;
-        sampler.MaxLOD = 0.0f;
-        sampler.ShaderRegister = 0;
-        sampler.RegisterSpace = 0;
-        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
         D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
         rsDesc.NumParameters = 3;
         rsDesc.pParameters = params;
-        rsDesc.NumStaticSamplers = 1;
-        rsDesc.pStaticSamplers = &sampler;
+        rsDesc.NumStaticSamplers = 0;
+        rsDesc.pStaticSamplers = nullptr;
         rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE; // no input assembler input layout
 
         ID3DBlob* sigBlob = nullptr;
@@ -519,10 +524,12 @@ bool ApplyMotionBlur(ID3D12GraphicsCommandList* cmdList, ID3D12Device* device, I
         g_MotionFactorSmooth = 0.0f;
     }
 
-    // Weight of the current frame. Without valid history the pass seeds the
-    // accumulation buffer with the untouched current frame (weight 1.0).
+    // History weight this frame. Without valid history the pass seeds the
+    // accumulation buffer with the untouched current frame.
     const bool hasHistory = g_Gpu.historyValid;
-    const float currentWeight = hasHistory ? ComputeDecay(intensity, deltaTime) : 1.0f;
+    const float historyWeight = hasHistory ? ComputeHistoryWeight(intensity, deltaTime) : 0.0f;
+    const float linearSwapChain =
+        (format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R32G32B32A32_FLOAT) ? 1.0f : 0.0f;
 
     const int historyIndex = g_Gpu.historyIndex;
     const int scratchIndex = 1 - historyIndex;
@@ -564,10 +571,9 @@ bool ApplyMotionBlur(ID3D12GraphicsCommandList* cmdList, ID3D12Device* device, I
     cmdList->SetPipelineState(g_Gpu.pso);
     cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    // Pass 1: blended = lerp(history, current, currentWeight) -> scratch.
+    // Pass 1: blended = lerp(current, history, historyWeight) -> scratch.
     cmdList->OMSetRenderTargets(1, &g_Gpu.rtvCpu[scratchIndex], FALSE, nullptr);
-    const float pass1Constants[4] = { currentWeight, hasHistory ? 1.0f : 0.0f, static_cast<float>(width),
-                                      static_cast<float>(height) };
+    const float pass1Constants[4] = { historyWeight, linearSwapChain, 0.0f, hasHistory ? 1.0f : 0.0f };
     cmdList->SetGraphicsRoot32BitConstants(0, 4, pass1Constants, 0);
     cmdList->SetGraphicsRootDescriptorTable(1, g_Gpu.backBufferSrvGpu);
     cmdList->SetGraphicsRootDescriptorTable(2, g_Gpu.texSrvGpu[historyIndex]);
@@ -589,12 +595,11 @@ bool ApplyMotionBlur(ID3D12GraphicsCommandList* cmdList, ID3D12Device* device, I
     midPassBarriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     cmdList->ResourceBarrier(2, midPassBarriers);
 
-    // Pass 2: draw the blend (scratch) back over the back buffer. A weight of
-    // 0 makes the shader return its second sample - the scratch texture - so
-    // both descriptor tables bind the same SRV and no CopyResource is needed
+    // Pass 2: copy the blend (scratch) back over the back buffer with exact
+    // pixel Loads. Copy mode lets the same PSO do it without a CopyResource
     // (one PSO, two fullscreen draws, tiled-GPU friendly under D3DMetal).
     cmdList->OMSetRenderTargets(1, &backBufferRtv, FALSE, nullptr);
-    const float pass2Constants[4] = { 0.0f, 1.0f, static_cast<float>(width), static_cast<float>(height) };
+    const float pass2Constants[4] = { 0.0f, linearSwapChain, 1.0f, 0.0f };
     cmdList->SetGraphicsRoot32BitConstants(0, 4, pass2Constants, 0);
     cmdList->SetGraphicsRootDescriptorTable(1, g_Gpu.texSrvGpu[scratchIndex]);
     cmdList->SetGraphicsRootDescriptorTable(2, g_Gpu.texSrvGpu[scratchIndex]);

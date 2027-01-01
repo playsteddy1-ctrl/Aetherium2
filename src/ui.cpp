@@ -1774,8 +1774,8 @@ void DrawMotionBlurSettings(const CardGeometry& geo) {
     dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
     y += Px(20.0f);
     dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted),
-                "Blends each frame into the last for smooth camera trails. Slightly reduces raw FPS.", nullptr,
-                width);
+                "Blends moving pixels with the previous frame for smooth trails. Static scene and UI stay sharp; slightly reduces raw FPS.",
+                nullptr, width);
     y += Px(38.0f);
     char value[16] = {};
     std::snprintf(value, sizeof(value), "%d%%",
