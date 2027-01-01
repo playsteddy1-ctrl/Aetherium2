@@ -178,13 +178,16 @@ void BetterHungerModule::OnRender() {
     const int satUnits = static_cast<int>(std::floor(saturation));
 
     for (int i = 0; i < kAppleSkinIconCount; ++i) {
-        // Icon 0 is the rightmost icon (first hunger point), matching the
-        // AppleSkin bindings: visible while floor(sat)/2 > i; full icon except
-        // for the final partially covered slot, which renders the half icon.
-        if (static_cast<float>(satUnits) / 2.0f <= static_cast<float>(i)) {
-            break;
+        // Icon 0 is the rightmost icon (first saturation point), matching the
+        // AppleSkin bindings. Each icon covers two saturation points [2i,
+        // 2i+1]: it needs at least one point to show (half icon) and both to
+        // be full. The old '(satUnits-1)/2 != i' rule made the last drawn
+        // icon half unconditionally, so even saturation values (20, 18, ...)
+        // never showed a complete final shank.
+        if (satUnits < i * 2 + 1) {
+            break; // this icon has no saturation points left
         }
-        const bool fullIcon = static_cast<int>((satUnits - 1) / 2) != i;
+        const bool fullIcon = satUnits >= (i + 1) * 2;
         const ImVec2 pos(rightIconX - static_cast<float>(i) * pitch, iconTop);
         DrawAppleSkinIcon(dl, fullIcon ? kSaturation_full : kSaturation_half, pos, px, 1.0f);
     }
