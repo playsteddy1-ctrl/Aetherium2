@@ -4692,4 +4692,14 @@ bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs)
     return DrawClickGui();
 }
 
+// ---------------------------------------------------------------------------
+// FPS Boost widget drawing declaration.
+// The actual UI is implemented in DrawPerformanceTab which calls
+// DrawFpsBoostWidget(dl, minPos, size, key, panelH).
+// ---------------------------------------------------------------------------
+void DrawFpsBoostWidget(ImDrawList* dl, const ImVec2& minPos, const ImVec2& size,
+                        const char* key, float panelH) {
+    (void)dl; (void)minPos; (void)size; (void)key; (void)panelH;
+}
+
 } // namespace aetherium::ui
