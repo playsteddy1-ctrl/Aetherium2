@@ -145,7 +145,10 @@ bool IsRenderFovHookAvailable();
 int ReadCameraPerspective();
 bool SetCameraPerspective(int mode);
 
-// Latency to the current RakNet server in milliseconds (-1 when unavailable).
+// True when the local player's ActorGameTypeComponent reports Creative.
+bool IsLocalPlayerCreative();
+
+// Latency to the current server in milliseconds (-1 when unavailable).
 int GetServerPingMs();
 
 // Writes the resolved game module/version and resolved signature summary to

@@ -10,7 +10,6 @@
 #include "mc/modules/modules.h"
 #include "render/motion_blur.h"
 #include "sdk/block_outlines.h"
-#include "sdk/hit_color.h"
 
 #include "imgui.h"
 
@@ -149,13 +148,11 @@ ImVec2 g_PingPosNorm(0.0f, 0.14f);
 float g_ZoomAnim = 0.0f;
 float g_FreelookAnim = 0.0f;
 float g_SprintAnim = 0.0f;
-float g_PingCoordsAnim = 0.0f;
+float g_CoordinatesAnim = 0.0f;
+float g_PingAnim = 0.0f;
 // Motion Blur card toggle animations (master + only-while-in-world setting).
 float g_MotionBlurAnim = 0.0f;
 float g_MotionBlurWorldAnim = 1.0f;
-// Hit Color card toggle animations (master + Players Only setting).
-float g_HitColorAnim = 0.0f;
-float g_HitColorPlayersAnim = 0.0f;
 // Block Outlines card toggle animations (master + Box Fill / Chroma settings).
 float g_BlockOutlinesAnim = 0.0f;
 float g_BlockOutlinesFillAnim = 1.0f;
@@ -182,10 +179,8 @@ constexpr float kCardSwitchHeight = 28.0f;
 constexpr float kCardBottomPad = 14.0f;
 constexpr float kInfoPanelH = 70.0f;
 constexpr float kScalePanelH = 104.0f;
-constexpr float kDualScalePanelH = 152.0f;
 constexpr float kGlassPanelH = 70.0f;
 constexpr float kMotionBlurPanelH = 156.0f;
-constexpr float kHitColorPanelH = 338.0f;
 constexpr float kBlockOutlinesPanelH = 534.0f;
 constexpr float kArmourPanelH = 583.0f;
 
@@ -337,7 +332,7 @@ struct DragContext {
 DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec2& normPos, const ImVec2& size,
                                bool menuOpen, const ImVec2& pixelOffset = ImVec2(0.0f, 0.0f),
                                bool* userMoved = nullptr, float* scale = nullptr, float minScale = 0.5f,
-                               float maxScale = 2.0f) {
+                               float maxScale = 2.0f, bool sharpEdges = false) {
     ImGuiIO& io = ImGui::GetIO();
     DragContext ctx;
     ctx.margin = Px(22.0f);
@@ -431,8 +426,8 @@ DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec
 
         if (hovered || active || resizeHovered || resizeActive) {
             ImDrawList* dragDl = ImGui::GetWindowDrawList();
-            dragDl->AddRect(ctx.pos, ImVec2(ctx.pos.x + size.x, ctx.pos.y + size.y), Col(kBorder, 0.72f), Px(12.0f), 0,
-                            Px(1.0f));
+            dragDl->AddRect(ctx.pos, ImVec2(ctx.pos.x + size.x, ctx.pos.y + size.y), Col(kBorder, 0.72f),
+                            sharpEdges ? 0.0f : Px(12.0f), 0, Px(1.0f));
         }
         if (scale != nullptr) {
             ImDrawList* dragDl = ImGui::GetWindowDrawList();
@@ -455,13 +450,13 @@ DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec
 
 void DrawKeyBox(ImDrawList* dl, ImFont* font, const ImVec2& minPos, const ImVec2& maxPos, const char* label,
                 bool pressed, float scale = 1.0f) {
-    const float rounding = Px(12.0f) * scale;
+    const float rounding = 0.0f;
     const ImVec4 accent = Accent();
     const ImU32 fill = pressed ? Col(accent, 0.88f) : Col(ImVec4(0.055f, 0.065f, 0.082f, 0.72f));
     const ImU32 border = pressed ? Col(AccentHover(), 0.90f) : Col(kBorder, 0.85f);
 
     if (pressed) {
-        dl->AddRectFilled(Add(minPos, Px2(-3.0f, -3.0f)), Add(maxPos, Px2(3.0f, 3.0f)), Col(accent, 0.13f), rounding + Px(3.0f));
+        dl->AddRectFilled(Add(minPos, Px2(-3.0f, -3.0f)), Add(maxPos, Px2(3.0f, 3.0f)), Col(accent, 0.13f), rounding);
     }
     dl->AddRectFilled(minPos, maxPos, fill, rounding);
     dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)),
@@ -478,7 +473,7 @@ void DrawKeyBox(ImDrawList* dl, ImFont* font, const ImVec2& minPos, const ImVec2
 }
 
 void DrawMiniKey(ImDrawList* dl, ImFont* font, const ImVec2& minPos, float size, const char* label, bool pressed) {
-    const float rounding = Px(5.0f);
+    const float rounding = 0.0f;
     const ImVec2 maxPos(minPos.x + size, minPos.y + size);
     const ImVec4 accent = Accent();
     dl->AddRectFilled(minPos, maxPos,
@@ -507,7 +502,7 @@ void DrawKeystrokes(bool menuOpen) {
 
     DragContext ctx = BeginHudWidgetDrag("##KeystrokesDrag", "##keystrokes_drag", g_KeystrokesPosNorm,
                                          ImVec2(totalW, totalH), menuOpen, ImVec2(0.0f, 0.0f), nullptr,
-                                         &g_KeystrokesScale, 0.5f, 2.0f);
+                                         &g_KeystrokesScale, 0.5f, 2.0f, true);
     const float x0 = ctx.pos.x;
     const float y0 = ctx.pos.y;
 
@@ -546,15 +541,22 @@ void DrawKeystrokes(bool menuOpen) {
 // ---------------------------------------------------------------------------
 
 void DrawGlassWidgetPanel(ImDrawList* dl, const ImVec2& minPos, const ImVec2& maxPos, float scale = 1.0f) {
-    const float rounding = Px(16.0f) * scale;
+    const float rounding = 0.0f;
     const float shadow = Px(4.0f) * scale;
     dl->AddRectFilled(Add(minPos, ImVec2(0.0f, shadow)), Add(maxPos, ImVec2(0.0f, shadow + Px(1.0f) * scale)),
                       IM_COL32(0, 0, 0, 46), rounding);
     dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.045f, 0.055f, 0.070f, 0.78f)), rounding);
     dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)),
                       ImVec2(maxPos.x - Px(1.0f), minPos.y + Px(26.0f) * scale),
-                      IM_COL32(255, 255, 255, 6), rounding, ImDrawFlags_RoundCornersTop);
+                      IM_COL32(255, 255, 255, 6), rounding);
     dl->AddRect(minPos, maxPos, Col(kBorder, 0.82f), rounding, 0, Px(1.0f));
+}
+
+void DrawHudInlineValue(ImDrawList* dl, ImFont* font, float fontSize, const ImVec2& pos, const char* label,
+                        const char* value, ImU32 labelColor, ImU32 valueColor) {
+    dl->AddText(font, fontSize, pos, labelColor, label);
+    const ImVec2 labelSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label);
+    dl->AddText(font, fontSize, ImVec2(pos.x + labelSize.x, pos.y), valueColor, value);
 }
 
 void DrawFpsWidget(bool menuOpen) {
@@ -564,23 +566,22 @@ void DrawFpsWidget(bool menuOpen) {
     }
 
     const float widgetScale = std::clamp(g_FpsScale, 0.5f, 2.0f);
-    const ImVec2 size = Px2(168.0f * widgetScale, 92.0f * widgetScale);
+    const ImVec2 size = Px2(168.0f * widgetScale, 46.0f * widgetScale);
     DragContext ctx = BeginHudWidgetDrag("##FpsDrag", "##fps_drag", g_FpsPosNorm, size, menuOpen, ImVec2(0.0f, 0.0f),
-                                         nullptr, &g_FpsScale, 0.5f, 2.0f);
+                                         nullptr, &g_FpsScale, 0.5f, 2.0f, true);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
-    ImFont* valueFont = CoordFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
 
     DrawGlassWidgetPanel(dl, minPos, maxPos, widgetScale);
-    dl->AddText(body, body->FontSize * widgetScale, Add(minPos, Px2(16.0f * widgetScale, 8.0f * widgetScale)),
-                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "FPS");
-
+    const float fontSize = body->FontSize * widgetScale;
     char value[16] = {};
     std::snprintf(value, sizeof(value), "%d", g_DisplayFps);
-    dl->AddText(valueFont, valueFont->FontSize * widgetScale,
-                Add(minPos, Px2(16.0f * widgetScale, 28.0f * widgetScale)), Col(kSilver), value);
+    const ImVec2 fullSize = body->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, "FPS: 00000");
+    const ImVec2 textPos(minPos.x + Px(14.0f) * widgetScale, minPos.y + (size.y - fullSize.y) * 0.5f);
+    DrawHudInlineValue(dl, body, fontSize, textPos, "FPS: ", value,
+                       Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), Col(kSilver));
 }
 
 void DrawCpsWidget(bool menuOpen) {
@@ -590,37 +591,36 @@ void DrawCpsWidget(bool menuOpen) {
     }
 
     const float widgetScale = std::clamp(g_CpsScale, 0.5f, 2.0f);
-    const ImVec2 size = Px2(188.0f * widgetScale, 92.0f * widgetScale);
+    const ImVec2 size = Px2(188.0f * widgetScale, 68.0f * widgetScale);
     DragContext ctx = BeginHudWidgetDrag("##CpsDrag", "##cps_drag", g_CpsPosNorm, size, menuOpen, ImVec2(0.0f, 0.0f),
-                                         nullptr, &g_CpsScale, 0.5f, 2.0f);
+                                         nullptr, &g_CpsScale, 0.5f, 2.0f, true);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
-    ImFont* valueFont = PingFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
 
     DrawGlassWidgetPanel(dl, minPos, maxPos, widgetScale);
-    dl->AddText(body, body->FontSize * widgetScale,
-                Add(minPos, Px2(16.0f * widgetScale, 8.0f * widgetScale)),
-                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), "CPS");
+    const float fontSize = body->FontSize * widgetScale;
+    const float lineGap = Px(6.0f) * widgetScale;
+    const float textX = minPos.x + Px(14.0f) * widgetScale;
+    const float textY = minPos.y + (size.y - (fontSize * 2.0f + lineGap)) * 0.5f;
+    const ImVec4 valueTint = g_CpsTotal > 0 ? Accent() : kSilver;
 
     char total[16] = {};
     std::snprintf(total, sizeof(total), "%d", g_CpsTotal);
-    dl->AddText(valueFont, valueFont->FontSize * widgetScale,
-                Add(minPos, Px2(16.0f * widgetScale, 28.0f * widgetScale)), Col(kSilver), total);
+    DrawHudInlineValue(dl, body, fontSize, ImVec2(textX, textY), "CPS: ", total,
+                       Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), Col(valueTint));
 
-    const float smallFont = body->FontSize * widgetScale;
     char leftText[24] = {};
     char rightText[24] = {};
     std::snprintf(leftText, sizeof(leftText), "LMB %d", g_CpsLeft);
     std::snprintf(rightText, sizeof(rightText), "RMB %d", g_CpsRight);
-    const ImVec2 leftSize = body->CalcTextSizeA(smallFont, FLT_MAX, 0.0f, leftText);
-    const ImVec2 rightSize = body->CalcTextSizeA(smallFont, FLT_MAX, 0.0f, rightText);
-    const float rightEdge = maxPos.x - Px(14.0f * widgetScale);
-    dl->AddText(body, smallFont, ImVec2(rightEdge - leftSize.x, minPos.y + Px(31.0f * widgetScale)),
-                g_CpsLeft > 0 ? Col(Accent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), leftText);
-    dl->AddText(body, smallFont, ImVec2(rightEdge - rightSize.x, minPos.y + Px(54.0f * widgetScale)),
-                g_CpsRight > 0 ? Col(Accent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.58f)), rightText);
+    const float secondLineY = textY + fontSize + lineGap;
+    dl->AddText(body, fontSize, ImVec2(textX, secondLineY),
+                g_CpsLeft > 0 ? Col(Accent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), leftText);
+    const ImVec2 leftSize = body->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, leftText);
+    dl->AddText(body, fontSize, ImVec2(textX + leftSize.x + Px(10.0f) * widgetScale, secondLineY),
+                g_CpsRight > 0 ? Col(Accent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), rightText);
 }
 
 // ---------------------------------------------------------------------------
@@ -1187,26 +1187,24 @@ void DrawCoordinatesWidget(bool menuOpen) {
     }
     const mc::CoordinatesSample sample = mc::GetCoordinatesSample();
     const float widgetScale = std::clamp(g_CoordsScale, 0.5f, 2.0f);
-    const ImVec2 size = Px2(372.0f * widgetScale, 116.0f * widgetScale);
+    const ImVec2 size = Px2(372.0f * widgetScale, 54.0f * widgetScale);
     DragContext ctx = BeginHudWidgetDrag("##CoordsDrag", "##coords_drag", g_CoordsPosNorm, size, menuOpen,
-                                         ImVec2(0.0f, 0.0f), nullptr, &g_CoordsScale, 0.5f, 2.0f);
+                                         ImVec2(0.0f, 0.0f), nullptr, &g_CoordsScale, 0.5f, 2.0f, true);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    ImFont* body = BodyFont();
     ImFont* valueFont = CoordFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
     DrawGlassWidgetPanel(dl, minPos, maxPos, widgetScale);
-    dl->AddText(body, body->FontSize * widgetScale,
-                Add(minPos, Px2(16.0f * widgetScale, 10.0f * widgetScale)),
-                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.68f)), "COORDINATES");
     char text[96] = {};
     if (sample.valid) {
         std::snprintf(text, sizeof(text), "X %.1f  Y %.1f  Z %.1f", sample.x, sample.y, sample.z);
     } else {
         std::snprintf(text, sizeof(text), "X --  Y --  Z --");
     }
-    dl->AddText(valueFont, valueFont->FontSize * widgetScale,
-                Add(minPos, Px2(16.0f * widgetScale, 46.0f * widgetScale)),
+    const float fontSize = valueFont->FontSize * widgetScale;
+    const ImVec2 textSize = valueFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
+    dl->AddText(valueFont, fontSize,
+                ImVec2(minPos.x + Px(16.0f) * widgetScale, minPos.y + (size.y - textSize.y) * 0.5f),
                 sample.valid ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.40f)), text);
 }
 
@@ -1217,31 +1215,30 @@ void DrawPingWidget(bool menuOpen) {
     }
     const mc::CoordinatesSample sample = mc::GetCoordinatesSample();
     const float widgetScale = std::clamp(g_PingScale, 0.5f, 2.0f);
-    const ImVec2 size = Px2(204.0f * widgetScale, 116.0f * widgetScale);
+    const ImVec2 size = Px2(204.0f * widgetScale, 46.0f * widgetScale);
     DragContext ctx = BeginHudWidgetDrag("##PingDrag", "##ping_drag", g_PingPosNorm, size, menuOpen,
-                                         ImVec2(0.0f, 0.0f), nullptr, &g_PingScale, 0.5f, 2.0f);
+                                         ImVec2(0.0f, 0.0f), nullptr, &g_PingScale, 0.5f, 2.0f, true);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImFont* body = BodyFont();
-    ImFont* valueFont = PingFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
     DrawGlassWidgetPanel(dl, minPos, maxPos, widgetScale);
-    dl->AddText(body, body->FontSize * widgetScale,
-                Add(minPos, Px2(16.0f * widgetScale, 10.0f * widgetScale)),
-                Col(ImVec4(0.95f, 0.96f, 0.98f, 0.68f)), "PING");
-    char text[32] = {};
+    char value[32] = {};
     if (sample.pingMs >= 0) {
-        std::snprintf(text, sizeof(text), "%d ms", sample.pingMs);
+        std::snprintf(value, sizeof(value), "%d ms", sample.pingMs);
     } else {
-        std::snprintf(text, sizeof(text), "-- ms");
+        std::snprintf(value, sizeof(value), "-- ms");
     }
-    const ImU32 color = sample.pingMs < 0 ? Col(ImVec4(0.95f, 0.96f, 0.98f, 0.42f))
-                                          : (sample.pingMs < 80 ? Col(kSilver)
-                                                                : (sample.pingMs < 160
-                                                                       ? Col(ImVec4(0.98f, 0.86f, 0.42f, 1.0f))
-                                                                       : Col(kDanger)));
-    dl->AddText(valueFont, valueFont->FontSize * widgetScale,
-                Add(minPos, Px2(16.0f * widgetScale, 52.0f * widgetScale)), color, text);
+    const ImU32 valueColor = sample.pingMs < 0 ? Col(ImVec4(0.95f, 0.96f, 0.98f, 0.42f))
+                                               : (sample.pingMs < 80 ? Col(kSilver)
+                                                                     : (sample.pingMs < 160
+                                                                            ? Col(ImVec4(0.98f, 0.86f, 0.42f, 1.0f))
+                                                                            : Col(kDanger)));
+    const float fontSize = body->FontSize * widgetScale;
+    const ImVec2 fullSize = body->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, "Ping: 0000 ms");
+    const ImVec2 textPos(minPos.x + Px(14.0f) * widgetScale, minPos.y + (size.y - fullSize.y) * 0.5f);
+    DrawHudInlineValue(dl, body, fontSize, textPos, "Ping: ", value,
+                       Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), valueColor);
 }
 
 // Small translucent pill shown for the first 8 seconds after injection.
@@ -1680,34 +1677,6 @@ void DrawHudScaleSettings(const CardGeometry& geo, const char* body, float* scal
     PillSliderFloat(sliderId, ImVec2(x, y), width, scale, 0.5f, 2.0f);
 }
 
-void DrawHudDualScaleSettings(const CardGeometry& geo, float* coordsScale, float* pingScale) {
-    if (!geo.settingsOpen || coordsScale == nullptr || pingScale == nullptr) {
-        return;
-    }
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImFont* labelFont = LabelFont();
-    ImFont* smallFont = SmallFont();
-    const float x = geo.settingsMin.x + Px(12.0f);
-    const float width = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
-    float y = geo.settingsMin.y + Px(12.0f);
-    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
-    y += Px(20.0f);
-    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted), "Resize the coordinates and ping HUD widgets.",
-                nullptr, width);
-    y += Px(22.0f);
-    auto slider = [&](const char* label, float* scale, const char* id) {
-        char value[16] = {};
-        std::snprintf(value, sizeof(value), "%d%%",
-                      static_cast<int>(std::lround(std::clamp(*scale, 0.5f, 2.0f) * 100.0f)));
-        DrawSettingLabel(dl, ImVec2(x, y), width, label, value);
-        y += Px(17.0f);
-        PillSliderFloat(id, ImVec2(x, y), width, scale, 0.5f, 2.0f);
-        y += Px(28.0f);
-    };
-    slider("Coordinates scale", coordsScale, "##coords_scale");
-    slider("Ping scale", pingScale, "##ping_scale");
-}
-
 void DrawCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, const char* id, bool* value, float* animation,
                        const char* status, const ImVec4& statusColor) {
     const float switchH = Px(kCardSwitchHeight);
@@ -1802,99 +1771,6 @@ void DrawMotionBlurSettings(const CardGeometry& geo) {
     ImGui::SetCursorScreenPos(ImVec2(geo.settingsMax.x - Px(12.0f) - Px(64.0f), y));
     if (ToggleSwitch("##motion_blur_world", &onlyWhilePlaying, &g_MotionBlurWorldAnim)) {
         render::SetMotionBlurOnlyWhilePlaying(onlyWhilePlaying);
-    }
-}
-
-// Hit Color gear panel: ImGui::ColorEdit4 RGBA picker, opacity slider synced
-// with the picker alpha, colour presets and the Players Only filter. All
-// state lives in the 26.71 SDK module (hit_color.h) and persists to JSON.
-void DrawHitColorSettings(const CardGeometry& geo) {
-    if (!geo.settingsOpen) {
-        return;
-    }
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImFont* labelFont = LabelFont();
-    ImFont* smallFont = SmallFont();
-    const float x = geo.settingsMin.x + Px(12.0f);
-    const float width = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
-    float y = geo.settingsMin.y + Px(12.0f);
-
-    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
-    y += Px(20.0f);
-    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted),
-                "Custom RGBA tint for the vanilla damage flash. Applies only to hurt entities.",
-                nullptr, width);
-    y += Px(34.0f);
-
-    float rgba[4] = {};
-    sdk::GetHitColor(rgba);
-    const int r255 = static_cast<int>(std::lround(std::clamp(rgba[0], 0.0f, 1.0f) * 255.0f));
-    const int g255 = static_cast<int>(std::lround(std::clamp(rgba[1], 0.0f, 1.0f) * 255.0f));
-    const int b255 = static_cast<int>(std::lround(std::clamp(rgba[2], 0.0f, 1.0f) * 255.0f));
-    char hex[16] = {};
-    std::snprintf(hex, sizeof(hex), "#%02X%02X%02X", r255, g255, b255);
-    DrawSettingLabel(dl, ImVec2(x, y), width, "Color", hex);
-    y += Px(17.0f);
-    ImGui::SetCursorScreenPos(ImVec2(x, y));
-    ImGui::SetNextItemWidth(width);
-    if (ImGui::ColorEdit4("##hit_color_picker", rgba,
-                          ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf)) {
-        sdk::SetHitColor(rgba[0], rgba[1], rgba[2], rgba[3]);
-    }
-    y += Px(34.0f);
-
-    const float opacity = sdk::GetHitColorOpacity();
-    char opacityText[16] = {};
-    std::snprintf(opacityText, sizeof(opacityText), "%d%%",
-                  static_cast<int>(std::lround(opacity * 100.0f)));
-    DrawSettingLabel(dl, ImVec2(x, y), width, "Opacity", opacityText);
-    y += Px(17.0f);
-    float nextOpacity = opacity;
-    if (PillSliderFloat("##hit_color_opacity", ImVec2(x, y), width, &nextOpacity, sdk::kHitColorMinOpacity,
-                        sdk::kHitColorMaxOpacity)) {
-        sdk::SetHitColorOpacity(nextOpacity);
-    }
-    y += Px(34.0f);
-
-    struct HitColorPreset {
-        const char* name;
-        float r;
-        float g;
-        float b;
-    };
-    static constexpr HitColorPreset kPresets[] = {
-        { "Aetherium Crimson", 239.0f / 255.0f, 68.0f / 255.0f, 68.0f / 255.0f },
-        { "Electric Cyan", 34.0f / 255.0f, 211.0f / 255.0f, 238.0f / 255.0f },
-        { "Emerald Mint", 52.0f / 255.0f, 211.0f / 255.0f, 153.0f / 255.0f },
-        { "Royal Violet", 139.0f / 255.0f, 92.0f / 255.0f, 246.0f / 255.0f },
-        { "Pure White", 1.0f, 1.0f, 1.0f },
-    };
-    DrawSettingLabel(dl, ImVec2(x, y), width, "Presets", nullptr);
-    y += Px(17.0f);
-    const float presetGap = Px(4.0f);
-    const float presetH = Px(26.0f);
-    const float presetW = (width - presetGap) * 0.5f;
-    constexpr int kPresetCount = static_cast<int>(sizeof(kPresets) / sizeof(kPresets[0]));
-    for (int i = 0; i < kPresetCount; ++i) {
-        const int row = i / 2;
-        const int col = i % 2;
-        const bool selected = std::fabs(rgba[0] - kPresets[i].r) < 0.004f &&
-                              std::fabs(rgba[1] - kPresets[i].g) < 0.004f &&
-                              std::fabs(rgba[2] - kPresets[i].b) < 0.004f;
-        ImGui::SetCursorScreenPos(
-            ImVec2(x + static_cast<float>(col) * (presetW + presetGap),
-                   y + static_cast<float>(row) * (presetH + presetGap)));
-        if (OptionChip("##hit_color_preset", kPresets[i].name, selected, ImVec2(presetW, presetH))) {
-            sdk::SetHitColor(kPresets[i].r, kPresets[i].g, kPresets[i].b, opacity);
-        }
-    }
-    y += Px(3.0f * 26.0f + 2.0f * 4.0f + 10.0f);
-
-    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y + Px(5.0f)), Col(kMuted), "Players only");
-    bool playersOnly = sdk::IsHitColorPlayersOnly();
-    ImGui::SetCursorScreenPos(ImVec2(geo.settingsMax.x - Px(12.0f) - Px(64.0f), y));
-    if (ToggleSwitch("##hit_color_players_only", &playersOnly, &g_HitColorPlayersAnim)) {
-        sdk::SetHitColorPlayersOnly(playersOnly);
     }
 }
 
@@ -2078,7 +1954,7 @@ void DrawCenteredText(ImDrawList* dl, ImFont* font, float fontSize, const ImVec2
 
 // Block Outlines preview: an isometric cube whose faces use the live (chroma
 // aware) fill color and whose edges use the outline color, with a centered
-// #HEX readout. Mirrors the Hit Color card's live swatch.
+// #HEX readout.
 void DrawBlockOutlinesPreview(ImDrawList* dl, const CardGeometry& geo, bool inWorld) {
     const bool enabled = sdk::IsBlockOutlinesEnabled();
     float outline[4] = {};
@@ -2132,7 +2008,7 @@ void DrawBlockOutlinesPreview(ImDrawList* dl, const CardGeometry& geo, bool inWo
         std::snprintf(previewText, sizeof(previewText), "#%02X%02X%02X  %d%%", r255, g255, b255,
                       static_cast<int>(std::lround(std::clamp(outline[3], 0.0f, 1.0f) * 100.0f)));
     }
-    // Contrast against the fill tint, like the Hit Color swatch text.
+    // Contrast against the fill tint.
     const float rawLum = 0.2126f * fill[0] + 0.7152f * fill[1] + 0.0722f * fill[2];
     const float effectiveLum = fill[3] * rawLum + (1.0f - fill[3]) * 0.06f;
     const ImVec4 textColor = effectiveLum > 0.62f ? ImVec4(0.03f, 0.04f, 0.06f, 1.0f) : kSilver;
@@ -2432,7 +2308,7 @@ void DrawHudTab() {
     }
     {
         char cpsText[48] = {};
-        std::snprintf(cpsText, sizeof(cpsText), "L %d   R %d", g_CpsLeft, g_CpsRight);
+        std::snprintf(cpsText, sizeof(cpsText), "CPS: %d", g_CpsTotal);
         DrawCenteredText(dl, valueFont, previewValueFont, cpsGeo.previewMin, cpsGeo.previewMax,
                          g_CpsTotal > 0 ? Col(Accent()) : Col(kSilver), cpsText);
         const char* status = !g_CpsEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
@@ -2453,7 +2329,7 @@ void DrawHudTab() {
     }
     {
         char fpsText[32] = {};
-        std::snprintf(fpsText, sizeof(fpsText), "%d FPS", g_DisplayFps);
+        std::snprintf(fpsText, sizeof(fpsText), "FPS: %d", g_DisplayFps);
         DrawCenteredText(dl, valueFont, previewValueFont, fpsGeo.previewMin, fpsGeo.previewMax, Col(kSilver), fpsText);
         const char* status = !g_FpsEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
         const ImVec4 statusColor = !g_FpsEnabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
@@ -2477,44 +2353,66 @@ void DrawHudTab() {
     const float row2Bottom = std::max(fpsMin.y + fpsSize.y, armourMin.y + armourSize.y);
     const float row3Y = row2Bottom + rowGap;
 
-    // ---- Row 3: Ping & Coordinates -----------------------------------------
-    const char* pingKey = "ping_coords";
-    const ImVec2 pingMin(x, row3Y);
-    const ImVec2 pingSize(cardW, CardHeightForSettings(pingKey, kDualScalePanelH));
-    CardGeometry pingGeo = DrawModuleCardShell(dl, pingMin, pingSize, pingKey, "Ping & Coordinates",
-                                               "Draggable XYZ and RakNet ping widgets", kDualScalePanelH);
-    if (pingGeo.settingsOpen) {
-        DrawHudDualScaleSettings(pingGeo, &g_CoordsScale, &g_PingScale);
+    // ---- Row 3: Coordinates / Ping -----------------------------------------
+    const char* coordsKey = "coordinates";
+    const ImVec2 coordsMin(x, row3Y);
+    const ImVec2 coordsSize(cardW, CardHeightForSettings(coordsKey, kScalePanelH));
+    CardGeometry coordsGeo = DrawModuleCardShell(dl, coordsMin, coordsSize, coordsKey, "Coordinates",
+                                                 "Live XYZ position widget", kScalePanelH);
+    if (coordsGeo.settingsOpen) {
+        DrawHudScaleSettings(coordsGeo, "Resize the coordinates HUD widget.", &g_CoordsScale, "##coords_scale");
     }
     {
         mc::CoordinatesSample sample = mc::GetCoordinatesSample();
         char coordText[64] = {};
-        char pingText[32] = {};
         if (sample.valid) {
             std::snprintf(coordText, sizeof(coordText), "X %.0f  Y %.0f  Z %.0f", sample.x, sample.y, sample.z);
         } else {
             std::snprintf(coordText, sizeof(coordText), "X --  Y --  Z --");
         }
-        if (sample.pingMs >= 0) std::snprintf(pingText, sizeof(pingText), "%d ms", sample.pingMs);
-        else std::snprintf(pingText, sizeof(pingText), "-- ms");
-        DrawCenteredText(dl, CoordFont(), CoordFont()->FontSize, pingGeo.previewMin, pingGeo.previewMax, Col(kSilver),
-                         coordText);
-        const ImVec2 pingSizeText = LabelFont()->CalcTextSizeA(LabelFont()->FontSize, FLT_MAX, 0.0f, pingText);
-        dl->AddText(LabelFont(), LabelFont()->FontSize,
-                    ImVec2(pingGeo.previewMax.x - Px(10.0f) - pingSizeText.x, pingGeo.previewMax.y - Px(22.0f)),
-                    sample.pingMs >= 0 ? Col(Accent(), 0.95f) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.38f)), pingText);
-        mc::Module* module = mc::ModuleManager::Get().Find("Ping & Coordinates");
+        DrawCenteredText(dl, CoordFont(), CoordFont()->FontSize, coordsGeo.previewMin, coordsGeo.previewMax,
+                         sample.valid ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.38f)), coordText);
+        mc::Module* module = mc::ModuleManager::Get().Find("Coordinates");
         const bool enabled = module != nullptr && module->IsEnabled();
         const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
         const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
-        DrawModuleCardToggleRow(pingMin, pingSize, "##ping_coords_module", module, &g_PingCoordsAnim, status,
+        DrawModuleCardToggleRow(coordsMin, coordsSize, "##coordinates_module", module, &g_CoordinatesAnim, status,
                                 statusColor);
     }
+
+    const char* pingKey = "ping";
+    const ImVec2 pingMin(x + cardW + gap, row3Y);
+    const ImVec2 pingSize(cardW, CardHeightForSettings(pingKey, kScalePanelH));
+    CardGeometry pingGeo = DrawModuleCardShell(dl, pingMin, pingSize, pingKey, "Ping",
+                                               "Live server latency widget", kScalePanelH);
+    if (pingGeo.settingsOpen) {
+        DrawHudScaleSettings(pingGeo, "Resize the ping HUD widget.", &g_PingScale, "##ping_scale");
+    }
+    {
+        mc::CoordinatesSample sample = mc::GetCoordinatesSample();
+        char pingText[32] = {};
+        if (sample.pingMs >= 0) std::snprintf(pingText, sizeof(pingText), "Ping: %d ms", sample.pingMs);
+        else std::snprintf(pingText, sizeof(pingText), "Ping: -- ms");
+        const ImU32 pingColor = sample.pingMs < 0 ? Col(ImVec4(0.95f, 0.96f, 0.98f, 0.38f))
+                                                  : (sample.pingMs < 80 ? Col(kSilver)
+                                                                        : (sample.pingMs < 160
+                                                                               ? Col(ImVec4(0.98f, 0.86f, 0.42f, 1.0f))
+                                                                               : Col(kDanger)));
+        DrawCenteredText(dl, CoordFont(), CoordFont()->FontSize, pingGeo.previewMin, pingGeo.previewMax, pingColor,
+                         pingText);
+        mc::Module* module = mc::ModuleManager::Get().Find("Ping");
+        const bool enabled = module != nullptr && module->IsEnabled();
+        const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
+        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
+        DrawModuleCardToggleRow(pingMin, pingSize, "##ping_module", module, &g_PingAnim, status, statusColor);
+    }
+    const float row3Bottom = std::max(coordsMin.y + coordsSize.y, pingMin.y + pingSize.y);
+
     // ---- Row 4: Better Hunger --------------------------------------------
     const char* bhKey = "better_hunger";
     mc::Module* bhModule = mc::ModuleManager::Get().Find("Better Hunger");
     {
-        const ImVec2 bhMin(x, row3Y + rowGap);
+        const ImVec2 bhMin(x, row3Bottom + rowGap);
         const ImVec2 bhSize(cardW, CardHeightForSettings(bhKey, kInfoPanelH));
         CardGeometry bhGeo = DrawModuleCardShell(dl, bhMin, bhSize, bhKey, "Better Hunger",
                                                  "AppleSkin saturation overlay", kInfoPanelH);
@@ -2594,45 +2492,7 @@ void DrawPvPTab() {
                                 statusColor);
     }
 
-    // ---- Hit Color card -----------------------------------------------------
-    // Customizable RGBA damage-flash tint hooked through ActorRender::Extract
-    // on 26.71; only hurts entities with MobHurtTimeComponent > 0.
-    const char* hitKey = "hit_color";
-    const ImVec2 hitMin(x + cardW + gap, cardsY);
-    const ImVec2 hitSize(cardW, CardHeightForSettings(hitKey, kHitColorPanelH));
-    {
-        CardGeometry geo = DrawModuleCardShell(dl, hitMin, hitSize, hitKey, "Hit Color",
-                                               "Custom RGBA damage flash tint", kHitColorPanelH);
-        if (geo.settingsOpen) {
-            DrawHitColorSettings(geo);
-        }
-        float rgba[4] = {};
-        sdk::GetHitColor(rgba);
-        const ImVec2 swMin = Add(geo.previewMin, Px2(8.0f, 8.0f));
-        const ImVec2 swMax(geo.previewMax.x - Px(8.0f), geo.previewMax.y - Px(8.0f));
-        dl->AddRectFilled(swMin, swMax,
-                          ImGui::ColorConvertFloat4ToU32(ImVec4(rgba[0], rgba[1], rgba[2], rgba[3])), Px(9.0f));
-        dl->AddRect(swMin, swMax, Col(kBorder, 0.62f), Px(9.0f), 0, Px(1.0f));
-        const int r255 = static_cast<int>(std::lround(std::clamp(rgba[0], 0.0f, 1.0f) * 255.0f));
-        const int g255 = static_cast<int>(std::lround(std::clamp(rgba[1], 0.0f, 1.0f) * 255.0f));
-        const int b255 = static_cast<int>(std::lround(std::clamp(rgba[2], 0.0f, 1.0f) * 255.0f));
-        char previewText[48] = {};
-        std::snprintf(previewText, sizeof(previewText), "#%02X%02X%02X  %d%%", r255, g255, b255,
-                      static_cast<int>(std::lround(std::clamp(rgba[3], 0.0f, 1.0f) * 100.0f)));
-        const float rawLum = 0.2126f * rgba[0] + 0.7152f * rgba[1] + 0.0722f * rgba[2];
-        const float effectiveLum = rgba[3] * rawLum + (1.0f - rgba[3]) * 0.06f;
-        const ImVec4 previewColor = effectiveLum > 0.62f ? ImVec4(0.03f, 0.04f, 0.06f, 1.0f) : kSilver;
-        ImFont* previewFont = PreviewTitleFont();
-        DrawCenteredText(dl, previewFont, previewFont->FontSize, geo.previewMin, geo.previewMax,
-                         Col(previewColor), previewText);
-        const bool enabled = sdk::IsHitColorEnabled();
-        const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
-        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
-        DrawApiCardToggleRow(hitMin, hitSize, "##hit_color_toggle", &sdk::IsHitColorEnabled,
-                             &sdk::SetHitColorEnabled, &g_HitColorAnim, status, statusColor);
-    }
-
-    const float bottom = cardsY + std::max(sprintSize.y, hitSize.y);
+    const float bottom = cardsY + sprintSize.y;
     ImGui::SetCursorScreenPos(ImVec2(x, bottom + Px(10.0f)));
     ImGui::Dummy(ImVec2(width, Px(2.0f)));
 }
@@ -3204,9 +3064,12 @@ bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs)
         if (g_ArmourEnabled) {
             DrawArmourWidget(menuOpen);
         }
-        mc::Module* pingCoords = mc::ModuleManager::Get().Find("Ping & Coordinates");
-        if (pingCoords != nullptr && pingCoords->IsEnabled()) {
+        mc::Module* coordinates = mc::ModuleManager::Get().Find("Coordinates");
+        if (coordinates != nullptr && coordinates->IsEnabled()) {
             DrawCoordinatesWidget(menuOpen);
+        }
+        mc::Module* ping = mc::ModuleManager::Get().Find("Ping");
+        if (ping != nullptr && ping->IsEnabled()) {
             DrawPingWidget(menuOpen);
         }
     }

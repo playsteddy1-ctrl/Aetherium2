@@ -74,6 +74,14 @@ void BetterHungerModule::OnTick() {
     }
     g_LastPollMs = nowMs;
 
+    // The vanilla hunger bar is hidden in Creative, so skip the overlay there.
+    if (IsLocalPlayerCreative()) {
+        g_Sample.valid = false;
+        g_LastGoodMs = 0;
+        g_StaleShown = false;
+        return;
+    }
+
     HungerState state;
     // Pass the overlay's swapchain size so the GUI scale is derived from the
     // GuiData raw/scaled ratio anchored to the known display size.
@@ -123,38 +131,12 @@ void BetterHungerModule::OnRender() {
         return;
     }
 
-    // ---- TEMPORARY diagnostic readout (remove once alignment is verified) --
-    {
-        ImGuiIO& dbgIo = ImGui::GetIO();
-        ImDrawList* dbgDl = ImGui::GetForegroundDrawList();
-        char dbg[256] = {};
-        if (g_Sample.valid) {
-            std::snprintf(dbg, sizeof(dbg),
-                          "BH dbg | ok | h=%.2f sat=%.2f hk=%u sk=%u | guiScale=%.3f known=%d | disp=%.0fx%.0f "
-                          "gameGui=%.0fx%.0f",
-                          g_Sample.hunger, g_Sample.saturation, g_Sample.hungerKey, g_Sample.saturationKey,
-                          g_Sample.guiScale, g_Sample.guiScaleKnown ? 1 : 0, dbgIo.DisplaySize.x,
-                          dbgIo.DisplaySize.y, g_Sample.rawWidth, g_Sample.rawHeight);
-        } else {
-            static const char* const kStageNames[5] = { "ok", "no player", "no component", "bad map layout",
-                                                         "attrs not validated" };
-            const int stageIdx = g_Sample.stage >= 0 && g_Sample.stage <= 4 ? g_Sample.stage : 4;
-            std::snprintf(dbg, sizeof(dbg), "BH dbg | FAILED stage %d (%s) | hash=0x%08X keys=%d | see Aetherium.log",
-                          g_Sample.stage, kStageNames[stageIdx], g_Sample.componentHash, g_Sample.mapKeyCount);
-        }
-        const ImVec2 dbgPos(12.0f, 64.0f);
-        const ImVec2 dbgShadow(dbgPos.x + 1.0f, dbgPos.y + 1.0f);
-        dbgDl->AddText(dbgShadow, IM_COL32(0, 0, 0, 220), dbg);
-        dbgDl->AddText(dbgPos, IM_COL32(255, 255, 255, 255), dbg);
-    }
-
     if (!g_Sample.valid) {
         return;
     }
 
     // Only draw when the GUI scale was actually derived from GuiData; a
-    // misplaced overlay (scale fallback of 1.0) is worse than none. The debug
-    // readout shows guiScaleKnown=0 when this guard is active.
+    // misplaced overlay (scale fallback of 1.0) is worse than none.
     if (!g_Sample.guiScaleKnown) {
         return;
     }

@@ -5,7 +5,7 @@ namespace aetherium::mc {
 // Registers Aetherium's built-in modules once (idempotent).
 void RegisterBuiltinModules();
 
-// Latest live sample from the Ping & Coordinates module (positions are in
+// Latest live sample from the Coordinates and Ping modules (positions are in
 // world blocks, Y adjusted for eye height to show the player's feet).
 struct CoordinatesSample {
     bool valid = false;

@@ -22,6 +22,8 @@ constexpr std::uint32_t kStateVectorComponentHash = 0x1B5D5238u;
 constexpr std::uint32_t kActorRotationComponentHash = 0x75DF36B7u;
 constexpr std::uint32_t kMoveInputComponentHash = 0x018B1887u;
 constexpr std::uint32_t kActorDataFlagComponentHash = 0xC67426F3u;
+constexpr std::uint32_t kActorGameTypeComponentHash = 0x88D3EDDFu; // FNV-1a "ActorGameTypeComponent"
+constexpr std::size_t kActorGameTypeComponentSize = 4;               // int32 game type (1 = creative)
 constexpr std::size_t kActorEquipmentComponentSize = 0x10; // offhandContainer + armorContainer
 constexpr std::size_t kStateVectorComponentSize = 0x24;
 constexpr std::size_t kActorRotationComponentSize = 0x10;
@@ -113,8 +115,7 @@ using StackU16Fn = std::uint16_t(__fastcall*)(void*);
 using StackBoolFn = bool(__fastcall*)(void*);
 using ItemStackBoolFn = bool(__fastcall*)(void*, void*);
 using ItemIntFn = int(__fastcall*)(void*);
-using PingFn = int(__fastcall*)(void*, void*);
-using PingIntFn = int(__fastcall*)(void*);
+using NetworkStatsFn = void(__fastcall*)(void*, void*);
 using ItemComponentFn = void*(__fastcall*)(void*, const HashedString26*);
 
 struct alignas(8) CameraContextOut {
@@ -434,50 +435,19 @@ bool SehCallItemStackBool(void* fn, void* item, void* stack, bool* out) {
 #endif
 }
 
-bool SehCallPing2(void* fn, void* self, void* guid, int* out) {
-    if (out != nullptr) {
-        *out = -1;
+bool SehCallNetworkStats(void* fn, void* self, void* out) {
+    if (fn == nullptr || self == nullptr || out == nullptr) {
+        return false;
     }
 #if defined(_MSC_VER)
     __try {
-        if (out != nullptr) {
-            *out = reinterpret_cast<PingFn>(fn)(self, guid);
-        }
+        reinterpret_cast<NetworkStatsFn>(fn)(self, out);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        if (out != nullptr) {
-            *out = -1;
-        }
         return false;
     }
 #else
-    if (out != nullptr) {
-        *out = reinterpret_cast<PingFn>(fn)(self, guid);
-    }
-    return true;
-#endif
-}
-
-bool SehCallPing1(void* fn, void* self, int* out) {
-    if (out != nullptr) {
-        *out = -1;
-    }
-#if defined(_MSC_VER)
-    __try {
-        if (out != nullptr) {
-            *out = reinterpret_cast<PingIntFn>(fn)(self);
-        }
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        if (out != nullptr) {
-            *out = -1;
-        }
-        return false;
-    }
-#else
-    if (out != nullptr) {
-        *out = reinterpret_cast<PingIntFn>(fn)(self);
-    }
+    reinterpret_cast<NetworkStatsFn>(fn)(self, out);
     return true;
 #endif
 }
@@ -3193,89 +3163,74 @@ bool SetCameraPerspective(int mode) {
     return WriteBytesSafe(component, &value, sizeof(value));
 }
 
+bool IsLocalPlayerCreative() {
+    if (!IsMinecraftProcess()) {
+        return false;
+    }
+    EnsureSignatures();
+    void* player = ResolveLocalPlayerForModule();
+    if (player == nullptr) {
+        return false;
+    }
+    void* component = LookupActorComponent(player, kActorGameTypeComponentHash, kActorGameTypeComponentSize);
+    if (component == nullptr) {
+        return false;
+    }
+    std::int32_t gameType = -1;
+    if (!SafeReadBytes(component, &gameType, sizeof(gameType))) {
+        return false;
+    }
+    return gameType == 1; // ActorGameType::Creative
+}
+
 int GetServerPingMs() {
-    static ULONGLONG lastProbeMs = 0;
-    static std::uintptr_t connectorOffset = 0;
-    static std::uintptr_t peerOffset = 0;
-    static int pingSlot = -1;
     static ULONGLONG lastFailLogMs = 0;
     if (!IsMinecraftProcess()) {
         return -1;
     }
     EnsureSignatures();
-    void* client = GetClientInstance();
-    if (client == nullptr || !IsReadableMemory(client, 0x100)) {
+    void* player = ResolveLocalPlayerForModule();
+    if (player == nullptr || !IsReadableMemory(player, 0x120)) {
         return -1;
     }
-    auto tryConnector = [&](std::uintptr_t offset, std::uintptr_t offPeer, int slot) -> void* {
-        void* connector = SafeReadPointer(static_cast<unsigned char*>(client) + offset);
-        if (connector == nullptr || !IsReadableMemory(connector, offPeer + sizeof(void*))) {
-            return nullptr;
-        }
-        void* peer = SafeReadPointer(static_cast<unsigned char*>(connector) + offPeer);
-        if (peer == nullptr || !IsReadableMemory(peer, sizeof(void*))) {
-            return nullptr;
-        }
-        void** vtable = static_cast<void**>(SafeReadPointer(peer));
-        if (vtable == nullptr || !IsReadableMemory(vtable, sizeof(void*) * (slot + 1))) {
-            return nullptr;
-        }
-        if (!LooksLikeGameCode(SafeReadPointer(&vtable[slot]))) {
-            return nullptr;
-        }
-        return peer;
-    };
-
-    void* peer = nullptr;
-    if (pingSlot > 0) {
-        peer = tryConnector(connectorOffset, peerOffset, pingSlot);
+    // 26.70+ replaced RakNet. Player + 0x118 is the network-statistics
+    // object the game itself queries for its player-info/debug JSON output;
+    // vtable slot 2 (+0x10) fills a stats struct with ping/avgping/loss.
+    void* stats = SafeReadPointer(static_cast<unsigned char*>(player) + 0x118);
+    if (stats == nullptr || !IsReadableMemory(stats, 0x10)) {
+        return -1;
     }
-    if (peer == nullptr) {
-        static const std::uintptr_t kPeerOffsets[] = { 0x278, 0x298, 0x2A0, 0x48 };
-        static const int kSlots[] = { 42, 44 };
-        const ULONGLONG now = GetTickCount64();
-        if (lastProbeMs == 0 || now - lastProbeMs >= 2000) {
-            lastProbeMs = now;
-            for (std::uintptr_t offset = 0x80; offset <= 0x1800; offset += sizeof(void*)) {
-                for (std::uintptr_t peerOff : kPeerOffsets) {
-                    for (int slot : kSlots) {
-                        if (void* found = tryConnector(offset, peerOff, slot)) {
-                            connectorOffset = offset;
-                            peerOffset = peerOff;
-                            pingSlot = slot;
-                            peer = found;
-                            Log("MC: RakNet connector resolved (client+0x%llX peer+0x%llX pingSlot=%d peer=%p)",
-                                static_cast<unsigned long long>(offset),
-                                static_cast<unsigned long long>(peerOff), slot, peer);
-                            break;
-                        }
-                    }
-                    if (peer != nullptr) break;
-                }
-                if (peer != nullptr) break;
-            }
+    void** vtable = static_cast<void**>(SafeReadPointer(stats));
+    if (vtable == nullptr || !IsReadableMemory(vtable, sizeof(void*) * 3)) {
+        return -1;
+    }
+    void* fn = SafeReadPointer(&vtable[2]);
+    if (!LooksLikeGameCode(fn)) {
+        return -1;
+    }
+    alignas(16) unsigned char statsOut[0x40] = {};
+    if (!SehCallNetworkStats(fn, stats, statsOut)) {
+        return -1;
+    }
+    float avgPing = -1.0f;
+    std::memcpy(&avgPing, statsOut + 0x1C, sizeof(avgPing));
+    int ping = -1;
+    if (std::isfinite(avgPing) && avgPing >= 0.0f && avgPing <= 60000.0f) {
+        ping = static_cast<int>(std::lround(avgPing));
+    }
+    if (ping <= 0) {
+        std::int32_t rawPing = 0;
+        std::memcpy(&rawPing, statsOut + 0x10, sizeof(rawPing));
+        if (rawPing > 0 && rawPing <= 60000) {
+            ping = rawPing;
         }
     }
-    if (peer == nullptr) {
+    if (ping < 0) {
         const ULONGLONG now = GetTickCount64();
         if (lastFailLogMs == 0 || now - lastFailLogMs >= 30000) {
             lastFailLogMs = now;
-            Log("MC: RakNet ping unavailable (connector not resolved yet)");
+            Log("MC: network ping stats unavailable (avg=%.2f)", static_cast<double>(avgPing));
         }
-        return -1;
-    }
-    void** vtable = static_cast<void**>(SafeReadPointer(peer));
-    void* fn = vtable != nullptr && pingSlot >= 0 ? SafeReadPointer(&vtable[pingSlot]) : nullptr;
-    if (fn == nullptr) {
-        return -1;
-    }
-    int ping = -1;
-    // GetAveragePing takes an AddressOrGUID-like second argument in this ABI.
-    alignas(16) unsigned char guidBuffer[64] = {};
-    if (!SehCallPing2(fn, peer, guidBuffer, &ping)) {
-        SehCallPing1(fn, peer, &ping);
-    }
-    if (!std::isfinite(static_cast<double>(ping)) || ping < 0 || ping > 60000) {
         return -1;
     }
     return ping;

@@ -13,7 +13,7 @@ struct BetterHungerSample {
     bool guiScaleKnown = false; // true when the scale was derived from GuiData
     float rawWidth = 0.0f;  // GuiData framebuffer size (diagnostics)
     float rawHeight = 0.0f;
-    // Diagnostics mirrored from mc::HungerState (temporary on-screen readout).
+    // Diagnostics mirrored from mc::HungerState (logged in Aetherium.log).
     int stage = 0;                    // 0 ok, 1 no player, 2 no component, 3 bad map, 4 no attributes
     unsigned int componentHash = 0;   // entt type hash the map was found under
     int mapKeyCount = 0;              // attribute IDs present in the map

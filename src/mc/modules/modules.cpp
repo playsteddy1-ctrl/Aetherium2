@@ -20,7 +20,8 @@ void RegisterBuiltinModules() {
         mgr.Register(std::make_unique<FreelookModule>());
         mgr.Register(std::make_unique<ToggleSprintModule>());
         mgr.Register(std::make_unique<BetterHungerModule>());
-        mgr.Register(std::make_unique<PingCoordinatesModule>());
+        mgr.Register(std::make_unique<CoordinatesModule>());
+        mgr.Register(std::make_unique<PingModule>());
     });
 }
 

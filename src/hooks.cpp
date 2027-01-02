@@ -6,7 +6,6 @@
 #include "mc/bedrock.h"
 #include "overlay.h"
 #include "sdk/block_outlines.h"
-#include "sdk/hit_color.h"
 
 #include <MinHook.h>
 
@@ -316,9 +315,6 @@ bool Install() {
         // ClientInstance::update) before enabling all hooks so the live
         // ClientInstance can be captured for the SDK/Armour HUD reads.
         mc::InstallGameHooks();
-
-        // Queue the 26.71 ActorRender hurt-overlay mid-hooks for Hit Color.
-        sdk::InstallHitColorHooks();
 
         // Queue the 26.71 selection-box hooks for Block Outlines (both
         // entry detours and the two tessellator color mid-hooks).

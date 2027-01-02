@@ -5,16 +5,24 @@
 
 namespace aetherium::mc {
 
-class PingCoordinatesModule : public Module {
+class CoordinatesModule : public Module {
 public:
-    PingCoordinatesModule();
+    CoordinatesModule();
+
+    void OnEnable() override;
+    void OnDisable() override;
+    void OnTick() override;
+};
+
+class PingModule : public Module {
+public:
+    PingModule();
 
     void OnEnable() override;
     void OnDisable() override;
     void OnTick() override;
 
 private:
-    CoordinatesSample sample_;
     unsigned long long lastPingMs_ = 0;
 };
 

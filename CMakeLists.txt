@@ -101,8 +101,6 @@ add_library(Aetherium SHARED
     src/mc/modules/toggle_sprint.cpp
     src/mc/modules/ping_coordinates.cpp
     src/mc/modules/better_hunger.cpp
-    src/sdk/hit_color.cpp
-    src/sdk/hit_color_stub.asm
     src/sdk/block_outlines.cpp
     src/sdk/block_outlines_stub.asm
 )
