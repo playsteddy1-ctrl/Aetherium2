@@ -376,6 +376,8 @@ void LogStatsOnce() {
     }
 }
 
+} // namespace
+
 // ---------------------------------------------------------------------------
 // Public settings API
 // ---------------------------------------------------------------------------
@@ -541,5 +543,4 @@ FpsBoostStats GetFpsBoostStats() {
     return stats;
 }
 
-} // namespace // anonymous
 } // namespace aetherium::sdk
