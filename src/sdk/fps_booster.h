@@ -133,8 +133,8 @@ bool ShouldCullActor(void* actor, bool& behind);
 // VSync unlock + FPS limiter definitions (in fps_booster.cpp)
 // ---------------------------------------------------------------------------
 
-bool FpsPacerShouldPresent();
+unsigned int FpsPacerShouldPresent();
 void FpsPacerReset();
-UINT AdjustSyncInterval(UINT syncInterval);
+unsigned int AdjustSyncInterval(unsigned int syncInterval);
 
 } // namespace aetherium::sdk

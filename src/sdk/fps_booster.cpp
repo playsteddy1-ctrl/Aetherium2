@@ -481,7 +481,7 @@ void __fastcall Hook_ActorRender(void* self, void* renderContext, void* actor,
 // VSync unlock + FPS limiter (used by Present/Present1 detours)
 // ---------------------------------------------------------------------------
 
-UINT AdjustSyncInterval(UINT syncInterval) {
+unsigned int AdjustSyncInterval(unsigned int syncInterval) {
     LoadConfigOnce();
     if (g_UnlockVsync.load(std::memory_order_relaxed)) {
         return 0; // SyncInterval = 0 -> no vsync cap

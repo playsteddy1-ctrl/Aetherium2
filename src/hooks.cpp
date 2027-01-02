@@ -112,7 +112,7 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* pSwapChain, UINT syncInterval, UINT 
         }
 
         // VSync unlock: force SyncInterval = 0 when enabled.
-        const UINT adjustedSync = sdk::AdjustSyncInterval(syncInterval);
+        const unsigned int adjustedSync = sdk::AdjustSyncInterval(syncInterval);
         const HRESULT hr = oPresent(pSwapChain, adjustedSync, flags);
         t_InPresentChain = false;
         return hr;
@@ -138,7 +138,7 @@ HRESULT WINAPI Hook_Present1(IDXGISwapChain1* pSwapChain, UINT syncInterval, UIN
         }
 
         // VSync unlock: force SyncInterval = 0 when enabled.
-        const UINT adjustedSync = sdk::AdjustSyncInterval(syncInterval);
+        const unsigned int adjustedSync = sdk::AdjustSyncInterval(syncInterval);
         const HRESULT hr = oPresent1(pSwapChain, adjustedSync, presentFlags, pPresentParameters);
         t_InPresentChain = false;
         return hr;
