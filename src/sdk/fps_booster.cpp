@@ -436,22 +436,35 @@ void UpdateFpsBoostState() {
     UpdateCameraPosition();
     UpdateForwardVector();
 
-    // Per-frame stats reset + periodic logging.
+    // Actor hooks run during the scene pass before Present. Consume their
+    // counters here and report a five-second window so logs can distinguish a
+    // missing hook from a working hook that simply had nothing to cull.
     static std::uint64_t lastLog = 0;
+    static std::uint64_t totalCalls = 0;
+    static std::uint64_t totalRendered = 0;
+    static std::uint64_t totalCulled = 0;
+    static std::uint64_t totalCulledBehind = 0;
     const std::uint64_t now = GetTickCount64();
-    g_Calls.store(0);
-    g_Rendered.store(0);
-    g_Culled.store(0);
-    g_CulledBehind.store(0);
-    g_CulledBlockEntities.store(0);
+    totalCalls += g_Calls.exchange(0, std::memory_order_relaxed);
+    totalRendered += g_Rendered.exchange(0, std::memory_order_relaxed);
+    totalCulled += g_Culled.exchange(0, std::memory_order_relaxed);
+    totalCulledBehind += g_CulledBehind.exchange(0, std::memory_order_relaxed);
+    g_CulledBlockEntities.store(0, std::memory_order_relaxed);
     if (lastLog == 0 || now - lastLog >= 5000) {
         lastLog = now;
-        Log("FPS Booster: cap=%d blocks cullPlayers=%d cullBehind=%d unlockVsync=%d fpsCap=%d",
+        Log("FPS Booster: enabled=%d hook=%d world=%d actors=%llu rendered=%llu culled=%llu behind=%llu "
+            "distance=%d cullPlayers=%d cullBehind=%d unlockVsync=%d fpsCap=%d",
+            g_Enabled.load(std::memory_order_relaxed) ? 1 : 0,
+            g_FpsBoostRenderHookInstalled ? 1 : 0,
+            g_WorldRenderActive.load(std::memory_order_relaxed) ? 1 : 0,
+            static_cast<unsigned long long>(totalCalls), static_cast<unsigned long long>(totalRendered),
+            static_cast<unsigned long long>(totalCulled), static_cast<unsigned long long>(totalCulledBehind),
             g_Distance.load(std::memory_order_relaxed),
             g_CullPlayers.load(std::memory_order_relaxed) ? 1 : 0,
             g_CullBehind.load(std::memory_order_relaxed) ? 1 : 0,
             g_UnlockVsync.load(std::memory_order_relaxed) ? 1 : 0,
             g_FpsCap.load(std::memory_order_relaxed));
+        totalCalls = totalRendered = totalCulled = totalCulledBehind = 0;
     }
 }
 
