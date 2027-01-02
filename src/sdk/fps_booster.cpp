@@ -462,6 +462,9 @@ void UpdateFpsBoostState() {
 
 bool g_HooksInstalled{false};
 bool g_HooksAttempted{false};
+using RenderLevelFn = void (__fastcall*)(void*, void*, void*);
+using ActorRenderFn = void (__fastcall*)(void*, void*, void*, void*, void*, void*, int);
+
 void* g_OrigRenderLevel{nullptr};
 void* g_OrigActorRender{nullptr};
 
@@ -580,7 +583,7 @@ void __fastcall Hook_RenderLevel(void* levelRenderer, void* screenContext, void*
     SetWorldRenderActive(true);
     if (g_OrigRenderLevel != nullptr) {
         __try {
-            g_OrigRenderLevel(levelRenderer, screenContext, view);
+            reinterpret_cast<RenderLevelFn>(g_OrigRenderLevel)(levelRenderer, screenContext, view);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             SetWorldRenderActive(false);
             return;
@@ -608,7 +611,7 @@ void __fastcall Hook_ActorRender(void* self, void* renderContext, void* actor,
 
     if (g_OrigActorRender != nullptr) {
         __try {
-            g_OrigActorRender(self, renderContext, actor, position, rotation, extra, flag);
+            reinterpret_cast<ActorRenderFn>(g_OrigActorRender)(self, renderContext, actor, position, rotation, extra, flag);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             // never let a failed render take the game down
         }
