@@ -41,6 +41,9 @@
 #include <string>
 #include <thread>
 
+using RenderLevelFn = void (__fastcall*)(void*, void*, void*);
+using ActorRenderFn = void (__fastcall*)(void*, void*, void*, void*, void*, void*, int);
+
 namespace aetherium::sdk {
 namespace {
 
@@ -483,8 +486,8 @@ __attribute__((weak)) constexpr std::array<std::uint8_t, 24> kBlockEntityFingerp
 
 bool g_HooksInstalled{false};
 bool g_HooksAttempted{false};
-void* g_OrigRenderLevel{nullptr};
-void* g_OrigActorRender{nullptr};
+RenderLevelFn g_OrigRenderLevel{nullptr};
+ActorRenderFn g_OrigActorRender{nullptr};
 
 void LogHookStatusOnce(const char* name, std::uintptr_t addr) {
     static bool logged = false;
@@ -520,12 +523,22 @@ bool ResolveRenderHooks() {
     }
 
     g_HooksInstalled = true;
-    LogHookStatusOnce("LevelRenderer::render", reinterpret_cast<std::uintptr_t>(renderLevel));
-    LogHookStatusOnce("ActorRenderDispatcher::render", reinterpret_cast<std::uintptr_t>(actorRender));
-    Log("FPS Booster: render hooks installed (cap=%d blocks players=%s behind=%s)",
-        g_Distance.load(std::memory_order_relaxed),
-        g_CullPlayers.load(std::memory_order_relaxed) ? "included" : "protected",
-        g_CullBehind.load(std::memory_order_relaxed) ? "on" : "off");
+    MH_STATUS st = MH_CreateHook(renderLevel, reinterpret_cast<RenderLevelFn>(&Hook_RenderLevel),
+                                 reinterpret_cast<RenderLevelFn*>(&g_OrigRenderLevel));
+    if (st != MH_OK) {
+        Log("FPS Booster: MH_CreateHook(LevelRenderer::render) failed: %d", static_cast<int>(st));
+        return false;
+    }
+
+    // We hook actor render separately; block entity rendering follows similar pattern
+    MH_STATUS st2 = MH_CreateHook(actorRender, reinterpret_cast<ActorRenderFn>(&Hook_ActorRender),
+                                  reinterpret_cast<ActorRenderFn*>(&g_OrigActorRender));
+    if (st2 != MH_OK) {
+        Log("FPS Booster: MH_CreateHook(ActorRenderDispatcher::render) failed: %d", static_cast<int>(st2));
+        MH_RemoveHook(renderLevel, reinterpret_cast<void*>(&g_OrigRenderLevel));
+        g_OrigRenderLevel = nullptr;
+        return false;
+    }
     return true;
 }
 
