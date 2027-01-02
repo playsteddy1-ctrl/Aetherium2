@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 // ---------------------------------------------------------------------------
 // FPS Boost - Entity Culling + DX12 VSync Unlock for MCBE 26.71.
 //
