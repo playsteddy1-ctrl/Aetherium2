@@ -195,42 +195,44 @@ bool Finite(float v) {
 
 // ---------------------------------------------------------------------------
 // Camera update: read the client matrix chain to get the local player origin.
+// The chain is: ClientInstance -> 0x1D0 -> matricesHolder -> 0x1680 -> matrices ->
+//   0x1F0 -> cameraHolder -> 0x488 -> source -> 0x660 -> origin.
+// Uses SafeReadBytes exclusively; no unsafe integer truncation.
 // ---------------------------------------------------------------------------
 
 void UpdateCameraPosition() {
-    const std::uintptr_t client = mc::GetClientInstance();
+    const void* client = mc::GetClientInstance();
     if (client == 0) {
         g_WorldRenderActive.store(false);
         return;
     }
 
     // Read the matrices holder at ClientMatrices offset.
-    std::uintptr_t matricesHolder = 0;
-    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(client + kOffClientMatrices),
-                           reinterpret_cast<void*>(&matricesHolder), sizeof(matricesHolder)) || matricesHolder == 0) {
+    void* matricesHolder = nullptr;
+    if (!mc::SafeReadBytes(client, &matricesHolder, sizeof(matricesHolder)) || matricesHolder == 0) {
         g_WorldRenderActive.store(false);
         return;
     }
 
     // Read the matrices at Matrices offset.
-    std::uintptr_t matrices = 0;
-    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(matricesHolder + kOffMatrices),
-                           reinterpret_cast<void*>(&matrices), sizeof(matrices)) || matrices == 0) {
+    void* matrices = nullptr;
+    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(matricesHolder) + kOffMatrices),
+                           &matrices, sizeof(matrices)) || matrices == 0) {
         g_WorldRenderActive.store(false);
         return;
     }
 
     // Read the camera holder at ClientCamera offset.
-    std::uintptr_t cameraHolder = 0;
-    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(client + kOffClientCamera),
+    void* cameraHolder = nullptr;
+    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(client) + kOffClientCamera),
                            &cameraHolder, sizeof(cameraHolder)) || cameraHolder == 0) {
         g_WorldRenderActive.store(false);
         return;
     }
 
     // Read the source pointer at Camera offset.
-    std::uintptr_t source = 0;
-    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(cameraHolder + kOffCamera),
+    void* source = nullptr;
+    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(cameraHolder) + kOffCamera),
                            &source, sizeof(source)) || source == 0) {
         g_WorldRenderActive.store(false);
         return;
@@ -238,7 +240,7 @@ void UpdateCameraPosition() {
 
     // Read the origin (Vec3<float>) at Origin offset.
     float origin[3] = {};
-    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(source + kOffOrigin),
+    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(source) + kOffOrigin),
                            origin, sizeof(origin))) {
         g_WorldRenderActive.store(false);
         return;
