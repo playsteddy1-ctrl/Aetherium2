@@ -12,7 +12,7 @@
 //   * World-only pass guard (inventory paper dolls never culled)
 //   * DX12 VSync unlock via IDXGISwapChain::Present1 SyncInterval=0
 //   * Optional FPS limiter (Unlimited or 60-360 FPS)
-//
+////
 // All game memory reads are fault protected with SEH (__try / __except).
 // Signature resolution verified against Minecraft Bedrock 26.71 local binary.
 //
@@ -37,7 +37,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <mutex>
 #include <string>
 #include <thread>
 
@@ -193,49 +192,73 @@ bool Finite(float v) {
     return std::isfinite(v) && std::fabs(v) < kWorldLimit;
 }
 
+// ---------------------------------------------------------------------------
+// Camera update: read the client matrix chain to get the local player origin.
+// The chain is: ClientInstance -> 0x1D0 -> matricesHolder -> 0x1680 -> matrices ->
+//   0x1F0 -> cameraHolder -> 0x488 -> source -> 0x660 -> origin.
+// ---------------------------------------------------------------------------
+
 void UpdateCameraPosition() {
     const std::uintptr_t client = mc::GetClientInstance();
     if (client == 0) {
         g_WorldRenderActive.store(false);
         return;
     }
-    // Read ClientMatrices chain: ClientInstance + 0x1D0 -> matricesHolder
-    // then + 0x1680 -> matrices, + 0x1F0 -> cameraHolder, + 0x488 -> source, + 0x660 -> origin
-    std::uintptr_t matricesHolder = 0, matrices = 0, cameraHolder = 0, source = 0;
-    std::uint32_t matricesTemp = 0;
-    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(client + kOffClientMatrices), &matricesTemp, sizeof(matricesTemp)) || matricesTemp == 0) {
-        g_WorldRenderActive.store(false);
-        return;
-    }
-    matricesHolder = matricesTemp;
 
-    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(matricesHolder + kOffMatrices), &matricesTemp, sizeof(matricesTemp)) || matricesTemp == 0) {
+    // Read the matrices holder at ClientMatrices offset.
+    std::uintptr_t matricesHolder = 0;
+    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(client + kOffClientMatrices),
+                           &matricesHolder, sizeof(matricesHolder)) || matricesHolder == 0) {
         g_WorldRenderActive.store(false);
         return;
     }
-    matrices = matricesTemp;
 
-    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(client + kOffClientCamera), cameraHolder) || cameraHolder == 0) {
+    // Read the matrices at Matrices offset.
+    std::uintptr_t matrices = 0;
+    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(matricesHolder + kOffMatrices),
+                           &matrices, sizeof(matrices)) || matrices == 0) {
         g_WorldRenderActive.store(false);
         return;
     }
-    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(cameraHolder + kOffCamera), source) || source == 0) {
+
+    // Read the camera holder at ClientCamera offset.
+    std::uintptr_t cameraHolder = 0;
+    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(client + kOffClientCamera),
+                           &cameraHolder, sizeof(cameraHolder)) || cameraHolder == 0) {
         g_WorldRenderActive.store(false);
         return;
     }
-    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(source + kOffOrigin), origin, sizeof(origin))) {
+
+    // Read the source pointer at Camera offset.
+    std::uintptr_t source = 0;
+    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(cameraHolder + kOffCamera),
+                           &source, sizeof(source)) || source == 0) {
         g_WorldRenderActive.store(false);
         return;
     }
+
+    // Read the origin (Vec3<float>) at Origin offset.
+    float origin[3] = {};
+    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(source + kOffOrigin),
+                           origin, sizeof(origin))) {
+        g_WorldRenderActive.store(false);
+        return;
+    }
+
     if (!Finite(origin[0]) || !Finite(origin[1]) || !Finite(origin[2])) {
         g_WorldRenderActive.store(false);
         return;
     }
+
     g_CamX.store(origin[0], std::memory_order_relaxed);
     g_CamY.store(origin[1], std::memory_order_relaxed);
     g_CamZ.store(origin[2], std::memory_order_relaxed);
     g_WorldRenderActive.store(true);
 }
+
+// ---------------------------------------------------------------------------
+// Forward vector update from the local player's rotation.
+// ---------------------------------------------------------------------------
 
 void UpdateForwardVector() {
     void* player = mc::GetLocalPlayerActor();
@@ -429,25 +452,6 @@ void UpdateFpsBoostState() {
     }
 }
 
-bool ShouldCullActor(void* actor, bool& behind) {
-    if (!ShouldCullActor(actor, behind)) return false;
-    return true;
-}
-
-FpsBoostStats GetFpsBoostStats() {
-    FpsBoostStats s;
-    s.calls = g_Calls.load(std::memory_order_relaxed);
-    s.rendered = g_Rendered.load(std::memory_order_relaxed);
-    s.culled = g_Culled.load(std::memory_order_relaxed);
-    s.culledBehind = g_CulledBehind.load(std::memory_order_relaxed);
-    s.culledBlockEntities = g_CulledBlockEntities.load(std::memory_order_relaxed);
-    s.distanceCap = g_Distance.load(std::memory_order_relaxed);
-    s.blockEntityCap = kFpsBoostBlockEntityDefault;
-    s.enabled = g_Enabled.load(std::memory_order_relaxed);
-    s.cullPlayers = g_CullPlayers.load(std::memory_order_relaxed);
-    return s;
-}
-
 // ---------------------------------------------------------------------------
 // Render hooks: LevelRenderer::render + ActorRenderDispatcher::render
 //
@@ -514,8 +518,23 @@ bool ResolveRenderHooks() {
         return false;
     }
 
-    // TODO: Add block entity pattern validation when needed
+    // Fingerprint validation (optional but recommended).
+    // If the module base is available, validate the fingerprint at the found
+    // address to reduce the risk of pattern collisions across versions.
+    if (info.base != 0) {
+        std::uintptr_t renderLevelAddr = reinterpret_cast<std::uintptr_t>(renderLevel);
+        if (!mc::MatchesSite(renderLevelAddr, kRenderLevelFingerprint)) {
+            Log("FPS Booster: LevelRenderer::render fingerprint mismatch; hooks skipped");
+            return false;
+        }
+        std::uintptr_t actorRenderAddr = reinterpret_cast<std::uintptr_t>(actorRender);
+        if (!mc::MatchesSite(actorRenderAddr, kBlockEntityFingerprint)) {
+            Log("FPS Booster: ActorRenderDispatcher::render fingerprint mismatch; hooks skipped");
+            return false;
+        }
+    }
 
+    // Hook LevelRenderer::render.
     MH_STATUS st = MH_CreateHook(renderLevel, reinterpret_cast<void*>(&Hook_RenderLevel),
                                  reinterpret_cast<void**>(&g_OrigRenderLevel));
     if (st != MH_OK) {
@@ -523,8 +542,7 @@ bool ResolveRenderHooks() {
         return false;
     }
 
-    // We hook actor render separately; block entity rendering follows similar pattern
-    // MH_RemoveHook takes (hmod, pfnHook) - remove by pattern handle
+    // Hook ActorRenderDispatcher::render.
     MH_STATUS st2 = MH_CreateHook(actorRender, reinterpret_cast<void*>(&Hook_ActorRender),
                                   reinterpret_cast<void**>(&g_OrigActorRender));
     if (st2 != MH_OK) {
