@@ -84,6 +84,8 @@ ImFont* g_PreviewTitleFont = nullptr;
 ImFont* g_TinyFont = nullptr;
 ImFont* g_CoordFont = nullptr;
 ImFont* g_PingFont = nullptr;
+ImFont* g_HudValueFont = nullptr;
+ImFont* g_HudKeyFont = nullptr;
 
 // Embedded Aetherium logo texture; 0 until overlay.cpp uploads it.
 ImTextureID g_LogoTexture = 0;
@@ -125,6 +127,12 @@ float g_CpsScale = 1.0f;
 float g_FpsScale = 1.0f;
 float g_CoordsScale = 1.0f;
 float g_PingScale = 1.0f;
+// Per-widget background opacity (0 = fully transparent, 1 = solid).
+float g_KeystrokesBgOpacity = 0.55f;
+float g_CpsBgOpacity = 0.55f;
+float g_FpsBgOpacity = 0.55f;
+float g_CoordsBgOpacity = 0.55f;
+float g_PingBgOpacity = 0.55f;
 
 enum ArmourLayoutMode { ArmourLayoutVertBg = 0, ArmourLayoutVert = 1, ArmourLayoutHorizBg = 2, ArmourLayoutHoriz = 3 };
 enum ArmourPositionMode { ArmourPositionHotbar = 0, ArmourPositionHotbarSides = 1, ArmourPositionSides = 2, ArmourPositionCustom = 3 };
@@ -140,6 +148,7 @@ struct ArmourHudOptions {
     int warning = ArmourWarnIcon;
     bool animations = true;
     float scale = 1.0f;
+    float backgroundOpacity = 0.60f;
     int offsetX = 0;
     int offsetY = 0;
 };
@@ -183,12 +192,12 @@ constexpr float kCardSettingsBottomGap = 10.0f;
 constexpr float kCardSwitchHeight = 28.0f;
 constexpr float kCardBottomPad = 14.0f;
 constexpr float kInfoPanelH = 70.0f;
-constexpr float kScalePanelH = 104.0f;
+constexpr float kScalePanelH = 154.0f;
 constexpr float kGlassPanelH = 70.0f;
 constexpr float kMotionBlurPanelH = 156.0f;
 constexpr float kBlockOutlinesPanelH = 534.0f;
 constexpr float kFullbrightPanelH = 224.0f;
-constexpr float kArmourPanelH = 583.0f;
+constexpr float kArmourPanelH = 613.0f;
 
 bool IsSettingsOpen(const char* key) {
     return key != nullptr && g_OpenSettingsCard[0] != '\0' && std::strcmp(g_OpenSettingsCard, key) == 0;
@@ -230,15 +239,17 @@ ImFont* PreviewTitleFont() { return g_PreviewTitleFont != nullptr ? g_PreviewTit
 ImFont* TinyFont() { return g_TinyFont != nullptr ? g_TinyFont : SmallFont(); }
 ImFont* CoordFont() { return g_CoordFont != nullptr ? g_CoordFont : ValueMidFont(); }
 ImFont* PingFont() { return g_PingFont != nullptr ? g_PingFont : ValueFont(); }
+ImFont* HudValueFont() { return g_HudValueFont != nullptr ? g_HudValueFont : CoordFont(); }
+ImFont* HudKeyFont() { return g_HudKeyFont != nullptr ? g_HudKeyFont : LabelFont(); }
 
 // Rasterizes a font at an exact (rounded) pixel height for its display scale so
 // every glyph is sampled 1:1 instead of rescaled from a differently sized atlas.
-ImFont* LoadEmbeddedFont(const unsigned char* data, int dataSize, float basePixelSize) {
+ImFont* LoadEmbeddedFont(const unsigned char* data, int dataSize, float basePixelSize, float density = 1.0f) {
     ImFontConfig config;
     config.OversampleH = 2;
     config.OversampleV = 1;
     config.PixelSnapH = true;
-    config.RasterizerDensity = 1.0f;
+    config.RasterizerDensity = std::max(1.0f, density);
     config.FontDataOwnedByAtlas = false; // static embedded font data
     const float pixelSize = std::max(8.0f, std::round(Px(basePixelSize)));
     return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(data), dataSize, pixelSize,
@@ -456,27 +467,25 @@ DragContext BeginHudWidgetDrag(const char* windowId, const char* buttonId, ImVec
 // ---------------------------------------------------------------------------
 
 void DrawKeyBox(ImDrawList* dl, ImFont* font, const ImVec2& minPos, const ImVec2& maxPos, const char* label,
-                bool pressed, float scale = 1.0f) {
+                bool pressed, float scale = 1.0f, float bgOpacity = 0.55f) {
     const float rounding = 0.0f;
     const ImVec4 accent = Accent();
-    const ImU32 fill = pressed ? Col(accent, 0.88f) : Col(ImVec4(0.055f, 0.065f, 0.082f, 0.72f));
-    const ImU32 border = pressed ? Col(AccentHover(), 0.90f) : Col(kBorder, 0.85f);
-
-    if (pressed) {
-        dl->AddRectFilled(Add(minPos, Px2(-3.0f, -3.0f)), Add(maxPos, Px2(3.0f, 3.0f)), Col(accent, 0.13f), rounding);
+    const float alpha = std::clamp(bgOpacity, 0.0f, 1.0f);
+    if (alpha > 0.001f) {
+        const ImU32 fill = pressed ? Col(accent, alpha) : Col(ImVec4(0.045f, 0.052f, 0.064f, alpha));
+        const ImU32 border = pressed ? Col(AccentHover(), std::min(1.0f, alpha + 0.20f))
+                                     : Col(kBorder, alpha * 0.72f);
+        dl->AddRectFilled(minPos, maxPos, fill, rounding);
+        dl->AddRect(minPos, maxPos, border, rounding, 0, Px(1.0f));
     }
-    dl->AddRectFilled(minPos, maxPos, fill, rounding);
-    dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)),
-                      ImVec2(maxPos.x - Px(1.0f), minPos.y + (maxPos.y - minPos.y) * 0.45f),
-                      IM_COL32(255, 255, 255, pressed ? 18 : 7), rounding, ImDrawFlags_RoundCornersTop);
-    dl->AddRect(minPos, maxPos, border, rounding, 0, Px(1.0f));
 
     const float fontSize = font->FontSize * scale;
     const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label);
     const ImVec2 textPos(minPos.x + (maxPos.x - minPos.x - textSize.x) * 0.5f,
                          minPos.y + (maxPos.y - minPos.y - textSize.y) * 0.5f - Px(0.5f));
-    dl->AddText(font, fontSize, textPos, pressed ? Col(OnAccent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.84f)),
-                label);
+    const ImU32 textCol = pressed ? (alpha > 0.45f ? Col(OnAccent()) : Col(AccentHover()))
+                                  : Col(ImVec4(0.96f, 0.97f, 0.99f, 0.92f));
+    dl->AddText(font, fontSize, textPos, textCol, label);
 }
 
 void DrawMiniKey(ImDrawList* dl, ImFont* font, const ImVec2& minPos, float size, const char* label, bool pressed) {
@@ -514,7 +523,8 @@ void DrawKeystrokes(bool menuOpen) {
     const float y0 = ctx.pos.y;
 
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    ImFont* font = BodyFont();
+    ImFont* font = HudKeyFont();
+    const float bgOpacity = g_KeystrokesBgOpacity;
 
     const bool wDown = input::RawKeyDown('W');
     const bool aDown = input::RawKeyDown('A');
@@ -525,38 +535,43 @@ void DrawKeystrokes(bool menuOpen) {
 
     // Row 1: W centered above S.
     const float wX = x0 + keySize + gap;
-    DrawKeyBox(dl, font, ImVec2(wX, y0), ImVec2(wX + keySize, y0 + keySize), "W", wDown, widgetScale);
+    DrawKeyBox(dl, font, ImVec2(wX, y0), ImVec2(wX + keySize, y0 + keySize), "W", wDown, widgetScale, bgOpacity);
 
     // Row 2: A S D.
     const float row1Y = y0 + keySize + gap;
-    DrawKeyBox(dl, font, ImVec2(x0, row1Y), ImVec2(x0 + keySize, row1Y + keySize), "A", aDown, widgetScale);
+    DrawKeyBox(dl, font, ImVec2(x0, row1Y), ImVec2(x0 + keySize, row1Y + keySize), "A", aDown, widgetScale,
+               bgOpacity);
     DrawKeyBox(dl, font, ImVec2(x0 + keySize + gap, row1Y), ImVec2(x0 + keySize * 2.0f + gap, row1Y + keySize), "S",
-               sDown, widgetScale);
+               sDown, widgetScale, bgOpacity);
     DrawKeyBox(dl, font, ImVec2(x0 + (keySize + gap) * 2.0f, row1Y),
-               ImVec2(x0 + (keySize + gap) * 2.0f + keySize, row1Y + keySize), "D", dDown, widgetScale);
+               ImVec2(x0 + (keySize + gap) * 2.0f + keySize, row1Y + keySize), "D", dDown, widgetScale, bgOpacity);
 
     // Row 3: Shift + Space.
     const float row2Y = row1Y + keySize + gap;
-    const float shiftW = Px(58.0f) * widgetScale;
-    DrawKeyBox(dl, font, ImVec2(x0, row2Y), ImVec2(x0 + shiftW, row2Y + keySize), "Shift", shiftDown, widgetScale);
+    const float shiftW = Px(60.0f) * widgetScale;
+    DrawKeyBox(dl, font, ImVec2(x0, row2Y), ImVec2(x0 + shiftW, row2Y + keySize), "Shift", shiftDown, widgetScale,
+               bgOpacity);
     DrawKeyBox(dl, font, ImVec2(x0 + shiftW + gap, row2Y), ImVec2(x0 + totalW, row2Y + keySize), "Space", spaceDown,
-               widgetScale);
+               widgetScale, bgOpacity);
 }
 
 // ---------------------------------------------------------------------------
 // CPS and FPS HUD widgets
 // ---------------------------------------------------------------------------
 
-void DrawGlassWidgetPanel(ImDrawList* dl, const ImVec2& minPos, const ImVec2& maxPos, float scale = 1.0f) {
-    const float rounding = 0.0f;
-    const float shadow = Px(4.0f) * scale;
-    dl->AddRectFilled(Add(minPos, ImVec2(0.0f, shadow)), Add(maxPos, ImVec2(0.0f, shadow + Px(1.0f) * scale)),
-                      IM_COL32(0, 0, 0, 46), rounding);
-    dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.045f, 0.055f, 0.070f, 0.78f)), rounding);
-    dl->AddRectFilled(Add(minPos, Px2(1.0f, 1.0f)),
-                      ImVec2(maxPos.x - Px(1.0f), minPos.y + Px(26.0f) * scale),
-                      IM_COL32(255, 255, 255, 6), rounding);
-    dl->AddRect(minPos, maxPos, Col(kBorder, 0.82f), rounding, 0, Px(1.0f));
+// Clean flat HUD panel: no sheen, border or drop-shadow texture behind the
+// values, with a per-widget background opacity (0 hides the panel entirely).
+void DrawHudWidgetPanel(ImDrawList* dl, const ImVec2& minPos, const ImVec2& maxPos, float opacity) {
+    const float alpha = std::clamp(opacity, 0.0f, 1.0f);
+    if (alpha <= 0.001f || maxPos.x <= minPos.x || maxPos.y <= minPos.y) {
+        return;
+    }
+    dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.045f, 0.050f, 0.058f, alpha)), 0.0f);
+}
+
+ImVec2 HudSingleLinePanelSize(ImFont* font, float fontSize, const char* templateText, float padX, float padY) {
+    const ImVec2 ts = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, templateText);
+    return ImVec2(std::ceil(ts.x + padX * 2.0f), std::ceil(ts.y + padY * 2.0f));
 }
 
 void DrawHudInlineValue(ImDrawList* dl, ImFont* font, float fontSize, const ImVec2& pos, const char* label,
@@ -573,22 +588,24 @@ void DrawFpsWidget(bool menuOpen) {
     }
 
     const float widgetScale = std::clamp(g_FpsScale, 0.5f, 2.0f);
-    const ImVec2 size = Px2(168.0f * widgetScale, 46.0f * widgetScale);
+    ImFont* valueFont = HudValueFont();
+    const float fontSize = valueFont->FontSize * widgetScale;
+    const float padX = Px(12.0f) * widgetScale;
+    const float padY = Px(9.0f) * widgetScale;
+    const ImVec2 size = HudSingleLinePanelSize(valueFont, fontSize, "FPS: 9999", padX, padY);
     DragContext ctx = BeginHudWidgetDrag("##FpsDrag", "##fps_drag", g_FpsPosNorm, size, menuOpen, ImVec2(0.0f, 0.0f),
                                          nullptr, &g_FpsScale, 0.5f, 2.0f, true);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    ImFont* body = BodyFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
 
-    DrawGlassWidgetPanel(dl, minPos, maxPos, widgetScale);
-    const float fontSize = body->FontSize * widgetScale;
+    DrawHudWidgetPanel(dl, minPos, maxPos, g_FpsBgOpacity);
     char value[16] = {};
     std::snprintf(value, sizeof(value), "%d", g_DisplayFps);
-    const ImVec2 fullSize = body->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, "FPS: 00000");
-    const ImVec2 textPos(minPos.x + Px(14.0f) * widgetScale, minPos.y + (size.y - fullSize.y) * 0.5f);
-    DrawHudInlineValue(dl, body, fontSize, textPos, "FPS: ", value,
-                       Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), Col(kSilver));
+    const ImVec2 fullSize = valueFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, "FPS: 9999");
+    const ImVec2 textPos(minPos.x + padX, minPos.y + (size.y - fullSize.y) * 0.5f);
+    DrawHudInlineValue(dl, valueFont, fontSize, textPos, "FPS: ", value,
+                       Col(ImVec4(0.95f, 0.96f, 0.98f, 0.74f)), Col(kSilver));
 }
 
 void DrawCpsWidget(bool menuOpen) {
@@ -598,36 +615,42 @@ void DrawCpsWidget(bool menuOpen) {
     }
 
     const float widgetScale = std::clamp(g_CpsScale, 0.5f, 2.0f);
-    const ImVec2 size = Px2(188.0f * widgetScale, 68.0f * widgetScale);
+    ImFont* valueFont = HudValueFont();
+    const float fontSize = valueFont->FontSize * widgetScale;
+    const float padX = Px(12.0f) * widgetScale;
+    const float padY = Px(9.0f) * widgetScale;
+    const float lineGap = Px(3.0f) * widgetScale;
+    const float lineHeight = valueFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, "CPS: 999").y;
+    const float topW = valueFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, "CPS: 999").x;
+    const float bottomW = valueFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, "LMB 99  RMB 99").x;
+    const ImVec2 size(std::ceil(std::max(topW, bottomW) + padX * 2.0f),
+                      std::ceil(lineHeight * 2.0f + lineGap + padY * 2.0f));
     DragContext ctx = BeginHudWidgetDrag("##CpsDrag", "##cps_drag", g_CpsPosNorm, size, menuOpen, ImVec2(0.0f, 0.0f),
                                          nullptr, &g_CpsScale, 0.5f, 2.0f, true);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    ImFont* body = BodyFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
 
-    DrawGlassWidgetPanel(dl, minPos, maxPos, widgetScale);
-    const float fontSize = body->FontSize * widgetScale;
-    const float lineGap = Px(6.0f) * widgetScale;
-    const float textX = minPos.x + Px(14.0f) * widgetScale;
-    const float textY = minPos.y + (size.y - (fontSize * 2.0f + lineGap)) * 0.5f;
+    DrawHudWidgetPanel(dl, minPos, maxPos, g_CpsBgOpacity);
+    const float textX = minPos.x + padX;
+    const float textY = minPos.y + padY;
     const ImVec4 valueTint = g_CpsTotal > 0 ? Accent() : kSilver;
 
     char total[16] = {};
     std::snprintf(total, sizeof(total), "%d", g_CpsTotal);
-    DrawHudInlineValue(dl, body, fontSize, ImVec2(textX, textY), "CPS: ", total,
-                       Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), Col(valueTint));
+    DrawHudInlineValue(dl, valueFont, fontSize, ImVec2(textX, textY), "CPS: ", total,
+                       Col(ImVec4(0.95f, 0.96f, 0.98f, 0.74f)), Col(valueTint));
 
     char leftText[24] = {};
     char rightText[24] = {};
     std::snprintf(leftText, sizeof(leftText), "LMB %d", g_CpsLeft);
     std::snprintf(rightText, sizeof(rightText), "RMB %d", g_CpsRight);
-    const float secondLineY = textY + fontSize + lineGap;
-    dl->AddText(body, fontSize, ImVec2(textX, secondLineY),
-                g_CpsLeft > 0 ? Col(Accent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), leftText);
-    const ImVec2 leftSize = body->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, leftText);
-    dl->AddText(body, fontSize, ImVec2(textX + leftSize.x + Px(10.0f) * widgetScale, secondLineY),
-                g_CpsRight > 0 ? Col(Accent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), rightText);
+    const float secondLineY = textY + lineHeight + lineGap;
+    dl->AddText(valueFont, fontSize, ImVec2(textX, secondLineY),
+                g_CpsLeft > 0 ? Col(Accent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.74f)), leftText);
+    const ImVec2 leftSize = valueFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, leftText);
+    dl->AddText(valueFont, fontSize, ImVec2(textX + leftSize.x + Px(12.0f) * widgetScale, secondLineY),
+                g_CpsRight > 0 ? Col(Accent()) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.74f)), rightText);
 }
 
 // ---------------------------------------------------------------------------
@@ -972,10 +995,10 @@ void DrawArmourWidget(bool menuOpen) {
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     const ImVec2 maxPos = Add(minPos, widgetSize);
     if (!sideMode && background) {
-        dl->AddRectFilled(Add(minPos, ImVec2(0.0f, Px(2.0f) * scale)), Add(maxPos, ImVec2(0.0f, Px(2.0f) * scale)),
-                          IM_COL32(0, 0, 0, 44), Px(9.0f) * scale);
-        dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.04f, 0.05f, 0.07f, 0.72f)), Px(14.0f) * scale);
-        dl->AddRect(minPos, maxPos, Col(kBorder, 0.82f), Px(14.0f) * scale, 0, Px(1.0f) * scale);
+        const float bgAlpha = std::clamp(opts.backgroundOpacity, 0.0f, 1.0f);
+        if (bgAlpha > 0.001f) {
+            dl->AddRectFilled(minPos, maxPos, Col(ImVec4(0.04f, 0.05f, 0.065f, bgAlpha)), Px(14.0f) * scale);
+        }
     }
 
     const float hotbarCenterX = io.DisplaySize.x * 0.5f;
@@ -1194,24 +1217,27 @@ void DrawCoordinatesWidget(bool menuOpen) {
     }
     const mc::CoordinatesSample sample = mc::GetCoordinatesSample();
     const float widgetScale = std::clamp(g_CoordsScale, 0.5f, 2.0f);
-    const ImVec2 size = Px2(372.0f * widgetScale, 54.0f * widgetScale);
+    ImFont* valueFont = HudValueFont();
+    const float fontSize = valueFont->FontSize * widgetScale;
+    const float padX = Px(12.0f) * widgetScale;
+    const float padY = Px(9.0f) * widgetScale;
+    const ImVec2 size =
+        HudSingleLinePanelSize(valueFont, fontSize, "X -9999.0  Y 999.0  Z -9999.0", padX, padY);
     DragContext ctx = BeginHudWidgetDrag("##CoordsDrag", "##coords_drag", g_CoordsPosNorm, size, menuOpen,
                                          ImVec2(0.0f, 0.0f), nullptr, &g_CoordsScale, 0.5f, 2.0f, true);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    ImFont* valueFont = CoordFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
-    DrawGlassWidgetPanel(dl, minPos, maxPos, widgetScale);
+    DrawHudWidgetPanel(dl, minPos, maxPos, g_CoordsBgOpacity);
     char text[96] = {};
     if (sample.valid) {
         std::snprintf(text, sizeof(text), "X %.1f  Y %.1f  Z %.1f", sample.x, sample.y, sample.z);
     } else {
         std::snprintf(text, sizeof(text), "X --  Y --  Z --");
     }
-    const float fontSize = valueFont->FontSize * widgetScale;
     const ImVec2 textSize = valueFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
     dl->AddText(valueFont, fontSize,
-                ImVec2(minPos.x + Px(16.0f) * widgetScale, minPos.y + (size.y - textSize.y) * 0.5f),
+                ImVec2(minPos.x + padX, minPos.y + (size.y - textSize.y) * 0.5f),
                 sample.valid ? Col(kSilver) : Col(ImVec4(0.95f, 0.96f, 0.98f, 0.40f)), text);
 }
 
@@ -1222,14 +1248,17 @@ void DrawPingWidget(bool menuOpen) {
     }
     const mc::CoordinatesSample sample = mc::GetCoordinatesSample();
     const float widgetScale = std::clamp(g_PingScale, 0.5f, 2.0f);
-    const ImVec2 size = Px2(204.0f * widgetScale, 46.0f * widgetScale);
+    ImFont* valueFont = HudValueFont();
+    const float fontSize = valueFont->FontSize * widgetScale;
+    const float padX = Px(12.0f) * widgetScale;
+    const float padY = Px(9.0f) * widgetScale;
+    const ImVec2 size = HudSingleLinePanelSize(valueFont, fontSize, "Ping: 9999 ms", padX, padY);
     DragContext ctx = BeginHudWidgetDrag("##PingDrag", "##ping_drag", g_PingPosNorm, size, menuOpen,
                                          ImVec2(0.0f, 0.0f), nullptr, &g_PingScale, 0.5f, 2.0f, true);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    ImFont* body = BodyFont();
     const ImVec2 minPos = ctx.pos;
     const ImVec2 maxPos = Add(minPos, size);
-    DrawGlassWidgetPanel(dl, minPos, maxPos, widgetScale);
+    DrawHudWidgetPanel(dl, minPos, maxPos, g_PingBgOpacity);
     char value[32] = {};
     if (sample.pingMs >= 0) {
         std::snprintf(value, sizeof(value), "%d ms", sample.pingMs);
@@ -1241,11 +1270,10 @@ void DrawPingWidget(bool menuOpen) {
                                                                      : (sample.pingMs < 160
                                                                             ? Col(ImVec4(0.98f, 0.86f, 0.42f, 1.0f))
                                                                             : Col(kDanger)));
-    const float fontSize = body->FontSize * widgetScale;
-    const ImVec2 fullSize = body->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, "Ping: 0000 ms");
-    const ImVec2 textPos(minPos.x + Px(14.0f) * widgetScale, minPos.y + (size.y - fullSize.y) * 0.5f);
-    DrawHudInlineValue(dl, body, fontSize, textPos, "Ping: ", value,
-                       Col(ImVec4(0.95f, 0.96f, 0.98f, 0.62f)), valueColor);
+    const ImVec2 fullSize = valueFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, "Ping: 9999 ms");
+    const ImVec2 textPos(minPos.x + padX, minPos.y + (size.y - fullSize.y) * 0.5f);
+    DrawHudInlineValue(dl, valueFont, fontSize, textPos, "Ping: ", value,
+                       Col(ImVec4(0.95f, 0.96f, 0.98f, 0.74f)), valueColor);
 }
 
 // Small translucent pill shown for the first 8 seconds after injection.
@@ -1662,7 +1690,8 @@ void DrawInfoSettingsContent(const CardGeometry& geo, const char* body) {
     dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted), body, nullptr, wrapWidth);
 }
 
-void DrawHudScaleSettings(const CardGeometry& geo, const char* body, float* scale, const char* sliderId) {
+void DrawHudScaleSettings(const CardGeometry& geo, const char* body, float* scale, float* bgOpacity,
+                          const char* sliderId, const char* opacityId) {
     if (!geo.settingsOpen || scale == nullptr) {
         return;
     }
@@ -1682,6 +1711,14 @@ void DrawHudScaleSettings(const CardGeometry& geo, const char* body, float* scal
     DrawSettingLabel(dl, ImVec2(x, y), width, "Scale", value);
     y += Px(17.0f);
     PillSliderFloat(sliderId, ImVec2(x, y), width, scale, 0.5f, 2.0f);
+    y += Px(24.0f) + Px(8.0f);
+    if (bgOpacity != nullptr && opacityId != nullptr) {
+        const float alpha = std::clamp(*bgOpacity, 0.0f, 1.0f);
+        std::snprintf(value, sizeof(value), "%d%%", static_cast<int>(std::lround(alpha * 100.0f)));
+        DrawSettingLabel(dl, ImVec2(x, y), width, "Background opacity", value);
+        y += Px(17.0f);
+        PillSliderFloat(opacityId, ImVec2(x, y), width, bgOpacity, 0.0f, 1.0f);
+    }
 }
 
 void DrawCardToggleRow(const ImVec2& cardMin, const ImVec2& cardSize, const char* id, bool* value, float* animation,
@@ -2360,6 +2397,12 @@ void DrawArmourHudSettings(const CardGeometry& geo, ArmourHudOptions& o) {
         }
         y += 24.0f + 6.0f;
 
+        std::snprintf(val, sizeof(val), "%d%%",
+                      static_cast<int>(std::lround(std::clamp(o.backgroundOpacity, 0.0f, 1.0f) * 100.0f)));
+        label("Background opacity", val);
+        PillSliderFloat("##armor_bg_opacity", ImVec2(sx, py(y)), width, &o.backgroundOpacity, 0.0f, 1.0f);
+        y += 24.0f + 6.0f;
+
         std::snprintf(val, sizeof(val), "%d px", o.offsetX);
         label("Position X", val);
         PillSliderInt("##armor_offset_x", ImVec2(sx, py(y)), width, &o.offsetX, -400, 400, 1);
@@ -2501,7 +2544,8 @@ void DrawHudTab() {
     CardGeometry keysGeo = DrawModuleCardShell(dl, keysMin, keysSize, keysKey, "Keystrokes", "WASD / Shift / Space",
                                                kScalePanelH);
     if (keysGeo.settingsOpen) {
-        DrawHudScaleSettings(keysGeo, "Resize the keystrokes HUD widget.", &g_KeystrokesScale, "##keystrokes_scale");
+        DrawHudScaleSettings(keysGeo, "Scale and background opacity for the keystrokes HUD widget.",
+                             &g_KeystrokesScale, &g_KeystrokesBgOpacity, "##keystrokes_scale", "##keystrokes_bg");
     }
     DrawKeystrokesPreview(dl, keysGeo.previewMin, keysGeo.previewMax);
     {
@@ -2517,7 +2561,8 @@ void DrawHudTab() {
     CardGeometry cpsGeo =
         DrawModuleCardShell(dl, cpsMin, cpsSize, cpsKey, "CPS", "Clicks per second", kScalePanelH);
     if (cpsGeo.settingsOpen) {
-        DrawHudScaleSettings(cpsGeo, "Resize the CPS HUD widget.", &g_CpsScale, "##cps_scale");
+        DrawHudScaleSettings(cpsGeo, "Scale and background opacity for the CPS HUD widget.", &g_CpsScale,
+                             &g_CpsBgOpacity, "##cps_scale", "##cps_bg");
     }
     {
         char cpsText[48] = {};
@@ -2538,7 +2583,8 @@ void DrawHudTab() {
     CardGeometry fpsGeo =
         DrawModuleCardShell(dl, fpsMin, fpsSize, fpsKey, "FPS", "Frames per second", kScalePanelH);
     if (fpsGeo.settingsOpen) {
-        DrawHudScaleSettings(fpsGeo, "Resize the FPS HUD widget.", &g_FpsScale, "##fps_scale");
+        DrawHudScaleSettings(fpsGeo, "Scale and background opacity for the FPS HUD widget.", &g_FpsScale,
+                             &g_FpsBgOpacity, "##fps_scale", "##fps_bg");
     }
     {
         char fpsText[32] = {};
@@ -2573,7 +2619,8 @@ void DrawHudTab() {
     CardGeometry coordsGeo = DrawModuleCardShell(dl, coordsMin, coordsSize, coordsKey, "Coordinates",
                                                  "Live XYZ position widget", kScalePanelH);
     if (coordsGeo.settingsOpen) {
-        DrawHudScaleSettings(coordsGeo, "Resize the coordinates HUD widget.", &g_CoordsScale, "##coords_scale");
+        DrawHudScaleSettings(coordsGeo, "Scale and background opacity for the coordinates HUD widget.",
+                             &g_CoordsScale, &g_CoordsBgOpacity, "##coords_scale", "##coords_bg");
     }
     {
         mc::CoordinatesSample sample = mc::GetCoordinatesSample();
@@ -2599,7 +2646,8 @@ void DrawHudTab() {
     CardGeometry pingGeo = DrawModuleCardShell(dl, pingMin, pingSize, pingKey, "Ping",
                                                "Live server latency widget", kScalePanelH);
     if (pingGeo.settingsOpen) {
-        DrawHudScaleSettings(pingGeo, "Resize the ping HUD widget.", &g_PingScale, "##ping_scale");
+        DrawHudScaleSettings(pingGeo, "Scale and background opacity for the ping HUD widget.", &g_PingScale,
+                             &g_PingBgOpacity, "##ping_scale", "##ping_bg");
     }
     {
         mc::CoordinatesSample sample = mc::GetCoordinatesSample();
@@ -3123,8 +3171,8 @@ void LoadFonts() {
     // Every size used by the UI is rasterized natively at the current UI scale
     // from the embedded DM Sans weights. Drawing text with its own FontSize
     // avoids resampling a large atlas down to small labels.
-    auto load = [&](const unsigned char* data, int size, float logicalPx) -> ImFont* {
-        ImFont* loaded = LoadEmbeddedFont(data, size, logicalPx);
+    auto load = [&](const unsigned char* data, int size, float logicalPx, float density = 1.0f) -> ImFont* {
+        ImFont* loaded = LoadEmbeddedFont(data, size, logicalPx, density);
         if (loaded == nullptr) {
             loaded = AddScaledDefaultFont(atlas);
         }
@@ -3139,6 +3187,10 @@ void LoadFonts() {
     ImFont* title = load(font_data::kDmSansSemiBold, font_data::kDmSansSemiBoldSize, 23.0f);
     ImFont* valueMid = load(font_data::kDmSansSemiBold, font_data::kDmSansSemiBoldSize, 28.0f);
     ImFont* value = load(font_data::kDmSansSemiBold, font_data::kDmSansSemiBoldSize, 40.0f);
+    // HUD fonts rasterize at 2x density so widget scale changes and on-screen
+    // placement stay smooth instead of exposing the glyph atlas grid.
+    ImFont* hudValue = load(font_data::kDmSansSemiBold, font_data::kDmSansSemiBoldSize, 28.0f, 2.0f);
+    ImFont* hudKey = load(font_data::kDmSansSemiBold, font_data::kDmSansSemiBoldSize, 21.0f, 2.0f);
 
     g_BodyFont = body;
     g_TitleFont = title;
@@ -3148,8 +3200,10 @@ void LoadFonts() {
     g_LabelFont = label;
     g_PreviewTitleFont = previewTitle;
     g_TinyFont = tiny;
-    g_CoordFont = valueMid;
+    g_CoordFont = hudValue;
     g_PingFont = value;
+    g_HudValueFont = hudValue;
+    g_HudKeyFont = hudKey;
 }
 
 void ReloadFonts() {

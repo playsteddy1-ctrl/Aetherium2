@@ -47,11 +47,14 @@ Aetherium Client is a pure DirectX 12 + Dear ImGui x64 Windows overlay for Minec
 
 ## HUD Modules
 
-- **Keystrokes**: WASD / Shift / Space keys with accent press state; sharp square corners
-- **CPS**: inline `CPS: <total>` headline with left/right counts in the same font size; sharp square panel
-- **FPS**: inline `FPS: <value>` line in a single font size; sharp square panel
-- **Coordinates**: separate draggable XYZ widget (no heading, single value line); sharp square panel
-- **Ping**: separate draggable server latency widget reading the game's network-statistics object (`player+0x118` vtable slot 2) with SEH guards, inline `Ping: <value> ms` and semantic amber/red thresholds; sharp square panel
+- **Uniform, crisp HUD typography**: FPS, CPS, Coordinates and Ping all use the same normal-sized DM Sans SemiBold value font (28 logical px) rather than tiny per-widget text; dedicated HUD value and keystrokes fonts are rasterized at 2x density so widget scaling stays smooth instead of pixelating
+- **Compact, clean panels**: widget widths are measured from their largest text template with tight padding instead of oversized fixed boxes; HUD backgrounds are plain flat translucent fills with no sheen band, border texture or drop shadow behind the values
+- **Per-widget background opacity**: the gear settings on the Keystrokes, CPS, FPS, Coordinates, Ping and Armour HUD cards include a `Background opacity` slider (`0%` fully transparent up to `100%` solid), alongside Scale
+- **Keystrokes**: WASD / Shift / Space keys with larger 21 logical px labels and accent press state; sharp square corners
+- **CPS**: inline `CPS: <total>` headline with left/right counts in the same normal font size
+- **FPS**: inline `FPS: <value>` line in the same normal font size
+- **Coordinates**: separate draggable XYZ widget (no heading, single value line) in the normal HUD font
+- **Ping**: separate draggable server latency widget reading the game's network-statistics object (`player+0x118` vtable slot 2) with SEH guards, inline `Ping: <value> ms` in the normal HUD font and semantic amber/red thresholds
 - **Better Hunger**: AppleSkin saturation overlay on the vanilla hunger bar; automatically inactive in Creative mode
 - **Toggle Sprint**: auto sprint while moving forward
 - **Java Zoom**: hold C to zoom smoothly, mouse wheel 1.5x–12x
@@ -123,7 +126,7 @@ Aetherium Client is a pure DirectX 12 + Dear ImGui x64 Windows overlay for Minec
 - Block Outlines (`src/sdk/block_outlines.cpp`, `src/sdk/block_outlines_stub.asm`): 26.71 version-gated (`versionParts[1] == 26 && versionParts[2] == 71`), fingerprint-validated MinHook detours installed from `src/hooks.cpp` after `MH_Initialize()` and before `MH_EnableHook(MH_ALL_HOOKS)`; two plain entry detours (classic 5-arg / non-classic 7-arg) publish the targeted BlockPos plus the combined camera view-projection through a seqlock'd `SelectionSnapshot` with a 150 ms freshness window, and two MASM-stub mid-detours tint the tessellator color holder (`RAX`/`RCX`) at the post-store sites. The overlay's box-fill pass (`src/overlay.cpp` `EnsureBlockFillPipeline` / `RenderBlockOutlinesFill`) uses 28 root constants (clip x/y/w rows + origin + AABB + RGBA), runtime-compiled HLSL, alpha blend and no depth test, and is released/recreated with the back-buffer format like the sprite pipeline
 - Shared flat JSON config helper (`src/config.h` / `src/config.cpp`) used by Motion Blur, Block Outlines and Fullbright: reads/writes `%LOCALAPPDATA%\Aetherium\config.json` while preserving unrelated keys on save
 - Fullbright (`src/sdk/fullbright.cpp`): 26.71 version-gated (`versionParts[1] == 26 && versionParts[2] == 71`), fingerprint-validated MinHook detour on `Options::GetGamma` (RVA `0x2A8D8A0`) with an SEH-guarded call into the trampoline. The render overlay calls `UpdateFullbrightHotkey()` each frame for the optional gameplay-gated toggle key, and the QoL tab card exposes the master toggle, 25-100% brightness slider and click-to-bind hotkey capture through the SDK API
-- HUD widget styling: FPS, CPS, Ping, Coordinates and Keystrokes render on sharp square-cornered panels/keys; Better Hunger and Armour HUD keep their existing rounded styling
+- HUD widget styling: FPS, CPS, Ping, Coordinates and Keystrokes render on sharp square-cornered, borderless flat panels/keys sized dynamically from font metrics, with uniform 28px value text and 21px keystrokes labels rasterized at 2x density; every HUD card exposes its own background opacity slider; Better Hunger and Armour HUD keep their existing rounded styling
 
 ## Version
 
