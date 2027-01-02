@@ -12,7 +12,7 @@
 #include "sdk/block_outlines.h"
 #include "sdk/crosshair.h"
 #include "sdk/fullbright.h"
-#include "sdk/fps_boost.h"
+#include "sdk/fps_booster.h"
 #include "ui.h"
 
 #include "imgui.h"
