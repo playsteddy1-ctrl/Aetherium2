@@ -28,7 +28,7 @@
 #include <vector>
 
 namespace aetherium::ui {
-using namespace aetherium::sdk::java_chat;
+using namespace aetherium::java_chat;
 
 namespace {
 
