@@ -2924,6 +2924,8 @@ void DrawHudTab() {
         }
 
         ImGui::EndChild();
+    }
+}
 
 void DrawPvPTab() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -3636,5 +3638,7 @@ bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs)
     }
     return DrawClickGui();
 }
+
+} // namespace aetherium::ui
 
 // ---------------------------------------------------------------------------

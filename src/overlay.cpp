@@ -1698,7 +1698,6 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
     input::UpdateToggle();
     sdk::UpdateFullbrightHotkey();
     sdk::UpdateCrosshairState();
-    sdk::UpdateComboCounterState();
     sdk::UpdateFpsBoostState();
     input::EnforceOpenState();
 
