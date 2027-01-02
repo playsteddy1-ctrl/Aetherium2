@@ -3,7 +3,6 @@
 // Ported from concepts: Rizkygamers/leviboost (MIT License)
 // https://github.com/Rizkygamers/leviboost
 //
-
 // Only the standalone culling logic is included:
 //   * Entity distance culling (16-192 blocks, default 64)
 //   * Behind-camera dot-product culling
@@ -40,9 +39,6 @@
 #include <mutex>
 #include <string>
 #include <thread>
-
-using RenderLevelFn = void (__fastcall*)(void*, void*, void*);
-using ActorRenderFn = void (__fastcall*)(void*, void*, void*, void*, void*, void*, int);
 
 namespace aetherium::sdk {
 namespace {
@@ -198,9 +194,6 @@ bool Finite(float v) {
 
 // ---------------------------------------------------------------------------
 // Camera update: read the client matrix chain to get the local player origin.
-// The chain is: ClientInstance -> 0x1D0 -> matricesHolder -> 0x1680 -> matrices ->
-//   0x1F0 -> cameraHolder -> 0x488 -> source -> 0x660 -> origin.
-// Uses SafeReadBytes exclusively; no unsafe integer truncation.
 // ---------------------------------------------------------------------------
 
 void UpdateCameraPosition() {
@@ -458,13 +451,10 @@ void UpdateFpsBoostState() {
 
 // ---------------------------------------------------------------------------
 // Render hooks: LevelRenderer::render + ActorRenderDispatcher::render
-// ---------------------------------------------------------------------------
+//
 
 bool g_HooksInstalled{false};
 bool g_HooksAttempted{false};
-using RenderLevelFn = void (__fastcall*)(void*, void*, void*);
-using ActorRenderFn = void (__fastcall*)(void*, void*, void*, void*, void*, void*, int);
-
 void* g_OrigRenderLevel{nullptr};
 void* g_OrigActorRender{nullptr};
 
@@ -583,7 +573,7 @@ void __fastcall Hook_RenderLevel(void* levelRenderer, void* screenContext, void*
     SetWorldRenderActive(true);
     if (g_OrigRenderLevel != nullptr) {
         __try {
-            reinterpret_cast<RenderLevelFn>(g_OrigRenderLevel)(levelRenderer, screenContext, view);
+            g_OrigRenderLevel(levelRenderer, screenContext, view);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             SetWorldRenderActive(false);
             return;
@@ -611,7 +601,7 @@ void __fastcall Hook_ActorRender(void* self, void* renderContext, void* actor,
 
     if (g_OrigActorRender != nullptr) {
         __try {
-            reinterpret_cast<ActorRenderFn>(g_OrigActorRender)(self, renderContext, actor, position, rotation, extra, flag);
+            g_OrigActorRender(self, renderContext, actor, position, rotation, extra, flag);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             // never let a failed render take the game down
         }
