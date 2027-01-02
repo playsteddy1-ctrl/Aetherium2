@@ -10,6 +10,7 @@
 #include "mc/modules/modules.h"
 #include "render/motion_blur.h"
 #include "sdk/block_outlines.h"
+#include "sdk/fullbright.h"
 
 #include "imgui.h"
 
@@ -157,6 +158,10 @@ float g_MotionBlurWorldAnim = 1.0f;
 float g_BlockOutlinesAnim = 0.0f;
 float g_BlockOutlinesFillAnim = 1.0f;
 float g_BlockOutlinesChromaAnim = 0.0f;
+// Fullbright card toggle animation and click-to-bind hotkey state.
+float g_FullbrightAnim = 0.0f;
+bool g_FullbrightBinding = false;
+bool g_FullbrightKeyWasDown[256] = {};
 // Live HUD metrics sampled once per rendered frame in DrawFrame().
 int g_DisplayFps = 0;
 int g_CpsLeft = 0;
@@ -182,6 +187,7 @@ constexpr float kScalePanelH = 104.0f;
 constexpr float kGlassPanelH = 70.0f;
 constexpr float kMotionBlurPanelH = 156.0f;
 constexpr float kBlockOutlinesPanelH = 534.0f;
+constexpr float kFullbrightPanelH = 224.0f;
 constexpr float kArmourPanelH = 583.0f;
 
 bool IsSettingsOpen(const char* key) {
@@ -199,6 +205,7 @@ void ToggleSettingsCard(const char* key) {
     if (key == nullptr) {
         return;
     }
+    g_FullbrightBinding = false;
     if (IsSettingsOpen(key)) {
         g_OpenSettingsCard[0] = '\0';
         return;
@@ -1929,6 +1936,160 @@ void DrawBlockOutlinesSettings(const CardGeometry& geo) {
                 "Requires the vanilla 'Outline Selection' video setting.", nullptr, width);
 }
 
+void FormatVirtualKeyName(int vk, char* out, size_t outSize) {
+    if (out == nullptr || outSize == 0) {
+        return;
+    }
+    if (vk <= 0 || vk > 255) {
+        std::snprintf(out, outSize, "None");
+        return;
+    }
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
+        std::snprintf(out, outSize, "%c", static_cast<char>(vk));
+        return;
+    }
+    if (vk >= VK_F1 && vk <= VK_F24) {
+        std::snprintf(out, outSize, "F%d", vk - VK_F1 + 1);
+        return;
+    }
+    const char* name = nullptr;
+    switch (vk) {
+    case VK_SPACE: name = "Space"; break;
+    case VK_TAB: name = "Tab"; break;
+    case VK_RETURN: name = "Enter"; break;
+    case VK_BACK: name = "Backspace"; break;
+    case VK_INSERT: name = "Insert"; break;
+    case VK_DELETE: name = "Delete"; break;
+    case VK_HOME: name = "Home"; break;
+    case VK_END: name = "End"; break;
+    case VK_PRIOR: name = "Page Up"; break;
+    case VK_NEXT: name = "Page Down"; break;
+    case VK_LEFT: name = "Left"; break;
+    case VK_RIGHT: name = "Right"; break;
+    case VK_UP: name = "Up"; break;
+    case VK_DOWN: name = "Down"; break;
+    case VK_SHIFT:
+    case VK_LSHIFT:
+    case VK_RSHIFT: name = "Shift"; break;
+    case VK_CONTROL:
+    case VK_LCONTROL:
+    case VK_RCONTROL: name = "Ctrl"; break;
+    case VK_MENU:
+    case VK_LMENU:
+    case VK_RMENU: name = "Alt"; break;
+    case VK_CAPITAL: name = "Caps Lock"; break;
+    case VK_OEM_1: name = ";"; break;
+    case VK_OEM_2: name = "/"; break;
+    case VK_OEM_3: name = "`"; break;
+    case VK_OEM_4: name = "["; break;
+    case VK_OEM_5: name = "\\"; break;
+    case VK_OEM_6: name = "]"; break;
+    case VK_OEM_7: name = "'"; break;
+    case VK_OEM_PLUS: name = "="; break;
+    case VK_OEM_COMMA: name = ","; break;
+    case VK_OEM_MINUS: name = "-"; break;
+    case VK_OEM_PERIOD: name = "."; break;
+    default: break;
+    }
+    if (name != nullptr) {
+        std::snprintf(out, outSize, "%s", name);
+    } else {
+        std::snprintf(out, outSize, "VK %02X", vk);
+    }
+}
+
+bool IsBindableVirtualKey(int vk) {
+    return vk > 0 && vk < 256 && !(vk >= VK_LBUTTON && vk <= VK_XBUTTON2);
+}
+
+// Fullbright gear panel: brightness slider (25%-100%) and click-to-bind
+// toggle hotkey. State lives in the 26.71 SDK gamma module and saves to JSON.
+void DrawFullbrightSettings(const CardGeometry& geo) {
+    if (!geo.settingsOpen) {
+        return;
+    }
+
+    // Capture the next keyboard press while binding. Keys are sampled raw so
+    // the binding works even though the ClickGUI swallows game keyboard input.
+    if (g_FullbrightBinding) {
+        for (int vk = 1; vk < 256; ++vk) {
+            const bool down = input::RawKeyDown(vk);
+            const bool pressed = down && !g_FullbrightKeyWasDown[vk];
+            g_FullbrightKeyWasDown[vk] = down;
+            if (!pressed) {
+                continue;
+            }
+            if (vk == VK_ESCAPE) {
+                g_FullbrightBinding = false;
+                break;
+            }
+            if (!IsBindableVirtualKey(vk)) {
+                continue;
+            }
+            sdk::SetFullbrightHotkey(vk);
+            g_FullbrightBinding = false;
+            break;
+        }
+    }
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* labelFont = LabelFont();
+    ImFont* smallFont = SmallFont();
+    const float x = geo.settingsMin.x + Px(12.0f);
+    const float width = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
+    float y = geo.settingsMin.y + Px(12.0f);
+
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
+    y += Px(20.0f);
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted),
+                "Raises the game's gamma floor so caves, night skies and underwater stay fully lit.", nullptr,
+                width);
+    y += Px(38.0f);
+
+    char value[16] = {};
+    int brightness = sdk::GetFullbrightBrightness();
+    std::snprintf(value, sizeof(value), "%d%%", brightness);
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Brightness", value);
+    y += Px(17.0f);
+    if (PillSliderInt("##fullbright_brightness", ImVec2(x, y), width, &brightness,
+                      sdk::kFullbrightMinBrightness, sdk::kFullbrightMaxBrightness, 1)) {
+        sdk::SetFullbrightBrightness(brightness);
+    }
+    y += Px(34.0f);
+
+    const int hotkey = sdk::GetFullbrightHotkey();
+    char keyName[24] = {};
+    FormatVirtualKeyName(hotkey, keyName, sizeof(keyName));
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Quick hotkey", keyName);
+    y += Px(17.0f);
+
+    const float chipGap = Px(6.0f);
+    const float chipH = Px(28.0f);
+    const float bindW = (width - chipGap) * 0.66f;
+    const float clearW = width - bindW - chipGap;
+    const char* bindLabel = g_FullbrightBinding ? "Press a key..." : (hotkey != 0 ? "Rebind key" : "Bind key");
+    ImGui::SetCursorScreenPos(ImVec2(x, y));
+    if (OptionChip("##fullbright_bind", bindLabel, g_FullbrightBinding, ImVec2(bindW, chipH))) {
+        if (g_FullbrightBinding) {
+            g_FullbrightBinding = false;
+        } else {
+            g_FullbrightBinding = true;
+            for (int vk = 0; vk < 256; ++vk) {
+                g_FullbrightKeyWasDown[vk] = input::RawKeyDown(vk);
+            }
+        }
+    }
+    ImGui::SetCursorScreenPos(ImVec2(x + bindW + chipGap, y));
+    if (OptionChip("##fullbright_clear", "None", hotkey == 0, ImVec2(clearW, chipH))) {
+        g_FullbrightBinding = false;
+        sdk::SetFullbrightHotkey(0);
+    }
+    y += Px(38.0f);
+
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted),
+                "The hotkey only toggles during gameplay - never while typing in chat.", nullptr, width);
+}
+
 void DrawCardBottomNote(const ImVec2& cardMin, const ImVec2& cardSize, const char* left, const char* right) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImFont* body = SmallFont();
@@ -2015,6 +2176,58 @@ void DrawBlockOutlinesPreview(ImDrawList* dl, const CardGeometry& geo, bool inWo
     ImFont* previewFont = PreviewTitleFont();
     DrawCenteredText(dl, previewFont, previewFont->FontSize, geo.previewMin, geo.previewMax,
                      !enabled ? Col(kMuted) : Col(textColor), previewText);
+}
+
+// Fullbright preview: a brightness sun whose size/glow follows the configured
+// brightness slider, with a state/brightness readout underneath.
+void DrawFullbrightPreview(ImDrawList* dl, const CardGeometry& geo, bool inWorld) {
+    const bool enabled = sdk::IsFullbrightEnabled();
+    const bool active = enabled && inWorld;
+    const int brightness = sdk::GetFullbrightBrightness();
+    const int hotkey = sdk::GetFullbrightHotkey();
+
+    const float cx = (geo.previewMin.x + geo.previewMax.x) * 0.5f;
+    const float previewH = geo.previewMax.y - geo.previewMin.y;
+    const float iconCy = geo.previewMin.y + previewH * 0.34f;
+    const float t = std::clamp(static_cast<float>(brightness - sdk::kFullbrightMinBrightness) /
+                                   static_cast<float>(sdk::kFullbrightMaxBrightness -
+                                                      sdk::kFullbrightMinBrightness),
+                               0.0f, 1.0f);
+    const float radius = Px(4.5f + 2.5f * t);
+    const ImU32 sunColor = active ? Col(Accent()) : Col(kMuted, 0.75f);
+    if (active) {
+        dl->AddCircleFilled(ImVec2(cx, iconCy), radius * 2.4f, Col(Accent(), 0.10f), 24);
+        dl->AddCircleFilled(ImVec2(cx, iconCy), radius * 1.7f, Col(Accent(), 0.12f), 24);
+    }
+    dl->AddCircleFilled(ImVec2(cx, iconCy), radius, sunColor, 24);
+    const float pi = 3.14159265358979323846f;
+    for (int i = 0; i < 8; ++i) {
+        const float angle = static_cast<float>(i) * (pi * 0.25f);
+        const float c = std::cos(angle);
+        const float s = std::sin(angle);
+        const ImVec2 a(cx + c * (radius + Px(2.5f)), iconCy + s * (radius + Px(2.5f)));
+        const ImVec2 b(cx + c * (radius + Px(5.5f)), iconCy + s * (radius + Px(5.5f)));
+        dl->AddLine(a, b, sunColor, Px(1.5f));
+    }
+
+    char keyName[24] = {};
+    FormatVirtualKeyName(hotkey, keyName, sizeof(keyName));
+    char previewText[64] = {};
+    if (!enabled) {
+        std::snprintf(previewText, sizeof(previewText), "Fullbright");
+    } else if (!inWorld) {
+        std::snprintf(previewText, sizeof(previewText), "World only");
+    } else if (hotkey != 0) {
+        std::snprintf(previewText, sizeof(previewText), "Brightness %d%%  ·  %s", brightness, keyName);
+    } else {
+        std::snprintf(previewText, sizeof(previewText), "Brightness %d%%", brightness);
+    }
+    ImFont* previewFont = PreviewTitleFont();
+    const ImVec2 textSize = previewFont->CalcTextSizeA(previewFont->FontSize, FLT_MAX, 0.0f, previewText);
+    const float textCenterY = geo.previewMin.y + previewH * 0.70f;
+    dl->AddText(previewFont, previewFont->FontSize,
+                ImVec2(cx - textSize.x * 0.5f, textCenterY - textSize.y * 0.5f),
+                active ? Col(Accent()) : Col(kMuted), previewText);
 }
 
 // ---------------------------------------------------------------------------
@@ -2559,10 +2772,11 @@ void DrawQolTab() {
                                               CardHeightForSettings(freeKey, kInfoPanelH));
     const float row2Y = row1Bottom + Px(12.0f);
 
-    // ---- Row 2: Block Outlines ----------------------------------------------
-    // Customizable RGBA selection outline tinted inside the 26.71
-    // LevelRendererPlayer selection-box renderers, plus an optional
-    // translucent DX12 box fill over the targeted block.
+    // ---- Row 2: Block Outlines + Fullbright ---------------------------------
+    // Block Outlines: customizable RGBA selection outline tinted inside the
+    // 26.71 LevelRendererPlayer selection-box renderers, plus an optional
+    // translucent DX12 box fill over the targeted block. Fullbright: 26.71
+    // Options::GetGamma override for fully lit caves, night and underwater.
     const char* blockKey = "block_outlines";
     const ImVec2 blockMin(x, row2Y);
     const ImVec2 blockSize(cardW, CardHeightForSettings(blockKey, kBlockOutlinesPanelH));
@@ -2580,7 +2794,24 @@ void DrawQolTab() {
                              &sdk::SetBlockOutlinesEnabled, &g_BlockOutlinesAnim, status, statusColor);
     }
 
-    const float bottom = row2Y + blockSize.y;
+    const char* fullKey = "fullbright";
+    const ImVec2 fullMin(x + cardW + gap, row2Y);
+    const ImVec2 fullSize(cardW, CardHeightForSettings(fullKey, kFullbrightPanelH));
+    {
+        CardGeometry geo = DrawModuleCardShell(dl, fullMin, fullSize, fullKey, "Fullbright",
+                                               "Gamma override for caves, night & underwater", kFullbrightPanelH);
+        if (geo.settingsOpen) {
+            DrawFullbrightSettings(geo);
+        }
+        DrawFullbrightPreview(dl, geo, inWorld);
+        const bool enabled = sdk::IsFullbrightEnabled();
+        const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
+        const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
+        DrawApiCardToggleRow(fullMin, fullSize, "##fullbright_toggle", &sdk::IsFullbrightEnabled,
+                             &sdk::SetFullbrightEnabled, &g_FullbrightAnim, status, statusColor);
+    }
+
+    const float bottom = std::max(blockMin.y + blockSize.y, fullMin.y + fullSize.y);
     ImGui::SetCursorScreenPos(ImVec2(x, bottom + Px(10.0f)));
     ImGui::Dummy(ImVec2(width, Px(2.0f)));
 }
@@ -2819,6 +3050,7 @@ bool DrawClickGui() {
         for (int i = 0; i < 4; ++i) {
             ImGui::SetCursorScreenPos(ImVec2(tabsX + static_cast<float>(i) * (tabW + tabGap), wp.y + tabsY));
             if (TabButton(kTabNames[i], g_ActiveTab == i, ImVec2(tabW, tabH))) {
+                g_FullbrightBinding = false;
                 g_ActiveTab = i;
             }
         }
@@ -3042,6 +3274,9 @@ void ApplyTheme() {
 }
 
 bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs) {
+    if (!menuOpen) {
+        g_FullbrightBinding = false;
+    }
     g_ArmourSprites.clear();
     const bool inWorld = input::IsInWorld();
     UpdateHudMetrics(menuOpen, inWorld);

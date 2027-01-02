@@ -6,6 +6,7 @@
 #include "mc/bedrock.h"
 #include "overlay.h"
 #include "sdk/block_outlines.h"
+#include "sdk/fullbright.h"
 
 #include <MinHook.h>
 
@@ -319,6 +320,9 @@ bool Install() {
         // Queue the 26.71 selection-box hooks for Block Outlines (both
         // entry detours and the two tessellator color mid-hooks).
         sdk::InstallBlockOutlinesHooks();
+
+        // Queue the 26.71 Options::GetGamma detour for Fullbright.
+        sdk::InstallFullbrightHooks();
 
         status = MH_EnableHook(MH_ALL_HOOKS);
         if (status != MH_OK) {

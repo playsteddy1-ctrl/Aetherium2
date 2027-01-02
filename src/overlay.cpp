@@ -10,6 +10,7 @@
 #include "mc/module.h"
 #include "render/motion_blur.h"
 #include "sdk/block_outlines.h"
+#include "sdk/fullbright.h"
 #include "ui.h"
 
 #include "imgui.h"
@@ -1693,6 +1694,7 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
     // the in-world state observed on this frame.
     input::UpdateGameplayState();
     input::UpdateToggle();
+    sdk::UpdateFullbrightHotkey();
     input::EnforceOpenState();
 
     if (g_Ov.backBuffers == nullptr || backBufferIndex >= g_Ov.bufferCount) {

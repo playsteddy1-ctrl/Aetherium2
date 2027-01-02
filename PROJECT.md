@@ -73,6 +73,18 @@ Aetherium Client is a pure DirectX 12 + Dear ImGui x64 Windows overlay for Minec
   - Presets: Aetherium Crimson, Electric Cyan, Emerald Mint, Royal Violet, Pure White (recolour outline + fill, keep alphas)
   - Config keys: `block_outlines_enabled`, `block_outlines_fill`, `block_outlines_chroma`, `block_outlines_chroma_speed`, `block_outlines_r/g/b/a`, `block_outlines_fill_r/g/b/a`
 
+## Fullbright (QoL tab)
+
+- **Gamma override for Minecraft Bedrock 26.71** - dark caves, night skies and underwater areas render fully lit by raising the effective gamma returned by the game's option getter; `options.txt` is never modified and no server packets are sent
+- **Resolved 26.71 hook**: `Options::GetGamma` at RVA `0x2A8D8A0` in `Minecraft.Windows.exe` 1.26.71.14, fingerprint-verified on its first 32 bytes (`48 83 EC 38 48 8B 05 D5 F9 E5 10 48 31 E0 48 89 44 24 30 48 8B 01 48 8B 40 08 48 8D 54 24 28 41`). The function looks up option slot `0x32` through the vtable, walks the override chain at `+0x238`, and loads the float gamma from `+0x18`
+- **Safe detour**: MinHook detour installed from `src/hooks.cpp` after `MH_Initialize()` and before `MH_EnableHook(MH_ALL_HOOKS)`, version-gated to 26.71 and SEH-guarded around the original call. When disabled or outside a world, the hook returns the original vanilla gamma untouched; when enabled in-world it returns `max(vanillaGamma, configuredGamma)` so turning it off restores vanilla brightness immediately
+- **Coexistence with Dynamic Lights**: Fullbright is purely a gamma-getter override (no world writes, no option mutation, no packet hooks), so it takes scene-visibility priority while enabled without fighting Dynamic Lights, and Dynamic Lights resumes naturally as soon as Fullbright is toggled off
+- **ClickGUI controls** (QoL tab card next to Block Outlines, matching the glass theme; settings persist in `%LOCALAPPDATA%\Aetherium\config.json`):
+  - Master toggle (Enable / Disable), default **off**, with a live brightness sun preview and Active / Disabled / World only status
+  - Brightness Level slider from `25%` (subtle cave boost, gamma `10.0`) to `100%` (full daylight visibility, gamma `25.0`), default `100%`
+  - Quick Hotkey click-to-bind control (default `G`; `None` clears it), edge-triggered and gated by `IsGameplayInputActive()` + `IsInWorld()` so it never fires while typing in chat, in menus, or while the ClickGUI is open
+  - Config keys: `fullbright_enabled`, `fullbright_brightness` (25-100), `fullbright_hotkey` (Win32 virtual-key code, 0 = unbound)
+
 ## Motion Blur (Performance tab)
 
 - **Port of sh-ayu/MotionBlur (MIT License)** - standalone Direct3D 12 frame-accumulation pass ported into Aetherium's CMake + MinHook + pure DX12 + Dear ImGui pipeline (LeviLamina / xmake / ModMenuBE stripped; see `THIRD_PARTY_NOTICES.md` and `refs/MotionBlur` for the reference sources)
@@ -109,7 +121,8 @@ Aetherium Client is a pure DirectX 12 + Dear ImGui x64 Windows overlay for Minec
 - Embedded DM Sans UI fonts rasterized at exact scaled pixel heights (see `THIRD_PARTY_NOTICES.md`)
 - Motion Blur pass (`src/render/motion_blur.cpp`): port of sh-ayu/MotionBlur's D3D12 renderer - one SRV descriptor table (cur/hist) + root constants root signature, runtime-compiled fullscreen-triangle HLSL using exact `Texture.Load`, back-buffer copy -> blend -> history copy with the reference barrier transitions, recorded into the overlay's command list before the UI draw data; history textures and descriptors are released and recreated in ResizeBuffers / ResizeBuffers1 and swap-chain rebinds alongside the back-buffer views
 - Block Outlines (`src/sdk/block_outlines.cpp`, `src/sdk/block_outlines_stub.asm`): 26.71 version-gated (`versionParts[1] == 26 && versionParts[2] == 71`), fingerprint-validated MinHook detours installed from `src/hooks.cpp` after `MH_Initialize()` and before `MH_EnableHook(MH_ALL_HOOKS)`; two plain entry detours (classic 5-arg / non-classic 7-arg) publish the targeted BlockPos plus the combined camera view-projection through a seqlock'd `SelectionSnapshot` with a 150 ms freshness window, and two MASM-stub mid-detours tint the tessellator color holder (`RAX`/`RCX`) at the post-store sites. The overlay's box-fill pass (`src/overlay.cpp` `EnsureBlockFillPipeline` / `RenderBlockOutlinesFill`) uses 28 root constants (clip x/y/w rows + origin + AABB + RGBA), runtime-compiled HLSL, alpha blend and no depth test, and is released/recreated with the back-buffer format like the sprite pipeline
-- Shared flat JSON config helper (`src/config.h` / `src/config.cpp`) used by Motion Blur and Block Outlines: reads/writes `%LOCALAPPDATA%\Aetherium\config.json` while preserving unrelated keys on save
+- Shared flat JSON config helper (`src/config.h` / `src/config.cpp`) used by Motion Blur, Block Outlines and Fullbright: reads/writes `%LOCALAPPDATA%\Aetherium\config.json` while preserving unrelated keys on save
+- Fullbright (`src/sdk/fullbright.cpp`): 26.71 version-gated (`versionParts[1] == 26 && versionParts[2] == 71`), fingerprint-validated MinHook detour on `Options::GetGamma` (RVA `0x2A8D8A0`) with an SEH-guarded call into the trampoline. The render overlay calls `UpdateFullbrightHotkey()` each frame for the optional gameplay-gated toggle key, and the QoL tab card exposes the master toggle, 25-100% brightness slider and click-to-bind hotkey capture through the SDK API
 - HUD widget styling: FPS, CPS, Ping, Coordinates and Keystrokes render on sharp square-cornered panels/keys; Better Hunger and Armour HUD keep their existing rounded styling
 
 ## Version
