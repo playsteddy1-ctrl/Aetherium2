@@ -105,7 +105,7 @@ add_library(Aetherium SHARED
     src/sdk/block_outlines_stub.asm
     src/sdk/crosshair.cpp
     src/sdk/fullbright.cpp
-    src/sdk/fps_boost.cpp
+    src/sdk/fps_booster.cpp
 )
 
 target_include_directories(Aetherium PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
