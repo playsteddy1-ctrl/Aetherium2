@@ -69,6 +69,14 @@ constexpr std::uintptr_t kOffOrigin = 0x660;
 
 constexpr float kWorldLimit = 30000000.0f;
 
+// FPS culling constants.
+constexpr int kFpsBoostDistanceMin = 16;
+constexpr int kFpsBoostDistanceMax = 192;
+constexpr int kFpsBoostBlockEntityMin = 1;
+constexpr int kFpsBoostBlockEntityMax = 64;
+constexpr int kFpsBoostBlockEntityDefault = 32;
+constexpr int kFpsBoostDistanceDefault = 64;
+
 // ---------------------------------------------------------------------------
 // Settings + JSON config persistence
 // ---------------------------------------------------------------------------
@@ -191,15 +199,30 @@ void UpdateCameraPosition() {
         g_WorldRenderActive.store(false);
         return;
     }
+    // Read ClientMatrices chain: ClientInstance + 0x1D0 -> matricesHolder
+    // then + 0x1680 -> matrices, + 0x1F0 -> cameraHolder, + 0x488 -> source, + 0x660 -> origin
     std::uintptr_t matricesHolder = 0, matrices = 0, cameraHolder = 0, source = 0;
-    if (!mc::ReadValue(client + kOffClientMatrices, matricesHolder) || matricesHolder == 0 ||
-        !mc::ReadValue(matricesHolder + kOffMatrices, matrices) || matrices == 0 ||
-        !mc::ReadValue(client + kOffClientCamera, cameraHolder) || cameraHolder == 0 ||
-        !mc::ReadValue(cameraHolder + kOffCamera, source) || source == 0) {
+    std::uint32_t matricesTemp = 0;
+    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(client + kOffClientMatrices), &matricesTemp, sizeof(matricesTemp)) || matricesTemp == 0) {
         g_WorldRenderActive.store(false);
         return;
     }
-    float origin[3] = {};
+    matricesHolder = matricesTemp;
+
+    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(matricesHolder + kOffMatrices), &matricesTemp, sizeof(matricesTemp)) || matricesTemp == 0) {
+        g_WorldRenderActive.store(false);
+        return;
+    }
+    matrices = matricesTemp;
+
+    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(client + kOffClientCamera), cameraHolder) || cameraHolder == 0) {
+        g_WorldRenderActive.store(false);
+        return;
+    }
+    if (!mc::SafeReadBytes(reinterpret_cast<const void*>(cameraHolder + kOffCamera), source) || source == 0) {
+        g_WorldRenderActive.store(false);
+        return;
+    }
     if (!mc::SafeReadBytes(reinterpret_cast<const void*>(source + kOffOrigin), origin, sizeof(origin))) {
         g_WorldRenderActive.store(false);
         return;
@@ -289,6 +312,7 @@ bool ActorBounds(void* actor, Vec3& center, float& radius) {
     return true;
 }
 
+// Entity culling: distance cap + behind-camera dot-product + player protection.
 bool ShouldCullActor(void* actor, bool& behind) {
     behind = false;
     if (!g_Enabled.load(std::memory_order_relaxed)) return false;
@@ -500,6 +524,7 @@ bool ResolveRenderHooks() {
     }
 
     // We hook actor render separately; block entity rendering follows similar pattern
+    // MH_RemoveHook takes (hmod, pfnHook) - remove by pattern handle
     MH_STATUS st2 = MH_CreateHook(actorRender, reinterpret_cast<void*>(&Hook_ActorRender),
                                   reinterpret_cast<void**>(&g_OrigActorRender));
     if (st2 != MH_OK) {
