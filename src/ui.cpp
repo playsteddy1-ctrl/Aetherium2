@@ -14,6 +14,7 @@
 #include "sdk/crosshair.h"
 #include "sdk/fullbright.h"
 #include "sdk/java_chat.h"
+#include "sdk/java_chat/core.h"
 #include "sdk/tnt_timer.h"
 #include "imgui.h"
 
