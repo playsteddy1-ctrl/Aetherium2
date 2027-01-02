@@ -3,7 +3,6 @@
 // Ported from concepts: Rizkygamers/leviboost (MIT License)
 // https://github.com/Rizkygamers/leviboost
 //
-
 // Only the standalone culling logic is included:
 //   * Entity distance culling (16-192 blocks, default 64)
 //   * Behind-camera dot-product culling
@@ -24,15 +23,8 @@
 #pragma once
 
 #include <cstdint>
-#include <atomic>
-#include <array>
-#include <string>
 
 namespace aetherium::sdk {
-
-// ---------------------------------------------------------------------------
-// Runtime culling state (overlay thread)
-// ---------------------------------------------------------------------------
 
 struct FpsBoostStats {
     std::uint64_t calls{0};
@@ -45,51 +37,6 @@ struct FpsBoostStats {
     bool enabled{false};
     bool cullPlayers{false};
 };
-
-// Camera/actor offsets – validated at runtime; never trusted blindly.
-
-constexpr std::uint32_t kStateVectorHash = 0x1B5D5238u;
-constexpr std::size_t kStateVectorSize = 0x24;
-constexpr std::size_t kStateVectorPosOff = 0x00;   // Vec3<float> Pos
-
-constexpr std::uint32_t kActorRotationHash = 0x75DF36B7u;
-constexpr std::size_t kActorRotationSize = 0x10; // Vec2<float> rot (pitch, yaw)
-
-constexpr std::uint32_t kActorGameTypeHash = 0x88D3EDDFu;
-constexpr std::size_t kActorGameTypeSize = 4; // int32 game type
-
-// Camera chain (from block_outlines.cpp equivalent).
-constexpr std::uintptr_t kOffClientMatrices = 0x1D0;
-constexpr std::uintptr_t kOffMatrices = 0x1680;
-constexpr std::uintptr_t kOffView = 0x3C0;
-constexpr std::uintptr_t kOffProjection = 0x440;
-constexpr std::uintptr_t kOffClientCamera = 0x1F0;
-constexpr std::uintptr_t kOffCamera = 0x488;
-constexpr std::uintptr_t kOffOrigin = 0x660;
-
-constexpr float kWorldLimit = 30000000.0f;
-
-// ---------------------------------------------------------------------------
-// Settings + JSON config persistence
-// ---------------------------------------------------------------------------
-
-extern std::atomic<bool> g_Enabled;
-extern std::atomic<int> g_Distance;
-extern std::atomic<bool> g_CullPlayers;
-extern std::atomic<bool> g_CullBehind;
-extern std::atomic<bool> g_UnlockVsync;
-extern std::atomic<int> g_FpsCap;
-
-// Config helpers.
-bool ParseBool(const std::string& text);
-int ClampDistance(int value);
-int ClampBlockEntityDistance(int value);
-int ClampFpsCap(int value);
-std::string FormatInt(int value);
-
-// Config persistence.
-void SaveConfig();
-void LoadConfigOnce();
 
 // Public settings API.
 bool IsFpsBoostEnabled();
@@ -108,31 +55,21 @@ void SetFpsBoostFpsCap(int fps);
 // Render / world state.
 void SetWorldRenderActive(bool active);
 bool IsWorldRenderActive();
-
-// State updates (camera + forward + config reload) – called from the per-frame loop.
 void UpdateFpsBoostState();
 
 // Statistics.
 FpsBoostStats GetFpsBoostStats();
 
-// ---------------------------------------------------------------------------
-// Render hook entry points (declared; definitions in fps_booster.cpp)
-// ---------------------------------------------------------------------------
-
+// Render hook entry points.
 void __fastcall Hook_RenderLevel(void* levelRenderer, void* screenContext, void* view);
 void __fastcall Hook_ActorRender(void* self, void* renderContext, void* actor,
                                   void* position, void* rotation, void* extra, int flag);
 
-// ---------------------------------------------------------------------------
-// Culling decision (actor-level).
-// Returns true if the actor should be culled, and sets behind=true if it's
-// behind the camera view frustum.
+// Culling decision. Returns true if the actor should be culled and sets
+// behind=true when the actor is behind the camera.
 bool ShouldCullActor(void* actor, bool& behind);
 
-// ---------------------------------------------------------------------------
-// VSync unlock + FPS limiter definitions (in fps_booster.cpp)
-// ---------------------------------------------------------------------------
-
+// VSync unlock + FPS limiter entry points used by Present/Present1 detours.
 unsigned int FpsPacerShouldPresent();
 void FpsPacerReset();
 unsigned int AdjustSyncInterval(unsigned int syncInterval);

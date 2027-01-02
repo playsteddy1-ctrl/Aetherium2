@@ -330,7 +330,7 @@ bool ActorBounds(void* actor, Vec3& center, float& radius) {
 }
 
 // Entity culling: distance cap + behind-camera dot-product + player protection.
-bool ShouldCullActor(void* actor, bool& behind) {
+bool ShouldCullActorImpl(void* actor, bool& behind) {
     behind = false;
     if (!g_Enabled.load(std::memory_order_relaxed)) return false;
     if (!g_WorldRenderActive.load(std::memory_order_relaxed)) return false;
@@ -446,6 +446,10 @@ void UpdateFpsBoostState() {
             g_UnlockVsync.load(std::memory_order_relaxed) ? 1 : 0,
             g_FpsCap.load(std::memory_order_relaxed));
     }
+}
+
+bool ShouldCullActor(void* actor, bool& behind) {
+    return ShouldCullActorImpl(actor, behind);
 }
 
 // ---------------------------------------------------------------------------
