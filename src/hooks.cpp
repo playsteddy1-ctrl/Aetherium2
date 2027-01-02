@@ -6,7 +6,6 @@
 #include "mc/bedrock.h"
 #include "overlay.h"
 #include "sdk/block_outlines.h"
-#include "sdk/combo_counter.h"
 #include "sdk/crosshair.h"
 #include "sdk/fullbright.h"
 #include "sdk/fps_boost.h"

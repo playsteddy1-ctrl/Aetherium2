@@ -10,7 +10,6 @@
 #include "mc/modules/modules.h"
 #include "render/motion_blur.h"
 #include "sdk/block_outlines.h"
-#include "sdk/combo_counter.h"
 #include "sdk/crosshair.h"
 #include "sdk/fullbright.h"
 #include "sdk/tnt_timer.h"
@@ -182,8 +181,7 @@ float g_CrosshairAttackScaleAnim = 0.0f;
 float g_TntTimerAnim = 0.0f;
 float g_TntTimerBarAnim = 1.0f;
 float g_TntTimerScaleAnim = 1.0f;
-// Combo Counter widget state.
-float g_ComboAnim = 0.0f;
+// Widget state.
 float g_ComboPlayersOnlyAnim = 1.0f;
 float g_ComboSessionBestAnim = 1.0f;
 float g_ComboHideZeroAnim = 1.0f;
@@ -240,7 +238,6 @@ constexpr float kBlockOutlinesPanelH = 534.0f;
 constexpr float kFullbrightPanelH = 224.0f;
 constexpr float kCrosshairPanelH = 224.0f;
 constexpr float kTntTimerPanelH = 228.0f;
-constexpr float kComboCounterPanelH = 224.0f;
 constexpr float kArmourPanelH = 613.0f;
 
 bool IsSettingsOpen(const char* key) {
@@ -2926,30 +2923,7 @@ void DrawHudTab() {
                                     statusColor);
         }
 
-        // ---- Row 4 right: Combo Counter -------------------------------------
-        const char* comboKey = "combo_counter";
-        const ImVec2 comboMin(x + cardW + gap, row3Bottom + rowGap);
-        const ImVec2 comboSize(cardW, CardHeightForSettings(comboKey, kComboCounterPanelH));
-        {
-            CardGeometry geo = DrawModuleCardShell(dl, comboMin, comboSize, comboKey, "Combo Counter",
-                                                   "Consecutive PvP hit streak", kComboCounterPanelH);
-            if (geo.settingsOpen) {
-            }
-            const bool comboEnabled = sdk::IsComboCounterEnabled();
-            const char* comboStatus =
-                !comboEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
-            const ImVec4 comboStatusColor =
-                !comboEnabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
-            DrawApiCardToggleRow(comboMin, comboSize, "##combo_counter_toggle",
-                                 &sdk::IsComboCounterEnabled, &sdk::SetComboCounterEnabled,
-                                 &g_ComboAnim, comboStatus, comboStatusColor);
-        }
-
-        const float bottom = std::max(bhMin.y + bhSize.y, comboMin.y + comboSize.y);
-        ImGui::SetCursorScreenPos(ImVec2(x, bottom + Px(10.0f)));
-        ImGui::Dummy(ImVec2(width, Px(2.0f)));
-    }
-}
+        ImGui::EndChild();
 
 void DrawPvPTab() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
