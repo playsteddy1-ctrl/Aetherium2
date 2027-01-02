@@ -17,8 +17,6 @@
 #include "sdk/tnt_timer.h"
 #include "imgui.h"
 
-using namespace aetherium::sdk::java_chat;
-
 #include <windows.h>
 
 #include <algorithm>
@@ -30,6 +28,8 @@ using namespace aetherium::sdk::java_chat;
 #include <vector>
 
 namespace aetherium::ui {
+using namespace aetherium::sdk::java_chat;
+
 namespace {
 
 // ---------------------------------------------------------------------------
