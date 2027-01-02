@@ -16,6 +16,8 @@
 #include "sdk/java_chat.h"
 #include "sdk/tnt_timer.h"
 
+using namespace aetherium::sdk::java_chat;
+
 #include "imgui.h"
 
 #include <windows.h>
