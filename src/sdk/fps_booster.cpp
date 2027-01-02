@@ -486,8 +486,8 @@ __attribute__((weak)) constexpr std::array<std::uint8_t, 24> kBlockEntityFingerp
 
 bool g_HooksInstalled{false};
 bool g_HooksAttempted{false};
-RenderLevelFn g_OrigRenderLevel{nullptr};
-ActorRenderFn g_OrigActorRender{nullptr};
+void* g_OrigRenderLevel{nullptr};
+void* g_OrigActorRender{nullptr};
 
 void LogHookStatusOnce(const char* name, std::uintptr_t addr) {
     static bool logged = false;
@@ -523,20 +523,18 @@ bool ResolveRenderHooks() {
     }
 
     g_HooksInstalled = true;
-    MH_STATUS st = MH_CreateHook(renderLevel, reinterpret_cast<RenderLevelFn>(&Hook_RenderLevel),
-                                 reinterpret_cast<RenderLevelFn*>(&g_OrigRenderLevel));
+    MH_STATUS st = MH_CreateHook(renderLevel, reinterpret_cast<void*>(&Hook_RenderLevel),
+                                 reinterpret_cast<void**>(&g_OrigRenderLevel));
     if (st != MH_OK) {
         Log("FPS Booster: MH_CreateHook(LevelRenderer::render) failed: %d", static_cast<int>(st));
         return false;
     }
 
     // We hook actor render separately; block entity rendering follows similar pattern
-    MH_STATUS st2 = MH_CreateHook(actorRender, reinterpret_cast<ActorRenderFn>(&Hook_ActorRender),
-                                  reinterpret_cast<ActorRenderFn*>(&g_OrigActorRender));
+    MH_STATUS st2 = MH_CreateHook(actorRender, reinterpret_cast<void*>(&Hook_ActorRender),
+                                  reinterpret_cast<void**>(&g_OrigActorRender));
     if (st2 != MH_OK) {
         Log("FPS Booster: MH_CreateHook(ActorRenderDispatcher::render) failed: %d", static_cast<int>(st2));
-        MH_RemoveHook(renderLevel, reinterpret_cast<void*>(&g_OrigRenderLevel));
-        g_OrigRenderLevel = nullptr;
         return false;
     }
     return true;
