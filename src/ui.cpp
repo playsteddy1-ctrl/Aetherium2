@@ -3559,6 +3559,8 @@ void DrawPvPTab() {
         DrawCrosshairCardFooter(crossMin, crossSize, inWorld);
     }
 
+    const float bottom = std::max(sprintMin.y + sprintSize.y, crossMin.y + crossSize.y);
+
     // ---- TNT Timer (row 2) -------------------------------------------------
     // Floating fuse countdown pills above every primed TNT in the level,
     // projected through the live 3D camera from the game's runtime actor list.
