@@ -9,6 +9,7 @@
 #include "sdk/combo_counter.h"
 #include "sdk/crosshair.h"
 #include "sdk/fullbright.h"
+#include "sdk/fps_boost.h"
 
 #include <MinHook.h>
 
@@ -99,13 +100,21 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* pSwapChain, UINT syncInterval, UINT 
     if (pSwapChain != nullptr && !t_InPresentChain) {
         t_InPresentChain = true;
 
+        // FPS limiter frame pacer: skip this present when over the target FPS.
+        if (!sdk::FpsPacerShouldPresent()) {
+            t_InPresentChain = false;
+            return S_OK;
+        }
+
         // Both Present and Present1 route into the single shared RenderOverlay.
         ComPtr<IDXGISwapChain3> swapChain3;
         if (SUCCEEDED(pSwapChain->QueryInterface(IID_PPV_ARGS(&swapChain3))) && swapChain3) {
             RenderOverlay(swapChain3.Get());
         }
 
-        const HRESULT hr = oPresent(pSwapChain, syncInterval, flags);
+        // VSync unlock: force SyncInterval = 0 when enabled.
+        const UINT adjustedSync = sdk::AdjustSyncInterval(syncInterval);
+        const HRESULT hr = oPresent(pSwapChain, adjustedSync, flags);
         t_InPresentChain = false;
         return hr;
     }
@@ -117,13 +126,21 @@ HRESULT WINAPI Hook_Present1(IDXGISwapChain1* pSwapChain, UINT syncInterval, UIN
     if (pSwapChain != nullptr && !t_InPresentChain) {
         t_InPresentChain = true;
 
+        // FPS limiter frame pacer: skip this present when over the target FPS.
+        if (!sdk::FpsPacerShouldPresent()) {
+            t_InPresentChain = false;
+            return S_OK;
+        }
+
         // Same shared render path as Present above.
         ComPtr<IDXGISwapChain3> swapChain3;
         if (SUCCEEDED(pSwapChain->QueryInterface(IID_PPV_ARGS(&swapChain3))) && swapChain3) {
             RenderOverlay(swapChain3.Get());
         }
 
-        const HRESULT hr = oPresent1(pSwapChain, syncInterval, presentFlags, pPresentParameters);
+        // VSync unlock: force SyncInterval = 0 when enabled.
+        const UINT adjustedSync = sdk::AdjustSyncInterval(syncInterval);
+        const HRESULT hr = oPresent1(pSwapChain, adjustedSync, presentFlags, pPresentParameters);
         t_InPresentChain = false;
         return hr;
     }
@@ -329,6 +346,7 @@ bool Install() {
         // Queue the 26.71 CursorRenderer::Render detour for Custom Crosshair.
         sdk::InstallCrosshairHooks();
         sdk::EnsureGamemodeHookInstalled();
+        sdk::InstallFpsBoostRenderHooks();
 
         status = MH_EnableHook(MH_ALL_HOOKS);
         if (status != MH_OK) {

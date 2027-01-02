@@ -13,6 +13,8 @@
 #include "sdk/combo_counter.h"
 #include "sdk/crosshair.h"
 #include "sdk/fullbright.h"
+#include "sdk/fps_boost.h"
+#include "sdk/java_chat.h"
 #include "ui.h"
 
 #include "imgui.h"
@@ -1699,6 +1701,7 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
     sdk::UpdateFullbrightHotkey();
     sdk::UpdateCrosshairState();
     sdk::UpdateComboCounterState();
+    sdk::UpdateFpsBoostState();
     input::EnforceOpenState();
 
     if (g_Ov.backBuffers == nullptr || backBufferIndex >= g_Ov.bufferCount) {

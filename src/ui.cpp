@@ -13,6 +13,7 @@
 #include "sdk/combo_counter.h"
 #include "sdk/crosshair.h"
 #include "sdk/fullbright.h"
+#include "sdk/java_chat.h"
 #include "sdk/tnt_timer.h"
 
 #include "imgui.h"
@@ -191,6 +192,15 @@ float g_ComboHideZeroAnim = 1.0f;
 float g_ComboScale = 1.0f;
 float g_ComboBgOpacity = 0.55f;
 ImVec2 g_ComboPosNorm(1.0f, 0.30f);
+// Java Chat widget state.
+float g_JavaChatAnim = 0.0f;
+bool g_JavaChatInputOpen = false;
+std::string g_JavaChatInputText;
+int g_JavaChatInputCaret = 0;
+double g_JavaChatInputOpenMs = 0.0;
+std::string g_JavaChatSearchQuery;
+bool g_JavaChatSearchFocused = false;
+float g_JavaChatScroll = 0.0f;
 bool g_CrosshairEditorOpen = false;
 struct CrosshairEditorState {
     float brushColor[4] = { 239.0f / 255.0f, 68.0f / 255.0f, 68.0f / 255.0f, 1.0f };
@@ -2704,9 +2714,288 @@ void DrawTntTimer(bool menuOpen) {
 }
 
 // ---------------------------------------------------------------------------
-// Combo Counter HUD widget - sleek draggable glass pill with the current
-// consecutive-hit streak, projected nowhere (screen-space overlay).
+// Java Chat HUD widget - Java Edition style chat overlay (ported from
+// sh-ayu/JavaChat, MIT License). Bottom-left message stack above the hotbar
+// plus a slim 12px input bar with Brigadier syntax coloring.
 // ---------------------------------------------------------------------------
+
+ImVec4 JavaChatSectionColor(char code) {
+    switch (static_cast<char>(std::tolower(static_cast<unsigned char>(code)))) {
+    case '0': return ImVec4(0.19f, 0.19f, 0.19f, 1.0f); // black
+    case '1': return ImVec4(0.19f, 0.19f, 0.56f, 1.0f); // dark blue
+    case '2': return ImVec4(0.19f, 0.56f, 0.19f, 1.0f); // dark green
+    case '3': return ImVec4(0.19f, 0.56f, 0.56f, 1.0f); // dark aqua
+    case '4': return ImVec4(0.56f, 0.19f, 0.19f, 1.0f); // dark red
+    case '5': return ImVec4(0.56f, 0.19f, 0.56f, 1.0f); // dark purple
+    case '6': return ImVec4(0.56f, 0.56f, 0.19f, 1.0f); // gold
+    case '7': return ImVec4(0.56f, 0.56f, 0.56f, 1.0f); // gray
+    case '8': return ImVec4(0.31f, 0.31f, 0.31f, 1.0f); // dark gray
+    case '9': return ImVec4(0.31f, 0.31f, 1.00f, 1.0f); // blue
+    case 'a': return ImVec4(0.31f, 1.00f, 0.31f, 1.0f); // green
+    case 'b': return ImVec4(0.31f, 1.00f, 1.00f, 1.0f); // aqua
+    case 'c': return ImVec4(1.00f, 0.31f, 0.31f, 1.0f); // red
+    case 'd': return ImVec4(1.00f, 0.31f, 1.00f, 1.0f); // light purple
+    case 'e': return ImVec4(1.00f, 1.00f, 0.31f, 1.0f); // yellow
+    case 'f': return ImVec4(1.00f, 1.00f, 1.00f, 1.0f); // white
+    default:  return ImVec4(1.00f, 1.00f, 1.00f, 1.0f);
+    }
+}
+
+// Renders one wrapped chat line with full § color / style carry-over, optional
+// URL highlight, and faint drop shadow.
+void DrawJavaChatLine(ImDrawList* dl, ImFont* font, float fontSize, const java_chat::RenderedLine& line,
+                      bool hovered) {
+    ImDrawList* shadowDl = dl;
+    const float shadow = Px(1.0f);
+    // Background strip.
+    const float bgAlpha = std::clamp(line.bgAlpha * g_JavaChatOpacity(), 0.0f, 1.0f);
+    if (bgAlpha > 0.001f) {
+        dl->AddRectFilled(ImVec2(line.x - Px(2.0f), line.y), ImVec2(line.x + line.w + Px(2.0f), line.y + line.h),
+                          IM_COL32(0, 0, 0, static_cast<int>(255 * bgAlpha)), Px(3.0f));
+    }
+    // Parse § codes and draw runs.
+    float cx = line.x;
+    float cy = line.y + (line.h - fontSize) * 0.5f;
+    size_t i = 0;
+    ImVec4 curCol(1.0f, 1.0f, 1.0f, std::clamp(line.textAlpha, 0.0f, 1.0f));
+    bool bold = false, italic = false, obf = false;
+    while (i < line.text.size()) {
+        size_t seqLen = 0;
+        char code = 0;
+        if (java_chat::isSectionCodeAt(line.text, i, seqLen, code)) {
+            char lo = static_cast<char>(std::tolower(static_cast<unsigned char>(code)));
+            if (lo == 'r') { curCol = ImVec4(1,1,1,std::clamp(line.textAlpha,0.0f,1.0f)); bold=italic=obf=false; }
+            else if (lo == 'k') obf = true;
+            else if (lo == 'l') bold = true;
+            else if (lo == 'o') italic = true;
+            else if (java_chat::isColorCode(lo)) { curCol = JavaChatSectionCodeColor(lo); curCol.w = std::clamp(line.textAlpha,0.0f,1.0f); bold=italic=obf=false; }
+            i += seqLen;
+            continue;
+        }
+        // Find the end of this plain run.
+        size_t j = i;
+        while (j < line.text.size()) {
+            size_t sl = 0; char c = 0;
+            if (java_chat::isSectionCodeAt(line.text, j, sl, c)) break;
+            ++j;
+        }
+        std::string_view run = line.text.substr(i, j - i);
+        if (!run.empty()) {
+            ImVec4 col = curCol;
+            // Bold/italic approximated by color brightness (no bold font variant).
+            ImU32 colU32 = ImGui::ColorConvertFloat4ToU32(col);
+            // Drop shadow.
+            dl->AddText(font, fontSize, ImVec2(cx + shadow, cy + shadow), IM_COL32(0,0,0,static_cast<int>(255*col.w*0.5f)), std::string(run).c_str());
+            dl->AddText(font, fontSize, ImVec2(cx, cy), colU32, std::string(run).c_str());
+        }
+        // Advance cx by measured run width.
+        cx += font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, std::string(run).c_str()).x;
+        i = j;
+    }
+    if (line.hasUrl && hovered) {
+        dl->AddRect(ImVec2(line.x - Px(2.0f), line.y), ImVec2(line.x + line.w + Px(2.0f), line.y + line.h),
+                    Col(ImVec4(0.31f, 1.00f, 1.00f, 0.9f)), Px(3.0f), 0, Px(1.0f));
+    }
+}
+
+void DrawJavaChatWidget(bool menuOpen) {
+    const ImGuiIO& io = ImGui::GetIO();
+    if (io.DisplaySize.x < Px(260.0f) || io.DisplaySize.y < Px(180.0f)) {
+        return;
+    }
+    sdk::UpdateJavaChatState(ImGui::GetTime());
+    const bool enabled = sdk::IsJavaChatEnabled();
+    const bool inWorld = input::IsInWorld();
+    if (!enabled || !inWorld) {
+        return;
+    }
+
+    const double nowSec = ImGui::GetTime();
+    auto state = java_chat::JavaChatRenderStateSnapshot();
+    state.chatOpen = g_JavaChatInputOpen;
+    if (!state.enabled || (!state.anyVisible && !g_JavaChatInputOpen)) {
+        return;
+    }
+
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    ImFont* font = HudValueFont();
+    const float fontSize = font->FontSize;
+
+    // Bottom-left message stack.
+    for (auto const& line : state.lines) {
+        bool hovered = false;
+        if (line.hasUrl && io.MousePos.x >= line.x && io.MousePos.x <= line.x + line.w &&
+            io.MousePos.y >= line.y && io.MousePos.y <= line.y + line.h) {
+            hovered = true;
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        }
+        DrawJavaChatLine(dl, font, fontSize, line, hovered);
+    }
+}
+
+// Slim 12px bottom input bar with Brigadier syntax coloring.
+void DrawJavaChatInputBar(bool menuOpen) {
+    const ImGuiIO& io = ImGui::GetIO();
+    if (!sdk::IsJavaChatEnabled() || !input::IsInWorld()) {
+        return;
+    }
+    if (!g_JavaChatInputOpen && !menuOpen) {
+        return;
+    }
+
+    const float barH = Px(java_chat::kInputBarHeight);
+    const float barW = Px(520.0f);
+    const float x = Px(4.0f);
+    const float y = io.DisplaySize.y - Px(40.0f) - barH - Px(4.0f);
+
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    dl->AddRectFilled(ImVec2(x, y), ImVec2(x + barW, y + barH), IM_COL32(0, 0, 0, 180), Px(4.0f));
+    dl->AddRect(ImVec2(x, y), ImVec2(x + barW, y + barH), Col(ImVec4(1,1,1,0.4f)), Px(4.0f), 0, Px(1.0f));
+
+    // Syntax-colored preview of the input.
+    std::string colored = java_chat::formatJavaCommandSyntax(g_JavaChatInputText, {}, false, false);
+    ImFont* font = HudValueFont();
+    const float fontSize = barH * 0.9f;
+    // Simple single-line render (no wrap) - colored text.
+    size_t i = 0;
+    float cx = x + Px(6.0f);
+    float cy = y + (barH - fontSize) * 0.5f;
+    ImVec4 curCol(1,1,1,1);
+    while (i < colored.size()) {
+        size_t sl = 0; char c = 0;
+        if (java_chat::isSectionCodeAt(colored, i, sl, c)) {
+            char lo = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (java_chat::isColorCode(lo)) curCol = JavaChatSectionColor(lo);
+            i += sl;
+            continue;
+        }
+        size_t j = i;
+        while (j < colored.size()) { size_t s2=0; char cc=0; if (java_chat::isSectionCodeAt(colored,j,s2,cc)) break; ++j; }
+        std::string_view run = colored.substr(i, j-i);
+        dl->AddText(font, fontSize, ImVec2(cx, cy), ImGui::ColorConvertFloat4ToU32(curCol), std::string(run).c_str());
+        cx += font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, std::string(run).c_str()).x;
+        i = j;
+    }
+
+    // Caret.
+    if (g_JavaChatInputOpen) {
+        dl->AddLine(ImVec2(cx, cy), ImVec2(cx, cy + fontSize), IM_COL32(255,255,255,255), Px(1.0f));
+    }
+
+    // Input capture (only when ClickGUI closed).
+    if (g_JavaChatInputOpen && !menuOpen) {
+        ImGui::SetNextWindowPos(ImVec2(x, y));
+        ImGui::SetNextWindowSize(ImVec2(barW, barH));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0,0,0,0));
+        ImGui::Begin("##java_chat_input", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
+        ImGui::SetCursorScreenPos(ImVec2(x + Px(6.0f), y + Px(1.0f)));
+        bool captured = false;
+        if (ImGui::InputText("##java_chat_input_text", &g_JavaChatInputText,
+                             ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackAlways,
+                             nullptr, (void*)&captured)) {
+            // Enter pressed: send.
+            std::string txt = g_JavaChatInputText;
+            if (!txt.empty()) {
+                sdk::SendJavaChatText(txt);
+            }
+            g_JavaChatInputOpen = false;
+            g_JavaChatInputText.clear();
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            g_JavaChatInputOpen = false;
+            g_JavaChatInputText.clear();
+        }
+        ImGui::End();
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(2);
+    }
+}
+
+// ClickGUI settings for the Java Chat card.
+void DrawJavaChatSettings(const CardGeometry& geo) {
+    if (!geo.settingsOpen) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* labelFont = LabelFont();
+    ImFont* smallFont = SmallFont();
+    const float x = geo.settingsMin.x + Px(12.0f);
+    const float width = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
+    float y = geo.settingsMin.y + Px(12.0f);
+
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
+    y += Px(20.0f);
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted),
+                "Java Edition style chat overlay with § colors, duplicate compaction, timestamps, and search.",
+                nullptr, width);
+    y += Px(34.0f);
+
+    float widthVal = sdk::GetJavaChatWidth();
+    char value[16] = {};
+    std::snprintf(value, sizeof(value), "%.0f px", static_cast<double>(widthVal));
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Chat Width", value);
+    y += Px(16.0f);
+    if (PillSliderFloat("##java_chat_width", ImVec2(x, y), width, &widthVal, 240.0f, 520.0f)) {
+        sdk::SetJavaChatWidth(widthVal);
+    }
+    y += Px(32.0f);
+
+    float opacity = sdk::GetJavaChatOpacity();
+    std::snprintf(value, sizeof(value), "%.0f%%", static_cast<double>(opacity * 100.0));
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Background Opacity", value);
+    y += Px(16.0f);
+    if (PillSliderFloat("##java_chat_opacity", ImVec2(x, y), width, &opacity, 0.0f, 1.0f)) {
+        sdk::SetJavaChatOpacity(opacity);
+    }
+    y += Px(32.0f);
+
+    DrawCrosshairToggleRow(dl, x, y, width, "##java_chat_compact", "Compact Duplicates [xN]",
+                           sdk::IsJavaChatCompactDuplicates(), &g_JavaChatAnim,
+                           &sdk::SetJavaChatCompactDuplicates);
+    y += Px(32.0f);
+    DrawCrosshairToggleRow(dl, x, y, width, "##java_chat_timestamps", "Show Timestamps [HH:MM]",
+                           sdk::IsJavaChatShowTimestamps(), &g_JavaChatAnim,
+                           &sdk::SetJavaChatShowTimestamps);
+    y += Px(32.0f);
+    DrawCrosshairToggleRow(dl, x, y, width, "##java_chat_clear", "Clear History on World Switch",
+                           sdk::IsJavaChatClearHistoryOnWorldSwitch(), &g_JavaChatAnim,
+                           &sdk::SetJavaChatClearHistoryOnWorldSwitch);
+}
+
+void DrawJavaChatPreview(ImDrawList* dl, const CardGeometry& geo, bool inWorld) {
+    const bool enabled = sdk::IsJavaChatEnabled();
+    const float previewH = geo.previewMax.y - geo.previewMin.y;
+    const float cx = (geo.previewMin.x + geo.previewMax.x) * 0.5f;
+    const float cy = geo.previewMin.y + previewH * 0.35f;
+
+    ImFont* font = ValueMidFont();
+    const float fontSize = std::max(12.0f, Px(15.0f) * (enabled ? 1.0f : 0.5f));
+    char line1[48] = {};
+    std::snprintf(line1, sizeof(line1), "\xC2\xA7" "a<Steve> \xC2\xA7" "fHello, world!");
+    const ImVec2 t1 = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, line1);
+    dl->AddText(font, fontSize, ImVec2(cx - t1.x * 0.5f, cy - t1.y * 0.5f),
+                Col(ImVec4(1,1,1, enabled ? 0.9f : 0.4f)), line1);
+    char line2[48] = {};
+    std::snprintf(line2, sizeof(line2), "\xC2\xA7" "c[Server] \xC2\xA7" "7[x3]");
+    const ImVec2 t2 = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, line2);
+    dl->AddText(font, fontSize, ImVec2(cx - t2.x * 0.5f, cy + t1.y * 0.6f),
+                Col(ImVec4(1,1,1, enabled ? 0.7f : 0.3f)), line2);
+
+    const char* status = !enabled ? "Java Chat" : (!inWorld ? "World only" : "Chat mirroring");
+    ImFont* previewFont = PreviewTitleFont();
+    DrawCenteredText(dl, previewFont, previewFont->FontSize,
+                     ImVec2(geo.previewMin.x, geo.previewMin.y + previewH * 0.72f), geo.previewMax,
+                     !enabled ? Col(kMuted) : (inWorld ? Col(Accent()) : Col(ImVec4(0.96f, 0.72f, 0.38f, 0.92f))),
+                     status);
+}
+
+void DrawCrosshairEditor() {
 
 ImVec4 ComboCounterValueColor(int combo) {
     if (combo >= 10) {
@@ -3455,6 +3744,18 @@ void DrawPerformanceTab() {
             (!blurOn || strength <= 0) ? disabledColor : (bypassedForMenu ? worldOnlyColor : Accent());
         DrawApiCardToggleRow(blurMin, blurSize, "##motion_blur_toggle", &render::IsMotionBlurEnabled,
                              &render::SetMotionBlurEnabled, &g_MotionBlurAnim, status, statusColor);
+    }
+
+    // ---- FPS Boost card -------------------------------------------------------
+    {
+        const char* fpsBoostKey = "fps_boost_enabled";
+        const ImVec2 fpsBoostMin(blurMin.x + cardW + gap, blurMin.y);
+        const ImVec2 fpsBoostSize((width - cardW - gap) * 0.5f - gap, CardHeightForSettings(fpsBoostKey, kInfoPanelH));
+        CardGeometry fpsBoostGeo = DrawModuleCardShell(dl, fpsBoostMin, fpsBoostSize, fpsBoostKey, "FPS Boost",
+                         "Entity culling + VSync unlock + FPS limiter", kInfoPanelH);
+        if (fpsBoostGeo.settingsOpen) {
+            DrawFpsBoostWidget(dl, fpsBoostMin, fpsBoostSize, fpsBoostKey, kInfoPanelH);
+        }
     }
 
     const float bottom = std::max(row1Bottom, blurMin.y + blurSize.y);
