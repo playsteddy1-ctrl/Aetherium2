@@ -8,6 +8,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include "sdk/java_chat/chat_history.h"
 #include <string_view>
 #include <utility>
 #include <vector>

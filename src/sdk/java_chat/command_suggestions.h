@@ -6,6 +6,7 @@
 // Adapted from sh-ayu/JavaChat/src/core/CommandSuggestions.{h,cpp} (MIT License, 2026).
 
 #include "sdk/java_chat/chat_formatter.h"
+#include "sdk/java_chat/chat_history.h"
 
 #include <cstddef>
 #include <optional>
