@@ -135,5 +135,6 @@ bool ShouldCullActor(void* actor, bool& behind);
 
 bool FpsPacerShouldPresent();
 void FpsPacerReset();
+UINT AdjustSyncInterval(UINT syncInterval);
 
 } // namespace aetherium::sdk
