@@ -527,4 +527,5 @@ void FpsPacerReset() {
     g_PacerLastPresentMs.store(0);
 }
 
+} // namespace // anonymous
 } // namespace aetherium::sdk
