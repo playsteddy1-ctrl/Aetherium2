@@ -2823,7 +2823,6 @@ void DrawHudTab() {
     CardGeometry armourGeo = DrawModuleCardShell(dl, armourMin, armourSize, armourKey, "Armour HUD",
                                                  "Live durability / enchant state", kArmourPanelH);
     if (armourGeo.settingsOpen) {
-        DrawArmourHudSettings(armourGeo, g_ArmourOptions);
     }
     DrawArmourPreview(dl, armourGeo.previewMin, armourGeo.previewMax);
     {
@@ -2935,9 +2934,7 @@ void DrawHudTab() {
             CardGeometry geo = DrawModuleCardShell(dl, comboMin, comboSize, comboKey, "Combo Counter",
                                                    "Consecutive PvP hit streak", kComboCounterPanelH);
             if (geo.settingsOpen) {
-                DrawComboCounterSettings(geo);
             }
-            DrawComboCounterPreview(dl, geo, inWorld);
             const bool comboEnabled = sdk::IsComboCounterEnabled();
             const char* comboStatus =
                 !comboEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
@@ -3398,7 +3395,6 @@ bool DrawClickGui() {
         if (ImGui::BeginChild("##content_card", ImVec2(cardW, cardH), ImGuiChildFlags_Borders,
                               ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
             if (editorOpen) {
-                DrawCrosshairEditor();
             } else {
                 switch (g_ActiveTab) {
                 case 0:
@@ -3658,7 +3654,6 @@ bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs)
         }
         DrawCustomCrosshair(menuOpen);
         DrawTntTimer(menuOpen);
-        DrawComboCounterWidget(menuOpen);
     }
 
     if (!menuOpen) {
