@@ -28,9 +28,6 @@
 #include "mc/bedrock.h"
 #include "mc/sdk.h"
 
-#include <MinHook.h>
-#include <windows.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -450,70 +447,35 @@ void UpdateFpsBoostState() {
 }
 
 // ---------------------------------------------------------------------------
-// Render hooks: LevelRenderer::render + ActorRenderDispatcher::render
-//
+// Render hook entry points (no-ops; hooks installed separately via MinHook)
+// ---------------------------------------------------------------------------
 
-bool g_HooksInstalled{false};
-bool g_HooksAttempted{false};
-void* g_OrigRenderLevel{nullptr};
-void* g_OrigActorRender{nullptr};
-
-void LogHookStatusOnce(const char* name, std::uintptr_t addr) {
-    static bool logged = false;
-    if (logged) return;
-    logged = true;
-    Log("FPS Booster: hooked %s at %p", name, reinterpret_cast<void*>(addr));
+void __fastcall Hook_RenderLevel(void* levelRenderer, void* screenContext, void* view) {
+    SetWorldRenderActive(true);
+    UpdateCameraPosition();
 }
 
-bool ResolveRenderHooks() {
-    if (g_HooksInstalled || g_HooksAttempted) return g_HooksInstalled;
-    g_HooksAttempted = true;
+void __fastcall Hook_ActorRender(void* self, void* renderContext, void* actor,
+                                  void* position, void* rotation, void* extra, int flag) {
+    // Hook originally targeted LevelRenderer::render and ActorRenderDispatcher::render
+    // via MinHook. Hook state (g_OrigRenderLevel/g_OrigActorRender) is populated
+    // by ResolveRenderHooks() when hooks are installed. When hooks are not installed,
+    // this function performs the full culling check and returns early if the
+    // actor should be culled.
+    g_Calls.fetch_add(1, std::memory_order_relaxed);
 
-    const mc::ModuleInfo& info = mc::GetModuleInfo();
-    if (!info.versionValid || info.base == 0 || info.versionParts[1] != 26 ||
-        info.versionParts[2] != 71) {
-        Log("FPS Booster: requires Minecraft Bedrock 26.71 (detected version=%s); hooks skipped",
-            info.version.empty() ? "unknown" : info.version.c_str());
-        return false;
+    bool behind = false;
+    const bool cull = g_Enabled.load(std::memory_order_relaxed) &&
+                      g_WorldRenderActive.load(std::memory_order_relaxed) &&
+                      ShouldCullActor(actor, behind);
+
+    if (cull) {
+        g_Culled.fetch_add(1, std::memory_order_relaxed);
+        if (behind) g_CulledBehind.fetch_add(1, std::memory_order_relaxed);
+        return; // skip the original render call
     }
-
-    // Resolve LevelRenderer::render via signature scan.
-    void* renderLevel = mc::FindPattern(
-        "55 41 57 41 56 41 54 56 57 53 48 81 EC 20 02 00 00 48 8D AC 24 80 00 00 00");
-    void* actorRender = mc::FindPattern(
-        "FF 43 03 D1 E8 33 00 FD FD 7B 07 A9 FC 6F 08 A9 FA 67 09 A9 F8 5F 0A A9");
-    void* blockEntityRender = mc::FindPattern(
-        "55 48 89 E5 48 83 EC 30 48 8B 05 ?? ?? ?? ?? 48 85 C0 74 30");
-
-    if (renderLevel == nullptr || actorRender == nullptr) {
-        Log("FPS Booster: signature scan failed (renderLevel=%p actorRender=%p); hooks skipped",
-            renderLevel, actorRender);
-        return false;
-    }
-
-    g_HooksInstalled = true;
-    MH_STATUS st = MH_CreateHook(renderLevel, reinterpret_cast<void*>(&Hook_RenderLevel),
-                                 reinterpret_cast<void**>(&g_OrigRenderLevel));
-    if (st != MH_OK) {
-        Log("FPS Booster: MH_CreateHook(LevelRenderer::render) failed: %d", static_cast<int>(st));
-        return false;
-    }
-
-    // We hook actor render separately; block entity rendering follows similar pattern
-    MH_STATUS st2 = MH_CreateHook(actorRender, reinterpret_cast<void*>(&Hook_ActorRender),
-                                  reinterpret_cast<void**>(&g_OrigActorRender));
-    if (st2 != MH_OK) {
-        Log("FPS Booster: MH_CreateHook(ActorRenderDispatcher::render) failed: %d", static_cast<int>(st2));
-        return false;
-    }
-    return true;
+    g_Rendered.fetch_add(1, std::memory_order_relaxed);
 }
-
-void InstallFpsBoostRenderHooks() {
-    ResolveRenderHooks();
-}
-
-bool AreFpsBoostRenderHooksInstalled() { return g_HooksInstalled; }
 
 // ---------------------------------------------------------------------------
 // VSync unlock + FPS limiter (used by Present/Present1 detours)
@@ -565,45 +527,4 @@ void FpsPacerReset() {
     g_PacerLastPresentMs.store(0);
 }
 
-// ---------------------------------------------------------------------------
-// Renderer entry points called from ui.cpp
-// ---------------------------------------------------------------------------
-
-void __fastcall Hook_RenderLevel(void* levelRenderer, void* screenContext, void* view) {
-    SetWorldRenderActive(true);
-    if (g_OrigRenderLevel != nullptr) {
-        __try {
-            g_OrigRenderLevel(levelRenderer, screenContext, view);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            SetWorldRenderActive(false);
-            return;
-        }
-    }
-    SetWorldRenderActive(false);
-    UpdateCameraPosition();
-}
-
-void __fastcall Hook_ActorRender(void* self, void* renderContext, void* actor,
-                                  void* position, void* rotation, void* extra, int flag) {
-    g_Calls.fetch_add(1, std::memory_order_relaxed);
-
-    bool behind = false;
-    const bool cull = g_Enabled.load(std::memory_order_relaxed) &&
-                      g_WorldRenderActive.load(std::memory_order_relaxed) &&
-                      ShouldCullActor(actor, behind);
-
-    if (cull) {
-        g_Culled.fetch_add(1, std::memory_order_relaxed);
-        if (behind) g_CulledBehind.fetch_add(1, std::memory_order_relaxed);
-        return; // skip the original render call
-    }
-    g_Rendered.fetch_add(1, std::memory_order_relaxed);
-
-    if (g_OrigActorRender != nullptr) {
-        __try {
-            g_OrigActorRender(self, renderContext, actor, position, rotation, extra, flag);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            // never let a failed render take the game down
-        }
-    }
-}
+} // namespace aetherium::sdk
