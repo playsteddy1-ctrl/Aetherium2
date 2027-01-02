@@ -27,9 +27,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 namespace aetherium::sdk {
@@ -282,6 +284,8 @@ void LogGamemodeResolved(void* gm, std::uintptr_t attackSlot) {
         reinterpret_cast<void*>(attackSlot));
 }
 
+void __fastcall Hook_GameModeAttack(void* gm, void* actor);
+
 bool InstallGamemodeHook() {
     if (g_HookInstalled || g_HookAttempted) {
         return g_HookInstalled;
@@ -313,7 +317,7 @@ bool InstallGamemodeHook() {
     }
     g_Gamemode = gm;
     g_HookInstalled = true;
-    LogGamemodeResolved(gm, attackSlot);
+    LogGamemodeResolved(gm, reinterpret_cast<std::uintptr_t>(attackSlot));
     return true;
 }
 
