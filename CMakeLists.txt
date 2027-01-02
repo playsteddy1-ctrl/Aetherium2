@@ -103,6 +103,7 @@ add_library(Aetherium SHARED
     src/mc/modules/better_hunger.cpp
     src/sdk/block_outlines.cpp
     src/sdk/block_outlines_stub.asm
+    src/sdk/crosshair.cpp
     src/sdk/fullbright.cpp
 )
 

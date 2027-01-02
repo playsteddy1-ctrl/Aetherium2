@@ -10,6 +10,7 @@
 #include "mc/module.h"
 #include "render/motion_blur.h"
 #include "sdk/block_outlines.h"
+#include "sdk/crosshair.h"
 #include "sdk/fullbright.h"
 #include "ui.h"
 
@@ -1695,6 +1696,7 @@ void RenderOverlay(IDXGISwapChain3* pSwapChain3) {
     input::UpdateGameplayState();
     input::UpdateToggle();
     sdk::UpdateFullbrightHotkey();
+    sdk::UpdateCrosshairState();
     input::EnforceOpenState();
 
     if (g_Ov.backBuffers == nullptr || backBufferIndex >= g_Ov.bufferCount) {

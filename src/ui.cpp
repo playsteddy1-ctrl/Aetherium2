@@ -10,6 +10,7 @@
 #include "mc/modules/modules.h"
 #include "render/motion_blur.h"
 #include "sdk/block_outlines.h"
+#include "sdk/crosshair.h"
 #include "sdk/fullbright.h"
 
 #include "imgui.h"
@@ -171,6 +172,24 @@ float g_BlockOutlinesChromaAnim = 0.0f;
 float g_FullbrightAnim = 0.0f;
 bool g_FullbrightBinding = false;
 bool g_FullbrightKeyWasDown[256] = {};
+// Custom Crosshair card animations plus the dedicated pixel-editor state.
+float g_CrosshairAnim = 0.0f;
+float g_CrosshairHideVanillaAnim = 1.0f;
+float g_CrosshairThirdPersonAnim = 0.0f;
+float g_CrosshairAttackScaleAnim = 0.0f;
+bool g_CrosshairEditorOpen = false;
+struct CrosshairEditorState {
+    float brushColor[4] = { 239.0f / 255.0f, 68.0f / 255.0f, 68.0f / 255.0f, 1.0f };
+    bool mirrorX = false;
+    bool mirrorY = false;
+    bool radialFour = false;
+    bool eyedropper = false;
+    bool strokeActive = false;
+    bool strokeErase = false;
+    int strokeLastX = -1;
+    int strokeLastY = -1;
+};
+CrosshairEditorState g_CrosshairEditor;
 // Live HUD metrics sampled once per rendered frame in DrawFrame().
 int g_DisplayFps = 0;
 int g_CpsLeft = 0;
@@ -197,6 +216,7 @@ constexpr float kGlassPanelH = 70.0f;
 constexpr float kMotionBlurPanelH = 156.0f;
 constexpr float kBlockOutlinesPanelH = 534.0f;
 constexpr float kFullbrightPanelH = 224.0f;
+constexpr float kCrosshairPanelH = 224.0f;
 constexpr float kArmourPanelH = 613.0f;
 
 bool IsSettingsOpen(const char* key) {
@@ -2292,6 +2312,579 @@ void DrawSettingLabel(ImDrawList* dl, const ImVec2& pos, float width, const char
     }
 }
 
+// ---------------------------------------------------------------------------
+// Custom Crosshair (PvP tab + dedicated editor view)
+// ---------------------------------------------------------------------------
+
+std::uint32_t PackCrosshairBrush(const float rgba[4]) {
+    auto channel = [](float value) -> std::uint32_t {
+        return static_cast<std::uint32_t>(std::lround(std::clamp(value, 0.0f, 1.0f) * 255.0f));
+    };
+    const std::uint32_t r = channel(rgba[0]);
+    const std::uint32_t g = channel(rgba[1]);
+    const std::uint32_t b = channel(rgba[2]);
+    const std::uint32_t a = channel(rgba[3]);
+    if (a == 0u) {
+        return 0u;
+    }
+    return (r << 24) | (g << 16) | (b << 8) | a;
+}
+
+void UnpackCrosshairColor(std::uint32_t pixel, float out[4]) {
+    out[0] = static_cast<float>((pixel >> 24) & 0xFFu) / 255.0f;
+    out[1] = static_cast<float>((pixel >> 16) & 0xFFu) / 255.0f;
+    out[2] = static_cast<float>((pixel >> 8) & 0xFFu) / 255.0f;
+    out[3] = static_cast<float>(pixel & 0xFFu) / 255.0f;
+}
+
+// Draws the 15 x 15 grid centered at (centerX, centerY) using pixel-snapped
+// square quads with no anti-aliasing or texture filtering.
+void DrawCrosshairGridAt(ImDrawList* dl, const sdk::CrosshairGrid& grid, float centerX, float centerY, float cell,
+                         float alphaMultiplier = 1.0f) {
+    const int n = sdk::kCrosshairGridSize;
+    const float total = cell * static_cast<float>(n);
+    const float left = std::floor(centerX - total * 0.5f + 0.5f);
+    const float top = std::floor(centerY - total * 0.5f + 0.5f);
+    for (int y = 0; y < n; ++y) {
+        for (int x = 0; x < n; ++x) {
+            const std::uint32_t pixel = grid[static_cast<std::size_t>(y * n + x)];
+            const std::uint32_t rawAlpha = pixel & 0xFFu;
+            if (rawAlpha == 0u) {
+                continue;
+            }
+            const int a = static_cast<int>(std::lround(static_cast<float>(rawAlpha) * alphaMultiplier));
+            if (a <= 0) {
+                continue;
+            }
+            const int r = static_cast<int>((pixel >> 24) & 0xFFu);
+            const int g = static_cast<int>((pixel >> 16) & 0xFFu);
+            const int b = static_cast<int>((pixel >> 8) & 0xFFu);
+            const float x0 = left + static_cast<float>(x) * cell;
+            const float y0 = top + static_cast<float>(y) * cell;
+            dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + cell, y0 + cell),
+                              IM_COL32(r, g, b, static_cast<int>(std::clamp(a, 0, 255))));
+        }
+    }
+}
+
+void DrawCrosshairToggleRow(ImDrawList* dl, float x, float y, float width, const char* id, const char* label,
+                            bool value, float* animation, void (*setter)(bool)) {
+    const float rowHeight = Px(kCardSwitchHeight);
+    ImFont* font = SmallFont();
+    dl->AddText(font, font->FontSize,
+                ImVec2(x, y + (rowHeight - font->FontSize) * 0.5f - Px(0.5f)), Col(kSilver), label);
+    const float switchW = Px(64.0f);
+    const float switchH = Px(28.0f);
+    ImGui::SetCursorScreenPos(ImVec2(x + width - switchW, y));
+    bool next = value;
+    if (ToggleSwitch(id, &next, animation)) {
+        if (setter != nullptr) {
+            setter(next);
+        }
+    }
+}
+
+void DrawCrosshairSettings(const CardGeometry& geo) {
+    if (!geo.settingsOpen) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* labelFont = LabelFont();
+    ImFont* smallFont = SmallFont();
+    const float x = geo.settingsMin.x + Px(12.0f);
+    const float width = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
+    float y = geo.settingsMin.y + Px(12.0f);
+
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
+    y += Px(20.0f);
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted),
+                "Paints a 15 x 15 RGBA crosshair rendered natively, with optional vanilla crosshair hiding.",
+                nullptr, width);
+    y += Px(34.0f);
+
+    float pixelSize = sdk::GetCrosshairPixelSize();
+    char value[16] = {};
+    std::snprintf(value, sizeof(value), "%.1fx", static_cast<double>(pixelSize));
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Pixel size", value);
+    y += Px(16.0f);
+    if (PillSliderFloat("##crosshair_card_size", ImVec2(x, y), width, &pixelSize, sdk::kCrosshairMinPixelSize,
+                        sdk::kCrosshairMaxPixelSize)) {
+        sdk::SetCrosshairPixelSize(pixelSize);
+    }
+    y += Px(32.0f);
+
+    DrawCrosshairToggleRow(dl, x, y, width, "##crosshair_card_hide", "Hide Vanilla Crosshair",
+                           sdk::IsCrosshairHideVanillaEnabled(), &g_CrosshairHideVanillaAnim,
+                           &sdk::SetCrosshairHideVanillaEnabled);
+    y += Px(32.0f);
+    DrawCrosshairToggleRow(dl, x, y, width, "##crosshair_card_third", "Show in Third Person",
+                           sdk::IsCrosshairShowInThirdPerson(), &g_CrosshairThirdPersonAnim,
+                           &sdk::SetCrosshairShowInThirdPerson);
+    y += Px(32.0f);
+    DrawCrosshairToggleRow(dl, x, y, width, "##crosshair_card_attack", "Dynamic Attack Scale",
+                           sdk::IsCrosshairDynamicAttackScaleEnabled(), &g_CrosshairAttackScaleAnim,
+                           &sdk::SetCrosshairDynamicAttackScaleEnabled);
+}
+
+void DrawCrosshairPreview(ImDrawList* dl, const CardGeometry& geo) {
+    const bool enabled = sdk::IsCrosshairEnabled();
+    const sdk::CrosshairGrid grid = sdk::GetCrosshairGrid();
+    const float cell = std::clamp(std::round(sdk::GetCrosshairPixelSize()), sdk::kCrosshairMinPixelSize,
+                                  sdk::kCrosshairMaxPixelSize);
+    const float cx = (geo.previewMin.x + geo.previewMax.x) * 0.5f;
+    const float cy = (geo.previewMin.y + geo.previewMax.y) * 0.5f;
+    DrawCrosshairGridAt(dl, grid, cx, cy, cell, enabled ? 1.0f : 0.45f);
+}
+
+void DrawCrosshairCardFooter(const ImVec2& cardMin, const ImVec2& cardSize, bool inWorld) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* body = SmallFont();
+    const float rowH = Px(kCardSwitchHeight);
+    const ImVec2 rowPos(cardMin.x + Px(14.0f), cardMin.y + cardSize.y - Px(kCardBottomPad) - rowH);
+    const ImVec2 editSize(Px(72.0f), rowH);
+    const ImVec2 editMin(cardMin.x + cardSize.x - Px(14.0f) - editSize.x, rowPos.y);
+
+    const bool enabled = sdk::IsCrosshairEnabled();
+    const ImVec4 disabledColor(0.84f, 0.88f, 0.94f, 0.42f);
+    const ImVec4 worldOnlyColor(0.96f, 0.72f, 0.38f, 0.92f);
+    const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
+    const ImVec4 statusColor = !enabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
+    const ImVec2 statusSize = body->CalcTextSizeA(body->FontSize, FLT_MAX, 0.0f, status);
+    dl->AddText(body, body->FontSize,
+                ImVec2(editMin.x - Px(10.0f) - statusSize.x, rowPos.y + (rowH - statusSize.y) * 0.5f),
+                Col(statusColor), status);
+
+    ImGui::SetCursorScreenPos(rowPos);
+    bool nextEnabled = enabled;
+    if (ToggleSwitch("##crosshair_toggle", &nextEnabled, &g_CrosshairAnim)) {
+        sdk::SetCrosshairEnabled(nextEnabled);
+    }
+
+    ImGui::PushID("##crosshair_edit_button");
+    ImGui::SetCursorScreenPos(editMin);
+    const bool clicked = ImGui::InvisibleButton("##edit", editSize);
+    const bool hovered = ImGui::IsItemHovered();
+    const bool held = ImGui::IsItemActive();
+    ImGui::PopID();
+    if (hovered) {
+        ImGui::SetTooltip("Open the 15 x 15 crosshair pixel editor");
+    }
+
+    const ImVec4 crimson(0.937f, 0.267f, 0.267f, 1.0f); // #EF4444 Origami Crimson
+    const ImVec4 crimsonHover(0.973f, 0.443f, 0.443f, 1.0f);
+    const float rounding = rowH * 0.5f;
+    if (hovered || held) {
+        dl->AddRectFilled(ImVec2(editMin.x - Px(2.0f), editMin.y - Px(2.0f)),
+                          ImVec2(editMin.x + editSize.x + Px(2.0f), editMin.y + editSize.y + Px(2.0f)),
+                          Col(crimson, 0.18f), rounding + Px(2.0f));
+    }
+    dl->AddRectFilled(editMin, Add(editMin, editSize), Col((hovered || held) ? crimsonHover : crimson), rounding);
+    dl->AddRect(editMin, Add(editMin, editSize), Col(ImVec4(1.0f, 1.0f, 1.0f, 0.30f)), rounding, 0, Px(1.0f));
+    ImFont* editFont = LabelFont();
+    const ImVec2 editTs = editFont->CalcTextSizeA(editFont->FontSize, FLT_MAX, 0.0f, "Edit");
+    dl->AddText(editFont, editFont->FontSize,
+                ImVec2(editMin.x + (editSize.x - editTs.x) * 0.5f,
+                       editMin.y + (editSize.y - editTs.y) * 0.5f - Px(0.5f)),
+                Col(ImVec4(1.0f, 1.0f, 1.0f, 0.97f)), "Edit");
+
+    if (clicked) {
+        g_FullbrightBinding = false;
+        g_CrosshairEditorOpen = true;
+        g_CrosshairEditor.strokeActive = false;
+        g_CrosshairEditor.strokeErase = false;
+        g_CrosshairEditor.strokeLastX = -1;
+        g_CrosshairEditor.strokeLastY = -1;
+    }
+}
+
+void DrawCrosshairEditor() {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* labelFont = LabelFont();
+    ImFont* smallFont = SmallFont();
+    ImFont* titleFont = TitleFont();
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const float width = avail.x;
+    const float height = avail.y;
+
+    ImGui::SetCursorScreenPos(origin);
+    if (OptionChip("##crosshair_editor_back", "< Back", false, ImVec2(Px(84.0f), Px(28.0f)))) {
+        g_CrosshairEditorOpen = false;
+        g_CrosshairEditor.strokeActive = false;
+        g_CrosshairEditor.strokeErase = false;
+        g_CrosshairEditor.strokeLastX = -1;
+        g_CrosshairEditor.strokeLastY = -1;
+        return;
+    }
+    const float headerX = origin.x + Px(96.0f);
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(headerX, origin.y), Col(Accent(), 0.90f),
+                "PVP  /  CUSTOM CROSSHAIR");
+    dl->AddText(titleFont, titleFont->FontSize, ImVec2(headerX, origin.y + Px(16.0f)), Col(kSilver),
+                "Crosshair Editor");
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(headerX, origin.y + Px(44.0f)), Col(kMuted),
+                "Left click paints, right click erases, middle click picks a colour. Changes save automatically.");
+
+    const float workspaceTop = origin.y + Px(68.0f);
+    const float workspaceH = std::max(Px(200.0f), origin.y + height - workspaceTop - Px(2.0f));
+    const float gap = Px(16.0f);
+    const float panelW = std::clamp(width * 0.38f, Px(250.0f), Px(330.0f));
+    const float canvasAreaW = std::max(Px(120.0f), width - panelW - gap);
+    const float sideLimit = std::min(canvasAreaW, workspaceH);
+    const float minCell = std::max(8.0f, std::floor(Px(10.0f)));
+    const float maxCell = std::max(minCell, std::floor(Px(32.0f)));
+    const float cell = std::clamp(std::floor(sideLimit / static_cast<float>(sdk::kCrosshairGridSize)), minCell, maxCell);
+    const float side = cell * static_cast<float>(sdk::kCrosshairGridSize);
+    const ImVec2 canvasMin(origin.x + (canvasAreaW - side) * 0.5f, workspaceTop + (workspaceH - side) * 0.5f);
+    const ImVec2 canvasMax(canvasMin.x + side, canvasMin.y + side);
+    const ImVec2 panelMin(origin.x + width - panelW, workspaceTop);
+    const ImVec2 panelMax(origin.x + width, workspaceTop + workspaceH);
+
+    // ---- Pixel canvas ------------------------------------------------------
+    sdk::CrosshairGrid grid = sdk::GetCrosshairGrid();
+
+    dl->AddRectFilled(canvasMin, canvasMax, Col(kCardInner, 0.96f), Px(4.0f));
+    for (int y = 0; y < sdk::kCrosshairGridSize; ++y) {
+        for (int x = 0; x < sdk::kCrosshairGridSize; ++x) {
+            const ImU32 check = ((x + y) & 1) == 0 ? IM_COL32(42, 47, 58, 255) : IM_COL32(30, 34, 42, 255);
+            const float x0 = canvasMin.x + static_cast<float>(x) * cell;
+            const float y0 = canvasMin.y + static_cast<float>(y) * cell;
+            dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + cell, y0 + cell), check);
+        }
+    }
+
+    ImGui::SetCursorScreenPos(canvasMin);
+    ImGui::InvisibleButton("##crosshair_canvas", ImVec2(side, side),
+                           ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight |
+                               ImGuiButtonFlags_MouseButtonMiddle);
+    const bool canvasItemHovered = ImGui::IsItemHovered();
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    int hoverX = -1;
+    int hoverY = -1;
+    if (mouse.x >= canvasMin.x && mouse.x < canvasMax.x && mouse.y >= canvasMin.y && mouse.y < canvasMax.y) {
+        hoverX = std::clamp(static_cast<int>((mouse.x - canvasMin.x) / cell), 0, sdk::kCrosshairGridSize - 1);
+        hoverY = std::clamp(static_cast<int>((mouse.y - canvasMin.y) / cell), 0, sdk::kCrosshairGridSize - 1);
+    }
+    const bool canvasHovered = canvasItemHovered && hoverX >= 0 && hoverY >= 0;
+    if (canvasHovered) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    }
+
+    const bool leftDown = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    const bool rightDown = ImGui::IsMouseDown(ImGuiMouseButton_Right);
+    auto pickColor = [&](int x, int y) {
+        if (x < 0 || x >= sdk::kCrosshairGridSize || y < 0 || y >= sdk::kCrosshairGridSize) {
+            return;
+        }
+        UnpackCrosshairColor(grid[static_cast<std::size_t>(y * sdk::kCrosshairGridSize + x)],
+                             g_CrosshairEditor.brushColor);
+    };
+
+    if (canvasHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
+        pickColor(hoverX, hoverY);
+    }
+    if (canvasHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && g_CrosshairEditor.eyedropper) {
+        pickColor(hoverX, hoverY);
+        g_CrosshairEditor.eyedropper = false;
+    }
+
+    bool gridChanged = false;
+    auto paintCell = [&](int x, int y, bool erase) {
+        if (x < 0 || x >= sdk::kCrosshairGridSize || y < 0 || y >= sdk::kCrosshairGridSize) {
+            return;
+        }
+        const std::uint32_t color = erase ? 0u : PackCrosshairBrush(g_CrosshairEditor.brushColor);
+        auto put = [&](int px, int py) {
+            if (px < 0 || px >= sdk::kCrosshairGridSize || py < 0 || py >= sdk::kCrosshairGridSize) {
+                return;
+            }
+            grid[static_cast<std::size_t>(py * sdk::kCrosshairGridSize + px)] =
+                (color & 0xFFu) == 0u ? 0u : color;
+        };
+        const bool mx = g_CrosshairEditor.mirrorX || g_CrosshairEditor.radialFour;
+        const bool my = g_CrosshairEditor.mirrorY || g_CrosshairEditor.radialFour;
+        put(x, y);
+        if (mx) {
+            put(sdk::kCrosshairGridSize - 1 - x, y);
+        }
+        if (my) {
+            put(x, sdk::kCrosshairGridSize - 1 - y);
+        }
+        if (mx && my) {
+            put(sdk::kCrosshairGridSize - 1 - x, sdk::kCrosshairGridSize - 1 - y);
+        }
+        gridChanged = true;
+    };
+    auto paintLine = [&](int x0, int y0, int x1, int y1, bool erase) {
+        int dx = std::abs(x1 - x0);
+        int sx = x0 < x1 ? 1 : -1;
+        int dy = -std::abs(y1 - y0);
+        int sy = y0 < y1 ? 1 : -1;
+        int err = dx + dy;
+        int steps = 0;
+        while (steps++ < 64) {
+            paintCell(x0, y0, erase);
+            if (x0 == x1 && y0 == y1) {
+                break;
+            }
+            const int e2 = 2 * err;
+            if (e2 >= dy) {
+                err += dy;
+                x0 += sx;
+            }
+            if (e2 <= dx) {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    };
+
+    const bool leftPaint = canvasHovered && !g_CrosshairEditor.eyedropper && leftDown;
+    const bool rightErase = canvasHovered && rightDown;
+    if (!leftPaint && !rightErase) {
+        g_CrosshairEditor.strokeActive = false;
+        g_CrosshairEditor.strokeLastX = -1;
+        g_CrosshairEditor.strokeLastY = -1;
+    } else {
+        const bool erase = rightErase;
+        if (g_CrosshairEditor.strokeActive && g_CrosshairEditor.strokeErase == erase &&
+            g_CrosshairEditor.strokeLastX >= 0 && g_CrosshairEditor.strokeLastY >= 0) {
+            paintLine(g_CrosshairEditor.strokeLastX, g_CrosshairEditor.strokeLastY, hoverX, hoverY, erase);
+        } else {
+            g_CrosshairEditor.strokeActive = true;
+            g_CrosshairEditor.strokeErase = erase;
+            paintCell(hoverX, hoverY, erase);
+        }
+        g_CrosshairEditor.strokeLastX = hoverX;
+        g_CrosshairEditor.strokeLastY = hoverY;
+    }
+    if (gridChanged) {
+        sdk::SetCrosshairGrid(grid);
+    }
+
+    // Painted pixels.
+    for (int y = 0; y < sdk::kCrosshairGridSize; ++y) {
+        for (int x = 0; x < sdk::kCrosshairGridSize; ++x) {
+            const std::uint32_t pixel = grid[static_cast<std::size_t>(y * sdk::kCrosshairGridSize + x)];
+            const std::uint32_t alpha = pixel & 0xFFu;
+            if (alpha == 0u) {
+                continue;
+            }
+            const int r = static_cast<int>((pixel >> 24) & 0xFFu);
+            const int g = static_cast<int>((pixel >> 16) & 0xFFu);
+            const int b = static_cast<int>((pixel >> 8) & 0xFFu);
+            const float x0 = canvasMin.x + static_cast<float>(x) * cell;
+            const float y0 = canvasMin.y + static_cast<float>(y) * cell;
+            dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + cell, y0 + cell),
+                              IM_COL32(r, g, b, static_cast<int>(alpha)));
+        }
+    }
+
+    // Grid lines and faint center-axis guides on row / column 7.
+    for (int i = 1; i < sdk::kCrosshairGridSize; ++i) {
+        const float gx = canvasMin.x + static_cast<float>(i) * cell;
+        const float gy = canvasMin.y + static_cast<float>(i) * cell;
+        dl->AddLine(ImVec2(gx, canvasMin.y), ImVec2(gx, canvasMax.y), IM_COL32(0, 0, 0, 86), Px(1.0f));
+        dl->AddLine(ImVec2(canvasMin.x, gy), ImVec2(canvasMax.x, gy), IM_COL32(0, 0, 0, 86), Px(1.0f));
+    }
+    const float centerX = canvasMin.x + (static_cast<float>(sdk::kCrosshairGridCenter) + 0.5f) * cell;
+    const float centerY = canvasMin.y + (static_cast<float>(sdk::kCrosshairGridCenter) + 0.5f) * cell;
+    const ImU32 guideColor = Col(Accent(), 0.34f);
+    dl->AddLine(ImVec2(centerX, canvasMin.y), ImVec2(centerX, canvasMax.y), guideColor, Px(1.0f));
+    dl->AddLine(ImVec2(canvasMin.x, centerY), ImVec2(canvasMax.x, centerY), guideColor, Px(1.0f));
+
+    if (canvasHovered) {
+        const float hx = canvasMin.x + static_cast<float>(hoverX) * cell;
+        const float hy = canvasMin.y + static_cast<float>(hoverY) * cell;
+        dl->AddRect(ImVec2(hx, hy), ImVec2(hx + cell, hy + cell), Col(Accent(), 0.95f), 0.0f, 0, Px(2.0f));
+    }
+    dl->AddRect(canvasMin, canvasMax, Col(Accent(), 0.42f), Px(4.0f), 0, Px(1.5f));
+
+    // ---- Right settings panel ---------------------------------------------
+    dl->AddRectFilled(panelMin, panelMax, Col(kCardInner, 0.88f), Px(16.0f));
+    dl->AddRect(panelMin, panelMax, Col(kBorder, 0.72f), Px(16.0f), 0, Px(1.0f));
+
+    const float px = panelMin.x + Px(14.0f);
+    const float innerW = panelW - Px(28.0f);
+    const float chipGap = Px(6.0f);
+    const float chipH = Px(26.0f);
+    float y = panelMin.y + Px(12.0f);
+
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(px, y), Col(Accent(), 0.94f), "BRUSH & SETTINGS");
+    y += Px(20.0f);
+
+    char hex[16] = {};
+    std::snprintf(hex, sizeof(hex), "#%02X%02X%02X",
+                  static_cast<int>(std::lround(std::clamp(g_CrosshairEditor.brushColor[0], 0.0f, 1.0f) * 255.0f)),
+                  static_cast<int>(std::lround(std::clamp(g_CrosshairEditor.brushColor[1], 0.0f, 1.0f) * 255.0f)),
+                  static_cast<int>(std::lround(std::clamp(g_CrosshairEditor.brushColor[2], 0.0f, 1.0f) * 255.0f)));
+    DrawSettingLabel(dl, ImVec2(px, y), innerW, "Brush colour", hex);
+    y += Px(16.0f);
+    float pickerColor[4] = { g_CrosshairEditor.brushColor[0], g_CrosshairEditor.brushColor[1],
+                             g_CrosshairEditor.brushColor[2], g_CrosshairEditor.brushColor[3] };
+    ImGui::SetCursorScreenPos(ImVec2(px, y));
+    ImGui::SetNextItemWidth(innerW);
+    if (ImGui::ColorEdit4("##crosshair_brush_color", pickerColor,
+                          ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf)) {
+        for (int i = 0; i < 4; ++i) {
+            g_CrosshairEditor.brushColor[i] = std::clamp(pickerColor[i], 0.0f, 1.0f);
+        }
+    }
+    y += Px(34.0f);
+
+    struct Swatch {
+        const char* name;
+        const char* hex;
+        std::uint32_t rgba;
+    };
+    const Swatch swatches[] = {
+        { "Crimson", "#EF4444", (0xEFu << 24) | (0x44u << 16) | (0x44u << 8) | 0xFFu },
+        { "White", "#FFFFFF", (0xFFu << 24) | (0xFFu << 16) | (0xFFu << 8) | 0xFFu },
+        { "Black", "#09090B", (0x09u << 24) | (0x09u << 16) | (0x0Bu << 8) | 0xFFu },
+        { "Cyan", "#38BDF8", (0x38u << 24) | (0xBDu << 16) | (0xF8u << 8) | 0xFFu },
+        { "Emerald", "#10B981", (0x10u << 24) | (0xB9u << 16) | (0x81u << 8) | 0xFFu },
+    };
+    const int swatchCount = static_cast<int>(sizeof(swatches) / sizeof(swatches[0]));
+    const float swatchW = (innerW - chipGap * static_cast<float>(swatchCount - 1)) / static_cast<float>(swatchCount);
+    const float swatchH = Px(22.0f);
+    const std::uint32_t currentBrush = PackCrosshairBrush(g_CrosshairEditor.brushColor);
+    for (int i = 0; i < swatchCount; ++i) {
+        const ImVec2 sp(px + static_cast<float>(i) * (swatchW + chipGap), y);
+        ImGui::PushID(i);
+        ImGui::SetCursorScreenPos(sp);
+        const bool swatchClicked = ImGui::InvisibleButton("##swatch", ImVec2(swatchW, swatchH));
+        const bool swatchHovered = ImGui::IsItemHovered();
+        ImGui::PopID();
+        const int sr = static_cast<int>((swatches[i].rgba >> 24) & 0xFFu);
+        const int sg = static_cast<int>((swatches[i].rgba >> 16) & 0xFFu);
+        const int sb = static_cast<int>((swatches[i].rgba >> 8) & 0xFFu);
+        const bool selected = currentBrush == swatches[i].rgba;
+        dl->AddRectFilled(sp, Add(sp, ImVec2(swatchW, swatchH)), IM_COL32(sr, sg, sb, 255), Px(7.0f));
+        dl->AddRect(sp, Add(sp, ImVec2(swatchW, swatchH)),
+                    selected ? Col(Accent(), 0.98f) : Col(kBorder, swatchHovered ? 1.0f : 0.80f), Px(7.0f), 0,
+                    Px(selected ? 2.0f : 1.0f));
+        if (swatchHovered) {
+            ImGui::SetTooltip("%s  %s", swatches[i].name, swatches[i].hex);
+        }
+        if (swatchClicked) {
+            UnpackCrosshairColor(swatches[i].rgba, g_CrosshairEditor.brushColor);
+            if ((swatches[i].rgba & 0xFFu) == 0u) {
+                g_CrosshairEditor.brushColor[3] = 1.0f;
+            }
+        }
+        ImFont* tiny = TinyFont();
+        const ImVec2 labelTs = tiny->CalcTextSizeA(tiny->FontSize, FLT_MAX, 0.0f, swatches[i].name);
+        dl->AddText(tiny, tiny->FontSize,
+                    ImVec2(sp.x + (swatchW - labelTs.x) * 0.5f, sp.y + swatchH + Px(2.0f)), Col(kMuted),
+                    swatches[i].name);
+    }
+    y += Px(38.0f);
+
+    const float halfW = (innerW - chipGap) * 0.5f;
+    ImGui::SetCursorScreenPos(ImVec2(px, y));
+    if (OptionChip("##crosshair_tool_brush", "Brush", !g_CrosshairEditor.eyedropper, ImVec2(halfW, chipH))) {
+        g_CrosshairEditor.eyedropper = false;
+    }
+    ImGui::SetCursorScreenPos(ImVec2(px + halfW + chipGap, y));
+    if (OptionChip("##crosshair_tool_pick", "Eyedropper", g_CrosshairEditor.eyedropper, ImVec2(halfW, chipH))) {
+        g_CrosshairEditor.eyedropper = true;
+    }
+    y += Px(30.0f);
+
+    const float thirdW = (innerW - chipGap * 2.0f) / 3.0f;
+    ImGui::SetCursorScreenPos(ImVec2(px, y));
+    if (OptionChip("##crosshair_mirror_x", "Mirror X", g_CrosshairEditor.mirrorX, ImVec2(thirdW, chipH))) {
+        g_CrosshairEditor.mirrorX = !g_CrosshairEditor.mirrorX;
+    }
+    ImGui::SetCursorScreenPos(ImVec2(px + thirdW + chipGap, y));
+    if (OptionChip("##crosshair_mirror_y", "Mirror Y", g_CrosshairEditor.mirrorY, ImVec2(thirdW, chipH))) {
+        g_CrosshairEditor.mirrorY = !g_CrosshairEditor.mirrorY;
+    }
+    ImGui::SetCursorScreenPos(ImVec2(px + (thirdW + chipGap) * 2.0f, y));
+    if (OptionChip("##crosshair_radial_four", "4-Way", g_CrosshairEditor.radialFour, ImVec2(thirdW, chipH))) {
+        g_CrosshairEditor.radialFour = !g_CrosshairEditor.radialFour;
+    }
+    y += Px(30.0f);
+
+    float pixelSize = sdk::GetCrosshairPixelSize();
+    char sizeValue[16] = {};
+    std::snprintf(sizeValue, sizeof(sizeValue), "%.1fx", static_cast<double>(pixelSize));
+    DrawSettingLabel(dl, ImVec2(px, y), innerW, "Pixel size", sizeValue);
+    y += Px(15.0f);
+    if (PillSliderFloat("##crosshair_editor_size", ImVec2(px, y), innerW, &pixelSize, sdk::kCrosshairMinPixelSize,
+                        sdk::kCrosshairMaxPixelSize)) {
+        sdk::SetCrosshairPixelSize(pixelSize);
+    }
+    y += Px(30.0f);
+
+    DrawCrosshairToggleRow(dl, px, y, innerW, "##crosshair_editor_hide", "Hide Vanilla Crosshair",
+                           sdk::IsCrosshairHideVanillaEnabled(), &g_CrosshairHideVanillaAnim,
+                           &sdk::SetCrosshairHideVanillaEnabled);
+    y += Px(32.0f);
+    DrawCrosshairToggleRow(dl, px, y, innerW, "##crosshair_editor_third", "Show in Third Person",
+                           sdk::IsCrosshairShowInThirdPerson(), &g_CrosshairThirdPersonAnim,
+                           &sdk::SetCrosshairShowInThirdPerson);
+    y += Px(32.0f);
+    DrawCrosshairToggleRow(dl, px, y, innerW, "##crosshair_editor_attack", "Dynamic Attack Scale",
+                           sdk::IsCrosshairDynamicAttackScaleEnabled(), &g_CrosshairAttackScaleAnim,
+                           &sdk::SetCrosshairDynamicAttackScaleEnabled);
+    y += Px(32.0f);
+
+    ImGui::SetCursorScreenPos(ImVec2(px, y));
+    if (OptionChip("##crosshair_clear_grid", "Clear Grid", false, ImVec2(innerW, chipH))) {
+        sdk::ClearCrosshairGrid();
+    }
+    y += Px(30.0f);
+
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(px, y), Col(kMuted), "PRESETS");
+    y += Px(16.0f);
+    const int presetCount = sdk::GetCrosshairPresetCount();
+    const float presetStep = chipH + Px(5.0f);
+    for (int i = 0; i < presetCount; ++i) {
+        ImGui::SetCursorScreenPos(ImVec2(px, y + static_cast<float>(i) * presetStep));
+        char presetId[32] = {};
+        std::snprintf(presetId, sizeof(presetId), "##crosshair_preset_%d", i);
+        if (OptionChip(presetId, sdk::GetCrosshairPresetName(i), false, ImVec2(innerW, chipH))) {
+            sdk::ApplyCrosshairPreset(i);
+        }
+    }
+    y += static_cast<float>(presetCount) * presetStep;
+
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(px, y), Col(kMuted), "LIVE 1:1 PREVIEW");
+    y += Px(15.0f);
+    const float previewH = Px(62.0f);
+    const ImVec2 previewMin(px, y);
+    const ImVec2 previewMax(px + innerW, y + previewH);
+    const float previewMidX = (previewMin.x + previewMax.x) * 0.5f;
+    dl->AddRectFilled(previewMin, ImVec2(previewMidX, previewMax.y), IM_COL32(11, 13, 18, 255), Px(10.0f),
+                      ImDrawFlags_RoundCornersLeft);
+    dl->AddRectFilled(ImVec2(previewMidX, previewMin.y), previewMax, IM_COL32(228, 232, 239, 255), Px(10.0f),
+                      ImDrawFlags_RoundCornersRight);
+    dl->AddRect(previewMin, previewMax, Col(kBorder, 0.85f), Px(10.0f), 0, Px(1.0f));
+    const float previewCell = std::clamp(std::round(sdk::GetCrosshairPixelSize()),
+                                         sdk::kCrosshairMinPixelSize, sdk::kCrosshairMaxPixelSize);
+    const sdk::CrosshairGrid previewGrid = sdk::GetCrosshairGrid();
+    DrawCrosshairGridAt(dl, previewGrid, previewMidX, (previewMin.y + previewMax.y) * 0.5f, previewCell);
+}
+
+void DrawCustomCrosshair(bool menuOpen) {
+    static float attackAnim = 0.0f;
+    const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.1f);
+    const bool canRender = sdk::ShouldRenderCustomCrosshair(menuOpen);
+    const bool dynamic = sdk::IsCrosshairDynamicAttackScaleEnabled();
+    const bool attacking = canRender && dynamic && input::IsGameplayInputActive() && input::RawKeyDown(VK_LBUTTON);
+    const float target = attacking ? 1.0f : 0.0f;
+    attackAnim += (target - attackAnim) * std::min(1.0f, dt * 16.0f);
+    if (!canRender) {
+        return;
+    }
+    const float baseCell = std::max(1.0f, std::round(sdk::GetCrosshairPixelSize()));
+    const float scaleMul = dynamic ? 1.0f + 0.35f * std::clamp(attackAnim, 0.0f, 1.0f) : 1.0f;
+    const float cell = std::max(1.0f, std::round(baseCell * scaleMul));
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const sdk::CrosshairGrid grid = sdk::GetCrosshairGrid();
+    DrawCrosshairGridAt(ImGui::GetBackgroundDrawList(), grid, display.x * 0.5f, display.y * 0.5f, cell);
+}
+
 void DrawArmourHudSettings(const CardGeometry& geo, ArmourHudOptions& o) {
     if (!geo.settingsOpen) {
         return;
@@ -2753,7 +3346,24 @@ void DrawPvPTab() {
                                 statusColor);
     }
 
-    const float bottom = cardsY + sprintSize.y;
+    // ---- Custom Crosshair ------------------------------------------------
+    // 15 x 15 RGBA pixel crosshair rendered natively at the screen center,
+    // with an optional 26.71 CursorRenderer::Render suppression hook for the
+    // vanilla HUD crosshair and a dedicated per-cell editor view.
+    const char* crossKey = "custom_crosshair";
+    const ImVec2 crossMin(x + cardW + gap, cardsY);
+    const ImVec2 crossSize(cardW, CardHeightForSettings(crossKey, kCrosshairPanelH));
+    {
+        CardGeometry geo = DrawModuleCardShell(dl, crossMin, crossSize, crossKey, "Custom Crosshair",
+                                               "15 x 15 RGBA pixel crosshair", kCrosshairPanelH);
+        if (geo.settingsOpen) {
+            DrawCrosshairSettings(geo);
+        }
+        DrawCrosshairPreview(dl, geo);
+        DrawCrosshairCardFooter(crossMin, crossSize, inWorld);
+    }
+
+    const float bottom = std::max(sprintMin.y + sprintSize.y, crossMin.y + crossSize.y);
     ImGui::SetCursorScreenPos(ImVec2(x, bottom + Px(10.0f)));
     ImGui::Dummy(ImVec2(width, Px(2.0f)));
 }
@@ -2994,7 +3604,8 @@ bool DrawClickGui() {
         const float tabGap = Px(8.0f);
         const float tabH = Px(38.0f);
         const float tabsY = headerH + Px(4.0f);
-        const float cardY = tabsY + tabH + Px(12.0f);
+        const bool editorOpen = g_CrosshairEditorOpen;
+        const float cardY = editorOpen ? (headerH + Px(12.0f)) : (tabsY + tabH + Px(12.0f));
         const float cardX = pad;
         const float cardW = winSize.x - pad * 2.0f;
         const float cardH = winSize.y - cardY - Px(40.0f);
@@ -3093,13 +3704,15 @@ bool DrawClickGui() {
                     Col(kBorder, 0.82f), Px(1.0f));
 
         // ---- Category pill tabs ----------------------------------------------
-        const float tabsX = wp.x + pad;
-        const float tabW = (winSize.x - pad * 2.0f - tabGap * 3.0f) / 4.0f;
-        for (int i = 0; i < 4; ++i) {
-            ImGui::SetCursorScreenPos(ImVec2(tabsX + static_cast<float>(i) * (tabW + tabGap), wp.y + tabsY));
-            if (TabButton(kTabNames[i], g_ActiveTab == i, ImVec2(tabW, tabH))) {
-                g_FullbrightBinding = false;
-                g_ActiveTab = i;
+        if (!editorOpen) {
+            const float tabsX = wp.x + pad;
+            const float tabW = (winSize.x - pad * 2.0f - tabGap * 3.0f) / 4.0f;
+            for (int i = 0; i < 4; ++i) {
+                ImGui::SetCursorScreenPos(ImVec2(tabsX + static_cast<float>(i) * (tabW + tabGap), wp.y + tabsY));
+                if (TabButton(kTabNames[i], g_ActiveTab == i, ImVec2(tabW, tabH))) {
+                    g_FullbrightBinding = false;
+                    g_ActiveTab = i;
+                }
             }
         }
 
@@ -3111,21 +3724,25 @@ bool DrawClickGui() {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Px2(18.0f, 18.0f));
         if (ImGui::BeginChild("##content_card", ImVec2(cardW, cardH), ImGuiChildFlags_Borders,
                               ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
-            switch (g_ActiveTab) {
-            case 0:
-                DrawPerformanceTab();
-                break;
-            case 1:
-                DrawPvPTab();
-                break;
-            case 2:
-                DrawQolTab();
-                break;
-            case 3:
-                DrawHudTab();
-                break;
-            default:
-                break;
+            if (editorOpen) {
+                DrawCrosshairEditor();
+            } else {
+                switch (g_ActiveTab) {
+                case 0:
+                    DrawPerformanceTab();
+                    break;
+                case 1:
+                    DrawPvPTab();
+                    break;
+                case 2:
+                    DrawQolTab();
+                    break;
+                case 3:
+                    DrawHudTab();
+                    break;
+                default:
+                    break;
+                }
             }
         }
         ImGui::EndChild();
@@ -3330,6 +3947,11 @@ void ApplyTheme() {
 bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs) {
     if (!menuOpen) {
         g_FullbrightBinding = false;
+        g_CrosshairEditorOpen = false;
+        g_CrosshairEditor.strokeActive = false;
+        g_CrosshairEditor.strokeErase = false;
+        g_CrosshairEditor.strokeLastX = -1;
+        g_CrosshairEditor.strokeLastY = -1;
     }
     g_ArmourSprites.clear();
     const bool inWorld = input::IsInWorld();
@@ -3361,6 +3983,7 @@ bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs)
         if (ping != nullptr && ping->IsEnabled()) {
             DrawPingWidget(menuOpen);
         }
+        DrawCustomCrosshair(menuOpen);
     }
 
     if (!menuOpen) {

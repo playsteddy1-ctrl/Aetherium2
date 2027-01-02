@@ -6,6 +6,7 @@
 #include "mc/bedrock.h"
 #include "overlay.h"
 #include "sdk/block_outlines.h"
+#include "sdk/crosshair.h"
 #include "sdk/fullbright.h"
 
 #include <MinHook.h>
@@ -323,6 +324,9 @@ bool Install() {
 
         // Queue the 26.71 Options::GetGamma detour for Fullbright.
         sdk::InstallFullbrightHooks();
+
+        // Queue the 26.71 CursorRenderer::Render detour for Custom Crosshair.
+        sdk::InstallCrosshairHooks();
 
         status = MH_EnableHook(MH_ALL_HOOKS);
         if (status != MH_OK) {
