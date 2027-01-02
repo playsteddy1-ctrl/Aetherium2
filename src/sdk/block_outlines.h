@@ -27,6 +27,7 @@ namespace aetherium::sdk {
 // ---------------------------------------------------------------------------
 
 inline constexpr float kBlockOutlinesMinOpacity = 0.05f;
+inline constexpr float kBlockOutlinesMinFillOpacity = 0.00f;
 inline constexpr float kBlockOutlinesMaxOpacity = 1.00f;
 inline constexpr float kBlockOutlinesMinChromaSpeed = 0.10f;
 inline constexpr float kBlockOutlinesMaxChromaSpeed = 5.00f;
@@ -44,7 +45,7 @@ void SetBlockOutlinesEnabled(bool enabled);
 bool IsBlockOutlinesFillEnabled();
 void SetBlockOutlinesFillEnabled(bool enabled);
 
-// RGBA in 0..1. Alpha is clamped to [0.05, 1.00].
+// RGBA in 0..1. Outline alpha is clamped to [0.05, 1.00]; fill alpha to [0.00, 1.00].
 void GetBlockOutlinesOutlineColor(float outRgba[4]);
 void SetBlockOutlinesOutlineColor(float r, float g, float b, float a);
 float GetBlockOutlinesOutlineOpacity();

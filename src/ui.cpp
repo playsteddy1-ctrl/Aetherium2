@@ -1861,7 +1861,7 @@ void DrawBlockOutlinesSettings(const CardGeometry& geo) {
     y += Px(17.0f);
     float nextFillOpacity = fillOpacity;
     if (PillSliderFloat("##block_outlines_fill_opacity", ImVec2(x, y), width, &nextFillOpacity,
-                        sdk::kBlockOutlinesMinOpacity, sdk::kBlockOutlinesMaxOpacity)) {
+                        sdk::kBlockOutlinesMinFillOpacity, sdk::kBlockOutlinesMaxOpacity)) {
         sdk::SetBlockOutlinesFillOpacity(nextFillOpacity);
     }
     y += Px(34.0f);

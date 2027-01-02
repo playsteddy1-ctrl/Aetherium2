@@ -68,7 +68,7 @@ Aetherium Client is a pure DirectX 12 + Dear ImGui x64 Windows overlay for Minec
 - **ClickGUI controls** (QoL tab card, matching the glass theme; settings persist in `%LOCALAPPDATA%\Aetherium\config.json`):
   - Master toggle (Enable / Disable), default **off**, with an isometric live-preview cube (fill-tinted faces, outline-coloured edges, chroma-aware) and Active / Disabled / World only status
   - `ImGui::ColorEdit4` outline picker defaulting to Aetherium Crimson `#EF4444` at alpha `0.90`, plus a synced Outline Opacity slider `0.05`-`1.00`
-  - Box Fill toggle (default **on**) + independent Fill `ImGui::ColorEdit4` default `#EF4444` at alpha `0.18` + Fill Opacity slider
+  - Box Fill toggle (default **on**) + independent Fill `ImGui::ColorEdit4` default `#EF4444` at alpha `0.18` + Fill Opacity slider `0.00`-`1.00` (0 skips the fill pass entirely)
   - Chroma / Rainbow toggle with a smooth HSV hue cycle and a Chroma Speed slider (`0.1x`-`5.0x`); both outline and fill cycle while each keeps its configured alpha
   - Presets: Aetherium Crimson, Electric Cyan, Emerald Mint, Royal Violet, Pure White (recolour outline + fill, keep alphas)
   - Config keys: `block_outlines_enabled`, `block_outlines_fill`, `block_outlines_chroma`, `block_outlines_chroma_speed`, `block_outlines_r/g/b/a`, `block_outlines_fill_r/g/b/a`

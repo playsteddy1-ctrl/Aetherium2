@@ -152,6 +152,14 @@ float ClampOpacity(float value) {
     return clamped;
 }
 
+float ClampFillOpacity(float value) {
+    const float clamped = Clamp01(value);
+    if (clamped < kBlockOutlinesMinFillOpacity) {
+        return kBlockOutlinesMinFillOpacity;
+    }
+    return clamped;
+}
+
 float ClampChromaSpeed(float value) {
     if (!(value == value)) { // NaN
         return kDefaultChromaSpeed;
@@ -221,7 +229,7 @@ void LoadConfigOnce() {
             g_FillBlue.store(Clamp01(parsed), std::memory_order_relaxed);
         }
         if (config::FindJsonValue(text, "block_outlines_fill_a", value) && ParseFloat(value, parsed)) {
-            g_FillAlpha.store(ClampOpacity(parsed), std::memory_order_relaxed);
+            g_FillAlpha.store(ClampFillOpacity(parsed), std::memory_order_relaxed);
         }
         Log("Block Outlines: loaded config (enabled=%d fill=%d chroma=%d outline=%.3f,%.3f,%.3f,%.3f fill=%.3f,%.3f,%.3f,%.3f)",
             g_Enabled.load(std::memory_order_relaxed) ? 1 : 0,
@@ -333,7 +341,7 @@ void ResolveOutlineTint(float outRgba[4]) {
 void ResolveFillRgba(float outRgba[4]) {
     ResolveColor(g_FillRed.load(std::memory_order_relaxed), g_FillGreen.load(std::memory_order_relaxed),
                  g_FillBlue.load(std::memory_order_relaxed),
-                 ClampOpacity(g_FillAlpha.load(std::memory_order_relaxed)), outRgba);
+                 ClampFillOpacity(g_FillAlpha.load(std::memory_order_relaxed)), outRgba);
 }
 
 // ---------------------------------------------------------------------------
@@ -740,7 +748,7 @@ void SetBlockOutlinesFillColor(float r, float g, float b, float a) {
     const float nr = Clamp01(r);
     const float ng = Clamp01(g);
     const float nb = Clamp01(b);
-    const float na = ClampOpacity(a);
+    const float na = ClampFillOpacity(a);
     const float eps = 0.0001f;
     if (std::fabs(g_FillRed.load(std::memory_order_relaxed) - nr) < eps &&
         std::fabs(g_FillGreen.load(std::memory_order_relaxed) - ng) < eps &&
@@ -871,7 +879,7 @@ bool GetBlockOutlinesFill(BlockOutlinesFill& out) {
         out.col3[i] = snapshot.col3[i];
     }
     ResolveFillRgba(out.rgba);
-    return true;
+    return out.rgba[3] > 0.0f;
 }
 
 // ---------------------------------------------------------------------------
