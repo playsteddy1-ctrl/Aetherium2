@@ -106,16 +106,10 @@ add_library(Aetherium SHARED
     src/sdk/crosshair.cpp
     src/sdk/fullbright.cpp
     src/sdk/tnt_timer.cpp
-    src/sdk/combo_counter.cpp
-    src/sdk/java_chat.cpp
-    src/sdk/java_chat/chat_config.cpp
-    src/sdk/java_chat/chat_formatter.cpp
-    src/sdk/java_chat/chat_history.cpp
-    src/sdk/java_chat/command_suggestions.cpp
     src/sdk/fps_boost.cpp
 )
 
-target_include_directories(Aetherium PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src/sdk/java_chat")
+target_include_directories(Aetherium PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(Aetherium PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_compile_options(Aetherium PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8 /EHsc /MP>
