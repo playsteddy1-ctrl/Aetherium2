@@ -3236,6 +3236,21 @@ int GetServerPingMs() {
     return ping;
 }
 
+void* GetLocalPlayerActor() {
+    if (!IsMinecraftProcess()) {
+        return nullptr;
+    }
+    EnsureSignatures();
+    return ResolveLocalPlayerForModule();
+}
+
+void* FindActorComponent(void* actor, std::uint32_t componentHash, std::size_t componentSize) {
+    if (actor == nullptr) {
+        return nullptr;
+    }
+    return LookupActorComponent(actor, componentHash, componentSize);
+}
+
 void LogSdkStatus() {
     if (g_StatusLogged.exchange(true, std::memory_order_acq_rel)) {
         return;

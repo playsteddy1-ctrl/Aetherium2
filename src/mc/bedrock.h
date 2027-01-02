@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+
 namespace aetherium::mc {
 
 // Armour material tiers, matching the atlas column order.
@@ -147,6 +150,18 @@ bool SetCameraPerspective(int mode);
 
 // True when the local player's ActorGameTypeComponent reports Creative.
 bool IsLocalPlayerCreative();
+
+// Resolves the local player Actor (LocalPlayer*) through the version-safe
+// ClientInstance vtable slot probe, or null when no player is available.
+// Fault protected; safe to call every frame.
+void* GetLocalPlayerActor();
+
+// Fault-protected ECS component lookup on any loaded actor (registry at
+// Actor+0x10, entity id at Actor+0x18, entt type identified by its FNV-1a
+// hash). Returns null when the actor, component storage or dense payload is
+// unavailable. Used by the Primed TNT Timer to read components off every
+// entity in the level's runtime actor list.
+void* FindActorComponent(void* actor, std::uint32_t componentHash, std::size_t componentSize);
 
 // Latency to the current server in milliseconds (-1 when unavailable).
 int GetServerPingMs();

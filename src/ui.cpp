@@ -12,6 +12,7 @@
 #include "sdk/block_outlines.h"
 #include "sdk/crosshair.h"
 #include "sdk/fullbright.h"
+#include "sdk/tnt_timer.h"
 
 #include "imgui.h"
 
@@ -177,6 +178,10 @@ float g_CrosshairAnim = 0.0f;
 float g_CrosshairHideVanillaAnim = 1.0f;
 float g_CrosshairThirdPersonAnim = 0.0f;
 float g_CrosshairAttackScaleAnim = 0.0f;
+// TNT Timer card toggle animations (master + fuse bar / distance scaling rows).
+float g_TntTimerAnim = 0.0f;
+float g_TntTimerBarAnim = 1.0f;
+float g_TntTimerScaleAnim = 1.0f;
 bool g_CrosshairEditorOpen = false;
 struct CrosshairEditorState {
     float brushColor[4] = { 239.0f / 255.0f, 68.0f / 255.0f, 68.0f / 255.0f, 1.0f };
@@ -217,6 +222,7 @@ constexpr float kMotionBlurPanelH = 156.0f;
 constexpr float kBlockOutlinesPanelH = 534.0f;
 constexpr float kFullbrightPanelH = 224.0f;
 constexpr float kCrosshairPanelH = 224.0f;
+constexpr float kTntTimerPanelH = 228.0f;
 constexpr float kArmourPanelH = 613.0f;
 
 bool IsSettingsOpen(const char* key) {
@@ -2497,6 +2503,196 @@ void DrawCrosshairCardFooter(const ImVec2& cardMin, const ImVec2& cardSize, bool
     }
 }
 
+// ---------------------------------------------------------------------------
+// Primed TNT Timer (PvP tab card + floating fuse pills)
+// ---------------------------------------------------------------------------
+
+void FormatTntCountdown(char* out, std::size_t size, int precision, float secondsLeft) {
+    if (precision == sdk::kTntTimerPrecisionTicks) {
+        std::snprintf(out, size, "%dt",
+                      static_cast<int>(std::lround(std::clamp(secondsLeft, 0.0f, 2000.0f) * 20.0f)));
+    } else if (precision == sdk::kTntTimerPrecisionOneDecimal) {
+        std::snprintf(out, size, "%.1fs", static_cast<double>(secondsLeft));
+    } else {
+        std::snprintf(out, size, "%.2fs", static_cast<double>(secondsLeft));
+    }
+}
+
+// 1px dynamic pill border colour: Emerald while > 2.00 s, Amber for the
+// 1.00-2.00 s window, and Origami Crimson below 1.00 s with a subtle pulse.
+ImVec4 TntTimerBorderColor(float secondsLeft, double nowSeconds) {
+    if (secondsLeft > 2.0f) {
+        return ImVec4(0.063f, 0.725f, 0.506f, 1.0f); // #10B981 Emerald
+    }
+    if (secondsLeft >= 1.0f) {
+        return ImVec4(0.961f, 0.620f, 0.043f, 1.0f); // #F59E0B Amber
+    }
+    const float pulse = 0.5f + 0.5f * std::sinf(static_cast<float>(nowSeconds) * 9.0f);
+    return ImVec4(0.937f, 0.267f, 0.267f, 0.70f + 0.30f * pulse); // #EF4444 Crimson
+}
+
+// Draws one Smoked Obsidian glass pill with the countdown text and the
+// optional 2px bottom fuse progress bar (100% -> 0%). alphaMul dims the whole
+// pill; the card preview uses it while the module is disabled.
+void DrawTntPillAt(ImDrawList* dl, float centerX, float centerY, float secondsLeft, float progress,
+                   float scale, bool progressBar, int precision, float alphaMul = 1.0f) {
+    char text[24] = {};
+    FormatTntCountdown(text, sizeof(text), precision, secondsLeft);
+    ImFont* font = ValueMidFont();
+    const float fontSize = std::max(10.0f, Px(17.0f) * scale);
+    const ImVec2 ts = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
+    const float padX = fontSize * 0.60f;
+    const float padY = fontSize * 0.42f;
+    const float barH = progressBar ? std::max(2.0f, Px(2.0f)) : 0.0f;
+    const float rounding = Px(6.0f);
+    const ImVec2 pillMin(centerX - ts.x * 0.5f - padX, centerY - ts.y * 0.5f - padY);
+    const ImVec2 pillMax(centerX + ts.x * 0.5f + padX, centerY + ts.y * 0.5f + padY + barH);
+
+    // Smoked Obsidian glass fill rgba(10,10,14,0.65).
+    dl->AddRectFilled(pillMin, pillMax, IM_COL32(10, 10, 14, static_cast<int>(166 * alphaMul)), rounding);
+
+    const ImVec4 border = TntTimerBorderColor(secondsLeft, ImGui::GetTime());
+    const ImU32 borderU32 = ImGui::ColorConvertFloat4ToU32(
+        ImVec4(border.x, border.y, border.z, std::clamp(border.w * alphaMul, 0.0f, 1.0f)));
+    if (progressBar) {
+        const float inset = Px(1.0f);
+        const float trackW = pillMax.x - pillMin.x - inset * 2.0f;
+        const ImVec2 trackMin(pillMin.x + inset, pillMax.y - inset - barH);
+        const ImVec2 trackMax(pillMin.x + inset + trackW, pillMax.y - inset);
+        dl->AddRectFilled(trackMin, trackMax,
+                          ImGui::ColorConvertFloat4ToU32(
+                              ImVec4(border.x, border.y, border.z, 0.22f * alphaMul)),
+                          barH * 0.5f);
+        const float fillW = trackW * std::clamp(progress, 0.0f, 1.0f);
+        if (fillW > 0.5f) {
+            dl->AddRectFilled(trackMin, ImVec2(trackMin.x + fillW, trackMax.y),
+                              ImGui::ColorConvertFloat4ToU32(
+                                  ImVec4(border.x, border.y, border.z, 0.95f * alphaMul)),
+                              barH * 0.5f);
+        }
+    }
+    // Subtle glow ring while pulsing below 1.00 s.
+    if (secondsLeft < 1.0f) {
+        dl->AddRect(ImVec2(pillMin.x - Px(1.5f), pillMin.y - Px(1.5f)),
+                    ImVec2(pillMax.x + Px(1.5f), pillMax.y + Px(1.5f)),
+                    ImGui::ColorConvertFloat4ToU32(
+                        ImVec4(border.x, border.y, border.z, 0.22f * border.w * alphaMul)),
+                    rounding + Px(1.5f), 0, Px(3.0f));
+    }
+    dl->AddRect(pillMin, pillMax, borderU32, rounding, 0, Px(1.0f));
+    dl->AddText(font, fontSize, ImVec2(centerX - ts.x * 0.5f, centerY - ts.y * 0.5f),
+                IM_COL32(248, 250, 252, static_cast<int>(255 * alphaMul)), text); // #F8FAFC
+}
+
+void DrawTntTimerSettings(const CardGeometry& geo) {
+    if (!geo.settingsOpen) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* labelFont = LabelFont();
+    ImFont* smallFont = SmallFont();
+    const float x = geo.settingsMin.x + Px(12.0f);
+    const float width = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
+    float y = geo.settingsMin.y + Px(12.0f);
+
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
+    y += Px(20.0f);
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted),
+                "Floating fuse countdown pills above every primed TNT, projected through the live camera.",
+                nullptr, width);
+    y += Px(34.0f);
+
+    float distance = sdk::GetTntTimerMaxDistance();
+    char value[16] = {};
+    std::snprintf(value, sizeof(value), "%.0f blocks", static_cast<double>(distance));
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Max Render Distance", value);
+    y += Px(16.0f);
+    if (PillSliderFloat("##tnt_timer_distance", ImVec2(x, y), width, &distance, sdk::kTntTimerMinDistance,
+                        sdk::kTntTimerMaxDistance)) {
+        sdk::SetTntTimerMaxDistance(distance);
+    }
+    y += Px(32.0f);
+
+    DrawCrosshairToggleRow(dl, x, y, width, "##tnt_timer_bar", "Show Fuse Progress Bar",
+                           sdk::IsTntTimerProgressBarEnabled(), &g_TntTimerBarAnim,
+                           &sdk::SetTntTimerProgressBarEnabled);
+    y += Px(32.0f);
+    DrawCrosshairToggleRow(dl, x, y, width, "##tnt_timer_scaling", "Distance Scaling",
+                           sdk::IsTntTimerDistanceScalingEnabled(), &g_TntTimerScaleAnim,
+                           &sdk::SetTntTimerDistanceScalingEnabled);
+    y += Px(32.0f);
+
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(kMuted), "Decimal Precision");
+    y += Px(18.0f);
+    static const char* const kTntPrecisionLabels[sdk::kTntTimerPrecisionCount] = {
+        "2 Decimals (3.45s)",
+        "1 Decimal (3.5s)",
+        "Ticks (69t)",
+    };
+    const float chipGap = Px(4.0f);
+    const float chipH = Px(26.0f);
+    const float chipW = (width - chipGap * 2.0f) / 3.0f;
+    const int precision = sdk::GetTntTimerPrecision();
+    for (int i = 0; i < sdk::kTntTimerPrecisionCount; ++i) {
+        ImGui::SetCursorScreenPos(ImVec2(x + static_cast<float>(i) * (chipW + chipGap), y));
+        if (OptionChip("##tnt_timer_precision", kTntPrecisionLabels[i], precision == i,
+                       ImVec2(chipW, chipH))) {
+            sdk::SetTntTimerPrecision(i);
+        }
+    }
+}
+
+// Card preview: a simulated fuse sweeping 4.00 s -> 0 so all three threshold
+// colours (Emerald / Amber / Crimson) show while the gear panel is closed.
+void DrawTntTimerPreview(ImDrawList* dl, const CardGeometry& geo, bool inWorld) {
+    const bool enabled = sdk::IsTntTimerEnabled();
+    const float previewH = geo.previewMax.y - geo.previewMin.y;
+    const float cx = (geo.previewMin.x + geo.previewMax.x) * 0.5f;
+    const float cycle = static_cast<float>(std::fmod(ImGui::GetTime(), 5.0));
+    const float secondsLeft = 4.0f * (1.0f - cycle / 5.0f);
+    DrawTntPillAt(dl, cx, geo.previewMin.y + previewH * 0.42f, secondsLeft, secondsLeft / 4.0f,
+                  enabled ? 1.05f : 0.95f, sdk::IsTntTimerProgressBarEnabled(), sdk::GetTntTimerPrecision(),
+                  enabled ? 1.0f : 0.45f);
+
+    const char* status = !enabled ? "TNT Timer" : (!inWorld ? "World only" : "Tracking primed TNT");
+    ImFont* previewFont = PreviewTitleFont();
+    DrawCenteredText(dl, previewFont, previewFont->FontSize,
+                     ImVec2(geo.previewMin.x, geo.previewMin.y + previewH * 0.62f), geo.previewMax,
+                     !enabled ? Col(kMuted)
+                              : (inWorld ? Col(Accent()) : Col(ImVec4(0.96f, 0.72f, 0.38f, 0.92f))),
+                     status);
+}
+
+// Floating fuse pills over every primed TNT, drawn on the background draw
+// list (world-anchored, never part of the ClickGUI) while in-world with the
+// menu closed.
+void DrawTntTimer(bool menuOpen) {
+    if (menuOpen) {
+        return;
+    }
+    const ImGuiIO& io = ImGui::GetIO();
+    sdk::UpdateTntTimerState(io.DisplaySize.x, io.DisplaySize.y);
+    const std::vector<sdk::TntTimerPill>& pills = sdk::GetTntTimerPills();
+    if (pills.empty()) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const bool distanceScaling = sdk::IsTntTimerDistanceScalingEnabled();
+    const float maxDistance = sdk::GetTntTimerMaxDistance();
+    const bool progressBar = sdk::IsTntTimerProgressBarEnabled();
+    const int precision = sdk::GetTntTimerPrecision();
+    for (const sdk::TntTimerPill& pill : pills) {
+        float scale = 1.0f;
+        if (distanceScaling) {
+            // Slight proximity scaling: 1.28x right next to the camera easing
+            // down to 0.75x at the render distance cap.
+            const float t = std::clamp(pill.distance / std::max(1.0f, maxDistance), 0.0f, 1.0f);
+            scale = 1.28f - 0.53f * t;
+        }
+        DrawTntPillAt(dl, pill.x, pill.y, pill.secondsLeft, pill.progress, scale, progressBar, precision);
+    }
+}
+
 void DrawCrosshairEditor() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImFont* labelFont = LabelFont();
@@ -3363,8 +3559,28 @@ void DrawPvPTab() {
         DrawCrosshairCardFooter(crossMin, crossSize, inWorld);
     }
 
-    const float bottom = std::max(sprintMin.y + sprintSize.y, crossMin.y + crossSize.y);
-    ImGui::SetCursorScreenPos(ImVec2(x, bottom + Px(10.0f)));
+    // ---- TNT Timer (row 2) -------------------------------------------------
+    // Floating fuse countdown pills above every primed TNT in the level,
+    // projected through the live 3D camera from the game's runtime actor list.
+    const char* tntKey = "tnt_timer";
+    const ImVec2 tntMin(x, bottom + gap);
+    const ImVec2 tntSize(cardW, CardHeightForSettings(tntKey, kTntTimerPanelH));
+    {
+        CardGeometry geo = DrawModuleCardShell(dl, tntMin, tntSize, tntKey, "TNT Timer",
+                                               "Floating fuse countdown pills", kTntTimerPanelH);
+        if (geo.settingsOpen) {
+            DrawTntTimerSettings(geo);
+        }
+        DrawTntTimerPreview(dl, geo, inWorld);
+        const bool tntEnabled = sdk::IsTntTimerEnabled();
+        const char* tntStatus = !tntEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
+        const ImVec4 tntStatusColor = !tntEnabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
+        DrawApiCardToggleRow(tntMin, tntSize, "##tnt_timer_toggle", &sdk::IsTntTimerEnabled,
+                             &sdk::SetTntTimerEnabled, &g_TntTimerAnim, tntStatus, tntStatusColor);
+    }
+
+    const float bottomAll = std::max(bottom, tntMin.y + tntSize.y);
+    ImGui::SetCursorScreenPos(ImVec2(x, bottomAll + Px(10.0f)));
     ImGui::Dummy(ImVec2(width, Px(2.0f)));
 }
 
@@ -3984,6 +4200,7 @@ bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs)
             DrawPingWidget(menuOpen);
         }
         DrawCustomCrosshair(menuOpen);
+        DrawTntTimer(menuOpen);
     }
 
     if (!menuOpen) {
