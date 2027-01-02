@@ -66,6 +66,11 @@ void SetComboCounterShowSessionBest(bool show);
 bool IsComboCounterHideWhenZero();
 void SetComboCounterHideWhenZero(bool hide);
 
+// Installs the GameMode::attack detour as soon as the local player's Gamemode
+// can be resolved (retried each frame until it succeeds). Safe to call every
+// frame; no-ops once installed.
+void EnsureGamemodeHookInstalled();
+
 // ---- Combat event integration (called from the GameMode::attack detour) ----
 
 // Register a hit the local player just landed on `targetActor`. The detour
