@@ -10,6 +10,7 @@
 #include "mc/modules/modules.h"
 #include "render/motion_blur.h"
 #include "sdk/block_outlines.h"
+#include "sdk/combo_counter.h"
 #include "sdk/crosshair.h"
 #include "sdk/fullbright.h"
 #include "sdk/tnt_timer.h"
@@ -182,6 +183,14 @@ float g_CrosshairAttackScaleAnim = 0.0f;
 float g_TntTimerAnim = 0.0f;
 float g_TntTimerBarAnim = 1.0f;
 float g_TntTimerScaleAnim = 1.0f;
+// Combo Counter widget state.
+float g_ComboAnim = 0.0f;
+float g_ComboPlayersOnlyAnim = 1.0f;
+float g_ComboSessionBestAnim = 1.0f;
+float g_ComboHideZeroAnim = 1.0f;
+float g_ComboScale = 1.0f;
+float g_ComboBgOpacity = 0.55f;
+ImVec2 g_ComboPosNorm(1.0f, 0.30f);
 bool g_CrosshairEditorOpen = false;
 struct CrosshairEditorState {
     float brushColor[4] = { 239.0f / 255.0f, 68.0f / 255.0f, 68.0f / 255.0f, 1.0f };
@@ -223,6 +232,7 @@ constexpr float kBlockOutlinesPanelH = 534.0f;
 constexpr float kFullbrightPanelH = 224.0f;
 constexpr float kCrosshairPanelH = 224.0f;
 constexpr float kTntTimerPanelH = 228.0f;
+constexpr float kComboCounterPanelH = 224.0f;
 constexpr float kArmourPanelH = 613.0f;
 
 bool IsSettingsOpen(const char* key) {
@@ -2693,6 +2703,152 @@ void DrawTntTimer(bool menuOpen) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Combo Counter HUD widget - sleek draggable glass pill with the current
+// consecutive-hit streak, projected nowhere (screen-space overlay).
+// ---------------------------------------------------------------------------
+
+ImVec4 ComboCounterValueColor(int combo) {
+    if (combo >= 10) {
+        return ImVec4(0.937f, 0.267f, 0.267f, 1.0f); // #EF4444 Origami Crimson
+    }
+    if (combo >= 3) {
+        return ImVec4(0.961f, 0.620f, 0.043f, 1.0f); // #F59E0B Amber
+    }
+    if (combo >= 1) {
+        return ImVec4(0.960f, 0.980f, 1.000f, 1.0f); // silver-white
+    }
+    return ImVec4(0.950f, 0.960f, 0.980f, 0.60f);    // muted while empty
+}
+
+void DrawComboCounterWidget(bool menuOpen) {
+    const ImGuiIO& io = ImGui::GetIO();
+    if (io.DisplaySize.x < Px(220.0f) || io.DisplaySize.y < Px(180.0f)) {
+        return;
+    }
+    const sdk::ComboCounterRenderState state = sdk::GetComboCounterRenderState();
+    if (!state.enabled || !state.inWorld) {
+        return;
+    }
+    if (!menuOpen && state.combo == 0 && sdk::IsComboCounterHideWhenZero()) {
+        return;
+    }
+
+    const float widgetScale = std::clamp(g_ComboScale, 0.5f, 2.0f);
+    ImFont* valueFont = HudValueFont();
+    ImFont* smallFont = SmallFont();
+    const float fontSize = valueFont->FontSize * widgetScale;
+    const float smallFontSize = smallFont->FontSize * widgetScale;
+    const float padX = Px(12.0f) * widgetScale;
+    const float padY = Px(9.0f) * widgetScale;
+    const float lineGap = Px(3.0f) * widgetScale;
+
+    const bool showBest = sdk::IsComboCounterShowSessionBest() && state.sessionBest > 0;
+    char top[24] = {};
+    std::snprintf(top, sizeof(top), "Combo: %d", state.combo);
+    char bestLine[32] = {};
+    std::snprintf(bestLine, sizeof(bestLine), "Best: %d", state.sessionBest);
+    const ImVec2 topSize = valueFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, top);
+    const ImVec2 bestSize = showBest ? smallFont->CalcTextSizeA(smallFontSize, FLT_MAX, 0.0f, bestLine)
+                                     : ImVec2();
+    const float contentH = topSize.y + (showBest ? (lineGap + bestSize.y) : 0.0f);
+    const ImVec2 size(std::ceil(std::max(topSize.x, bestSize.x) + padX * 2.0f),
+                      std::ceil(contentH + padY * 2.0f));
+
+    DragContext ctx = BeginHudWidgetDrag("##ComboDrag", "##combo_drag", g_ComboPosNorm, size, menuOpen,
+                                         ImVec2(0.0f, 0.0f), nullptr, &g_ComboScale, 0.5f, 2.0f, true);
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const ImVec2 minPos = ctx.pos;
+    const ImVec2 maxPos = Add(minPos, size);
+
+    DrawHudWidgetPanel(dl, minPos, maxPos, g_ComboBgOpacity);
+
+    const ImVec4 valueColor = ComboCounterValueColor(state.combo);
+    const ImVec2 topPos(minPos.x + padX, minPos.y + padY + (contentH - topSize.y) * 0.0f);
+    dl->AddText(valueFont, fontSize, topPos, Col(valueColor), top);
+
+    if (showBest) {
+        const ImVec2 bestPos(minPos.x + padX,
+                             minPos.y + padY + topSize.y + lineGap + (bestSize.y - bestSize.y) * 0.5f);
+        dl->AddText(smallFont, smallFontSize, bestPos, Col(kSilver, 0.80f), bestLine);
+    }
+}
+
+void DrawComboCounterSettings(const CardGeometry& geo) {
+    if (!geo.settingsOpen) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* labelFont = LabelFont();
+    ImFont* smallFont = SmallFont();
+    const float x = geo.settingsMin.x + Px(12.0f);
+    const float width = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
+    float y = geo.settingsMin.y + Px(12.0f);
+
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
+    y += Px(20.0f);
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted),
+                "Tracks consecutive hits landed by the local player in a glass HUD pill.",
+                nullptr, width);
+    y += Px(34.0f);
+
+    float timeout = sdk::GetComboCounterResetTimeout();
+    char value[16] = {};
+    std::snprintf(value, sizeof(value), "%.1fs", static_cast<double>(timeout));
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Reset Timeout", value);
+    y += Px(16.0f);
+    if (PillSliderFloat("##combo_timeout", ImVec2(x, y), width, &timeout,
+                        sdk::kComboCounterResetTimeoutMin, sdk::kComboCounterResetTimeoutMax)) {
+        sdk::SetComboCounterResetTimeout(timeout);
+    }
+    y += Px(32.0f);
+
+    DrawCrosshairToggleRow(dl, x, y, width, "##combo_players_only", "Players Only",
+                           sdk::IsComboCounterPlayersOnly(), &g_ComboPlayersOnlyAnim,
+                           &sdk::SetComboCounterPlayersOnly);
+    y += Px(32.0f);
+    DrawCrosshairToggleRow(dl, x, y, width, "##combo_session_best", "Show Session Best",
+                           sdk::IsComboCounterShowSessionBest(), &g_ComboSessionBestAnim,
+                           &sdk::SetComboCounterShowSessionBest);
+    y += Px(32.0f);
+    DrawCrosshairToggleRow(dl, x, y, width, "##combo_hide_zero", "Hide When Zero",
+                           sdk::IsComboCounterHideWhenZero(), &g_ComboHideZeroAnim,
+                           &sdk::SetComboCounterHideWhenZero);
+}
+
+void DrawComboCounterPreview(ImDrawList* dl, const CardGeometry& geo, bool inWorld) {
+    const bool enabled = sdk::IsComboCounterEnabled();
+    const float previewH = geo.previewMax.y - geo.previewMin.y;
+    const float cx = (geo.previewMin.x + geo.previewMax.x) * 0.5f;
+    const float cy = geo.previewMin.y + previewH * 0.40f;
+
+    const ImVec4 crimson(0.937f, 0.267f, 0.267f, 1.0f);
+    const ImVec4 amber(0.961f, 0.620f, 0.043f, 1.0f);
+    ImFont* valueFont = ValueMidFont();
+    const float fontSize = std::max(14.0f, Px(22.0f) * (enabled ? 1.05f : 0.95f));
+
+    char top[24] = {};
+    std::snprintf(top, sizeof(top), "Combo: %d", enabled ? 12 : 0);
+    const ImVec2 topSize = valueFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, top);
+    const ImVec2 topPos(cx - topSize.x * 0.5f, cy - topSize.y * 0.5f);
+    dl->AddText(valueFont, fontSize, topPos, Col(enabled ? amber : ImVec4(1.0f, 1.0f, 1.0f, 0.45f)),
+                top);
+
+    char bestLine[32] = {};
+    std::snprintf(bestLine, sizeof(bestLine), "Best: %d", enabled ? 24 : 0);
+    const float smallSize = std::max(11.0f, Px(14.0f) * (enabled ? 1.05f : 0.95f));
+    const ImVec2 bestSize = valueFont->CalcTextSizeA(smallSize, FLT_MAX, 0.0f, bestLine);
+    const ImVec2 bestPos(cx - bestSize.x * 0.5f, cy + topSize.y * 0.5f + Px(4.0f));
+    dl->AddText(valueFont, smallSize, bestPos, Col(kSilver, enabled ? 0.90f : 0.50f), bestLine);
+
+    const char* status = !enabled ? "Combo Counter" : (!inWorld ? "World only" : "Tracking hits");
+    ImFont* previewFont = PreviewTitleFont();
+    DrawCenteredText(dl, previewFont, previewFont->FontSize,
+                     ImVec2(geo.previewMin.x, geo.previewMin.y + previewH * 0.68f), geo.previewMax,
+                     !enabled ? Col(kMuted) : (inWorld ? Col(Accent()) : Col(ImVec4(0.96f, 0.72f, 0.38f, 0.92f))),
+                     status);
+}
+
 void DrawCrosshairEditor() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImFont* labelFont = LabelFont();
@@ -3493,7 +3649,29 @@ void DrawHudTab() {
             DrawModuleCardToggleRow(bhMin, bhSize, "##better_hunger_module", bhModule, &g_BetterHungerAnim, status,
                                     statusColor);
         }
-        const float bottom = bhMin.y + bhSize.y;
+
+        // ---- Row 4 right: Combo Counter -------------------------------------
+        const char* comboKey = "combo_counter";
+        const ImVec2 comboMin(x + cardW + gap, row3Bottom + rowGap);
+        const ImVec2 comboSize(cardW, CardHeightForSettings(comboKey, kComboCounterPanelH));
+        {
+            CardGeometry geo = DrawModuleCardShell(dl, comboMin, comboSize, comboKey, "Combo Counter",
+                                                   "Consecutive PvP hit streak", kComboCounterPanelH);
+            if (geo.settingsOpen) {
+                DrawComboCounterSettings(geo);
+            }
+            DrawComboCounterPreview(dl, geo, inWorld);
+            const bool comboEnabled = sdk::IsComboCounterEnabled();
+            const char* comboStatus =
+                !comboEnabled ? "Disabled" : (inWorld ? "Active" : "World only");
+            const ImVec4 comboStatusColor =
+                !comboEnabled ? disabledColor : (inWorld ? Accent() : worldOnlyColor);
+            DrawApiCardToggleRow(comboMin, comboSize, "##combo_counter_toggle",
+                                 &sdk::IsComboCounterEnabled, &sdk::SetComboCounterEnabled,
+                                 &g_ComboAnim, comboStatus, comboStatusColor);
+        }
+
+        const float bottom = std::max(bhMin.y + bhSize.y, comboMin.y + comboSize.y);
         ImGui::SetCursorScreenPos(ImVec2(x, bottom + Px(10.0f)));
         ImGui::Dummy(ImVec2(width, Px(2.0f)));
     }
@@ -4203,6 +4381,7 @@ bool DrawFrame(bool menuOpen, ULONGLONG injectTickMs, ULONGLONG badgeDurationMs)
         }
         DrawCustomCrosshair(menuOpen);
         DrawTntTimer(menuOpen);
+        DrawComboCounterWidget(menuOpen);
     }
 
     if (!menuOpen) {

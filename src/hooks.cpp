@@ -6,6 +6,7 @@
 #include "mc/bedrock.h"
 #include "overlay.h"
 #include "sdk/block_outlines.h"
+#include "sdk/combo_counter.h"
 #include "sdk/crosshair.h"
 #include "sdk/fullbright.h"
 
@@ -327,6 +328,7 @@ bool Install() {
 
         // Queue the 26.71 CursorRenderer::Render detour for Custom Crosshair.
         sdk::InstallCrosshairHooks();
+        sdk::EnsureGamemodeHookInstalled();
 
         status = MH_EnableHook(MH_ALL_HOOKS);
         if (status != MH_OK) {

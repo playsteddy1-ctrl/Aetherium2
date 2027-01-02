@@ -106,6 +106,7 @@ add_library(Aetherium SHARED
     src/sdk/crosshair.cpp
     src/sdk/fullbright.cpp
     src/sdk/tnt_timer.cpp
+    src/sdk/combo_counter.cpp
 )
 
 target_include_directories(Aetherium PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
