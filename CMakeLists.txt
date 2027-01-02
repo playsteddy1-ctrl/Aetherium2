@@ -105,7 +105,6 @@ add_library(Aetherium SHARED
     src/sdk/block_outlines_stub.asm
     src/sdk/crosshair.cpp
     src/sdk/fullbright.cpp
-    src/sdk/tnt_timer.cpp
     src/sdk/fps_boost.cpp
 )
 

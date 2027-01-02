@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cstdint>
-
 // ---------------------------------------------------------------------------
 // FPS Boost - Entity Culling + DX12 VSync Unlock for MCBE 26.71.
 //
@@ -13,7 +11,7 @@
 //   * Behind-camera dot-product culling
 //   * Player protection (Actor::isPlayer equivalent)
 //   * World-only pass guard (inventory paper dolls never culled)
-//   * DX12 VSync unlock via IDXGISwapChain::Present / Present1 SyncInterval=0
+//   * DX12 VSync unlock via IDXGISwapChain::Present1 SyncInterval=0
 //   * Optional FPS limiter (Unlimited or 60-360 FPS)
 //
 // LeviLauncher / Android ARM64 / EGL layer integration code is NOT used.
@@ -25,13 +23,19 @@
 //   fps_boost_cull_behind, fps_boost_unlock_vsync, fps_boost_fps_cap
 // ---------------------------------------------------------------------------
 
+#ifndef FPS_BOOST_H
+#define FPS_BOOST_H
+
+#include <cstdint>
+#include <string>
+
 namespace aetherium::sdk {
 
 inline constexpr int kFpsBoostDistanceMin = 16;   // blocks
 inline constexpr int kFpsBoostDistanceMax = 192;  // blocks
 inline constexpr int kFpsBoostDistanceDefault = 64;
 
-// ---- Settings (thread-safe, persisted to JSON config) ----
+// ---- Settings (persisted to config.json) ----
 
 bool IsFpsBoostEnabled();
 void SetFpsBoostEnabled(bool enabled);
@@ -57,8 +61,8 @@ void SetFpsBoostFpsCap(int fps);
 void SetWorldRenderActive(bool active);
 bool IsWorldRenderActive();
 
-// Called once per rendered frame: reads the camera position + forward vector
-// from LevelRendererPlayer / local player and updates culling state.
+// Called once per rendered frame: reads camera position + forward vector
+// and updates culling state.
 void UpdateFpsBoostState();
 
 // True when the given actor should be culled this frame.
@@ -78,7 +82,7 @@ struct FpsBoostStats {
 };
 FpsBoostStats GetFpsBoostStats();
 
-// ---- VSync / FPS limiter API (called from Present/Present1 detours) ----
+// ---- VSync / FPS limiter API (called from Present/Present1 detours) ---
 
 // Adjust the syncInterval passed to IDXGISwapChain::Present / Present1.
 // Returns SyncInterval = 0 when VSync unlock is enabled; otherwise the caller's
@@ -93,10 +97,6 @@ bool FpsPacerShouldPresent();
 // Resets the FPS pacer (e.g. on world switch or config change).
 void FpsPacerReset();
 
-// Render hook installation (called from hooks.cpp Install()).
-void InstallFpsBoostRenderHooks();
-
-// Query whether the render hooks are currently active.
-bool AreFpsBoostRenderHooksInstalled();
-
 } // namespace aetherium::sdk
+
+#endif // FPS_BOOST_H

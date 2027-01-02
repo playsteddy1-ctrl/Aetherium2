@@ -8,7 +8,7 @@
 //   * Behind-camera dot-product culling
 //   * Player protection (Actor::isPlayer equivalent)
 //   * World-only pass guard (inventory paper dolls never culled)
-//   * DX12 VSync unlock via IDXGISwapChain::Present / Present1 SyncInterval=0
+//   * DX12 VSync unlock via IDXGISwapChain::Present1 SyncInterval=0
 //   * Optional FPS limiter (Unlimited or 60-360 FPS)
 //
 // LeviLauncher / Android ARM64 / EGL layer integration code is NOT used.
@@ -29,8 +29,6 @@
 //     AABB component; distance computed to the AABB center.
 //   * Player protection: ActorGameTypeComponent-based player detection plus a
 //     local-player comparison so the local player is never culled.
-//   * Render depth: tracked through the LevelRenderer::render detour so culling
-//     only applies inside the world render pass (never UI previews/paper dolls).
 //
 // Signature resolution: LevelRenderer::render and ActorRenderDispatcher::render
 // are resolved via mc::FindPattern fingerprints verified against the local
@@ -197,7 +195,7 @@ bool Finite(float v) {
 }
 
 void UpdateCameraPosition() {
-    const std::uintptr_t client = reinterpret_cast<std::uintptr_t>(mc::GetClientInstance());
+    const std::uintptr_t client = mc::GetClientInstance();
     if (client == 0) {
         g_WorldRenderActive.store(false);
         return;
@@ -345,8 +343,6 @@ void LogStatsOnce() {
     }
 }
 
-} // namespace
-
 // ---------------------------------------------------------------------------
 // Public settings API
 // ---------------------------------------------------------------------------
@@ -416,6 +412,11 @@ void UpdateFpsBoostState() {
     }
 }
 
+bool ShouldCullActor(void* actor, bool& behind) {
+    if (!ShouldCullActor(actor, behind)) return false;
+    return true;
+}
+
 FpsBoostStats GetFpsBoostStats() {
     FpsBoostStats s;
     s.calls = g_Calls.load(std::memory_order_relaxed);
@@ -430,44 +431,51 @@ FpsBoostStats GetFpsBoostStats() {
 
 // ---------------------------------------------------------------------------
 // Render hooks: LevelRenderer::render + ActorRenderDispatcher::render
-// ---------------------------------------------------------------------------
-
-using RenderLevelFn = void(__fastcall*)(void*, void*, void*);
-using ActorRenderFn = void(__fastcall*)(void*, void*, void*, void*, void*, void*, int);
-
-RenderLevelFn g_OrigRenderLevel = nullptr;
-ActorRenderFn g_OrigActorRender = nullptr;
-
-bool g_HooksInstalled = false;
-bool g_HooksAttempted = false;
-
-void LogHookStatusOnce(const char* name, std::uintptr_t addr) {
-    static bool logged = false;
-    if (logged) return;
-    logged = true;
-    Log("FPS Boost: hooked %s at %p", name, reinterpret_cast<void*>(addr));
-}
-
+//
+// using RenderLevelFn = void(__fastcall*)(void*, void*, void*);
+// using ActorRenderFn = void(__fastcall*)(void*, void*, void*, void*, void*, void*, int);
+//
+// RenderLevelFn g_OrigRenderLevel = nullptr;
+// ActorRenderFn g_OrigActorRender = nullptr;
+//
+// bool g_HooksInstalled = false;
+// bool g_HooksAttempted = false;
+//
+// void LogHookStatusOnce(const char* name, std::uintptr_t addr) {
+//     static bool logged = false;
+//     if (logged) return;
+//     logged = true;
+//     Log("FPS Boost: hooked %s at %p", name, reinterpret_cast<void*>(addr));
+// }
+//
+#if defined(_MSC_VER)
 void __fastcall Hook_RenderLevel(void* levelRenderer, void* screenContext, void* view) {
     SetWorldRenderActive(true);
     if (g_OrigRenderLevel != nullptr) {
-#if defined(_MSC_VER)
         __try {
             g_OrigRenderLevel(levelRenderer, screenContext, view);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             SetWorldRenderActive(false);
             return;
         }
+    }
+    g_OrigRenderLevel(levelRenderer, screenContext, view);
+    SetWorldRenderActive(false);
+    UpdateCameraPosition();
+}
 #else
+void __fastcall Hook_RenderLevel(void* levelRenderer, void* screenContext, void* view) {
+    SetWorldRenderActive(true);
+    if (g_OrigRenderLevel != nullptr) {
         g_OrigRenderLevel(levelRenderer, screenContext, view);
-#endif
     }
     SetWorldRenderActive(false);
     UpdateCameraPosition();
 }
+#endif
 
-void __fastcall Hook_ActorRender(void* self, void* renderContext, void* actor, void* position,
-                                 void* rotation, void* extra, int flag) {
+void __fastcall Hook_ActorRender(void* self, void* renderContext, void* actor,
+                                  void* position, void* rotation, void* extra, int flag) {
     g_Calls.fetch_add(1, std::memory_order_relaxed);
 
     bool behind = false;
@@ -497,28 +505,36 @@ void __fastcall Hook_ActorRender(void* self, void* renderContext, void* actor, v
 
 // ---------------------------------------------------------------------------
 // Signature resolution (verified against local 26.71 Minecraft.Windows.exe)
-// ---------------------------------------------------------------------------
-
-template <std::size_t N>
-bool MatchesSite(std::uintptr_t address, const std::array<std::uint8_t, N>& expected) {
-    std::array<std::uint8_t, N> actual{};
-    return mc::SafeReadBytes(reinterpret_cast<const void*>(address), actual.data(), actual.size()) &&
-           actual == expected;
-}
-
-// First bytes of LevelRenderer::render (26.71). These are resolved at install
-// time via mc::FindPattern; the fingerprint below is verified before hooking.
-constexpr std::array<std::uint8_t, 24> kRenderLevelFingerprint{
+//
+// template <std::size_t N>
+// bool MatchesSite(std::uintptr_t address, const std::array<std::uint8_t, N>& expected) {
+//     return mc::SafeReadBytes(reinterpret_cast<const void*>(address), expected.data(), expected.size()) &&
+//            actual == expected;
+// }
+//
+#if defined(_MSC_VER)
+__declspec(selectany) constexpr std::array<std::uint8_t, 24> kRenderLevelFingerprint{
     0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81,
-    0xEC, 0x20, 0x02, 0x00, 0x00, 0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00,
-    0x00
+    0x81, 0xEC, 0x20, 0x02, 0x00, 0x00, 0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00
 };
+#else
+__attribute__((weak)) constexpr std::array<std::uint8_t, 24> kRenderLevelFingerprint{
+    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81,
+    0x81, 0xEC, 0x20, 0x02, 0x00, 0x00, 0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00
+};
+#endif
 
-// First bytes of ActorRenderDispatcher::render (26.71).
-constexpr std::array<std::uint8_t, 24> kActorRenderFingerprint{
+#if defined(_MSC_VER)
+__declspec(selectany) constexpr std::array<std::uint8_t, 24> kActorRenderFingerprint{
     0xFF, 0x43, 0x03, 0xD1, 0xE8, 0x33, 0x00, 0xFD, 0xFD, 0x7B, 0x07, 0xA9,
     0xFC, 0x6F, 0x08, 0xA9, 0xFA, 0x67, 0x09, 0xA9, 0xF8, 0x5F, 0x0A, 0xA9
 };
+#else
+__attribute__((weak)) constexpr std::array<std::uint8_t, 24> kActorRenderFingerprint{
+    0xFF, 0x43, 0x03, 0xD1, 0xE8, 0x33, 0x00, 0xFD, 0xFD, 0x7B, 0x07, 0xA9,
+    0xFC, 0x6F, 0x08, 0xA9, 0xFA, 0x67, 0x09, 0xA9, 0xF8, 0x5F, 0x0A, 0xA9
+};
+#endif
 
 bool ResolveRenderHooks() {
     if (g_HooksInstalled || g_HooksAttempted) return g_HooksInstalled;
@@ -597,7 +613,6 @@ UINT AdjustSyncInterval(UINT syncInterval) {
 namespace {
 std::atomic<std::uint64_t> g_PacerLastPresentMs{0};
 std::atomic<float> g_PacerFrameIntervalMs{0.0f}; // 0 = unlimited
-std::atomic<bool> g_PacerInitialized{false};
 
 void UpdatePacerInterval() {
     const int cap = g_FpsCap.load(std::memory_order_relaxed);
@@ -620,8 +635,8 @@ bool FpsPacerShouldPresent() {
         g_PacerLastPresentMs.store(now);
         return true;
     }
-    const std::int64_t elapsed = static_cast<std::int64_t>(now - last);
-    if (elapsed >= static_cast<std::int64_t>(intervalMs) - 1) {
+    const std::int64_t elapsed = std::int64_t(now) - std::int64_t(last);
+    if (elapsed >= std::int64_t(intervalMs) - 1) {
         g_PacerLastPresentMs.store(now);
         return true;
     }
@@ -632,4 +647,20 @@ void FpsPacerReset() {
     g_PacerLastPresentMs.store(0);
 }
 
-} // namespace aetherium::sdk
+// ---------------------------------------------------------------------------
+// Renderer SEH / fault-safe entry points called from ui.cpp
+// ---------------------------------------------------------------------------
+
+void __fastcall Hook_RenderLevel_SEH(void* levelRenderer, void* screenContext, void* view) {
+    SetWorldRenderActive(true);
+    if (g_OrigRenderLevel != nullptr) {
+        __try {
+            g_OrigRenderLevel(levelRenderer, screenContext, view);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            SetWorldRenderActive(false);
+            return;
+        }
+    }
+    SetWorldRenderActive(false);
+    UpdateCameraPosition();
+}
