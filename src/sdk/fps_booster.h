@@ -130,10 +130,9 @@ void __fastcall Hook_ActorRender(void* self, void* renderContext, void* actor,
 bool ShouldCullActor(void* actor, bool& behind);
 
 // ---------------------------------------------------------------------------
-// VSync unlock + FPS limiter declarations (definitions in fps_booster.cpp)
+// VSync unlock + FPS limiter definitions (in fps_booster.cpp)
 // ---------------------------------------------------------------------------
 
-UINT AdjustSyncInterval(UINT syncInterval);
 bool FpsPacerShouldPresent();
 void FpsPacerReset();
 
