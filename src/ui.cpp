@@ -2930,14 +2930,12 @@ void DrawHudTab() {
 
 void DrawPerformanceTab() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImFont* title = TitleFont();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const float width = ImGui::GetContentRegionAvail().x;
 
     DrawEyebrowAndHeading(origin, "PERFORMANCE  /  FPS BOOSTER", "Performance",
                           "Entity culling and frame pacing controls.");
 
-    const float gap = Px(12.0f);
     const float cardW = width;
     const float cardsY = origin.y + Px(92.0f);
     const char* key = "fps_booster";
@@ -2956,7 +2954,8 @@ void DrawPerformanceTab() {
         ImGui::TextUnformatted("FPS Booster settings");
     }
 
-    DrawCenteredText(dl, title, title->FontSize, geo.previewMin, geo.previewMax,
+    ImFont* previewFont = SmallFont();
+    DrawCenteredText(dl, previewFont, previewFont->FontSize, geo.previewMin, geo.previewMax,
                      sdk::IsFpsBoostEnabled() ? Col(Accent()) : Col(kMuted), "FPS Boost Ready");
 }
 

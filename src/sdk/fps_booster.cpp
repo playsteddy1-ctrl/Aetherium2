@@ -501,7 +501,7 @@ void UpdatePacerInterval() {
 }
 } // namespace
 
-bool FpsPacerShouldPresent() {
+unsigned int FpsPacerShouldPresent() {
     LoadConfigOnce();
     const int cap = g_FpsCap.load(std::memory_order_relaxed);
     if (cap <= 0) {
