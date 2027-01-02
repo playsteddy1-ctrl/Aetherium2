@@ -77,11 +77,11 @@ constexpr int kFpsBoostDistanceDefault = 64;
 // Settings + JSON config persistence
 // ---------------------------------------------------------------------------
 
-std::atomic<bool> g_Enabled{true};
+std::atomic<bool> g_Enabled{false};
 std::atomic<int> g_Distance{kFpsBoostDistanceDefault};
 std::atomic<bool> g_CullPlayers{false};
-std::atomic<bool> g_CullBehind{true};
-std::atomic<bool> g_UnlockVsync{true};
+std::atomic<bool> g_CullBehind{false};
+std::atomic<bool> g_UnlockVsync{false};
 std::atomic<int> g_FpsCap{0}; // 0 = unlimited
 
 bool ParseBool(const std::string& text) {
