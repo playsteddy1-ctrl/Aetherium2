@@ -527,5 +527,19 @@ void FpsPacerReset() {
     g_PacerLastPresentMs.store(0);
 }
 
+FpsBoostStats GetFpsBoostStats() {
+    FpsBoostStats stats;
+    stats.calls = g_Calls.load(std::memory_order_relaxed);
+    stats.rendered = g_Rendered.load(std::memory_order_relaxed);
+    stats.culled = g_Culled.load(std::memory_order_relaxed);
+    stats.culledBehind = g_CulledBehind.load(std::memory_order_relaxed);
+    stats.culledBlockEntities = g_CulledBlockEntities.load(std::memory_order_relaxed);
+    stats.distanceCap = g_Distance.load(std::memory_order_relaxed);
+    stats.blockEntityCap = kFpsBoostBlockEntityDefault;
+    stats.enabled = g_Enabled.load(std::memory_order_relaxed);
+    stats.cullPlayers = g_CullPlayers.load(std::memory_order_relaxed);
+    return stats;
+}
+
 } // namespace // anonymous
 } // namespace aetherium::sdk
