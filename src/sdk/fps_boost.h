@@ -91,4 +91,10 @@ bool FpsPacerShouldPresent();
 // Resets the FPS pacer (e.g. on world switch or config change).
 void FpsPacerReset();
 
+// Render hook installation (called from hooks.cpp Install()).
+void InstallFpsBoostRenderHooks();
+
+// Query whether the render hooks are currently active.
+bool AreFpsBoostRenderHooksInstalled();
+
 } // namespace aetherium::sdk
