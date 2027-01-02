@@ -106,6 +106,10 @@ float g_FpsAnim = 1.0f;
 bool g_ArmourEnabled = true;
 float g_ArmourAnim = 1.0f;
 float g_BetterHungerAnim = 1.0f;
+float g_FpsBoostAnim = 1.0f;
+float g_FpsBoostPlayersAnim = 0.0f;
+float g_FpsBoostBehindAnim = 1.0f;
+float g_FpsBoostVsyncAnim = 1.0f;
 // Normalized HUD widget positions: (0,0) = top-left margin, (1,1) = bottom-right margin.
 ImVec2 g_KeystrokesPosNorm(1.0f, 1.0f);
 ImVec2 g_CpsPosNorm(1.0f, 0.20f);
@@ -239,6 +243,7 @@ constexpr float kBlockOutlinesPanelH = 534.0f;
 constexpr float kFullbrightPanelH = 224.0f;
 constexpr float kCrosshairPanelH = 224.0f;
 constexpr float kTntTimerPanelH = 228.0f;
+constexpr float kFpsBoostPanelH = 300.0f;
 constexpr float kArmourPanelH = 613.0f;
 
 bool IsSettingsOpen(const char* key) {
@@ -2600,6 +2605,63 @@ void DrawTntPillAt(ImDrawList* dl, float centerX, float centerY, float secondsLe
                 IM_COL32(248, 250, 252, static_cast<int>(255 * alphaMul)), text); // #F8FAFC
 }
 
+void DrawFpsBoostSettings(const CardGeometry& geo) {
+    if (!geo.settingsOpen) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* labelFont = LabelFont();
+    ImFont* smallFont = SmallFont();
+    const float x = geo.settingsMin.x + Px(12.0f);
+    const float width = geo.settingsMax.x - geo.settingsMin.x - Px(24.0f);
+    float y = geo.settingsMin.y + Px(12.0f);
+
+    dl->AddText(labelFont, labelFont->FontSize, ImVec2(x, y), Col(Accent(), 0.94f), "MODULE SETTINGS");
+    y += Px(20.0f);
+    dl->AddText(smallFont, smallFont->FontSize, ImVec2(x, y), Col(kMuted),
+                "Cull distant entities and tune VSync and frame pacing.", nullptr, width);
+    y += Px(30.0f);
+
+    char value[32] = {};
+    int distance = sdk::GetFpsBoostDistance();
+    std::snprintf(value, sizeof(value), "%d blocks", distance);
+    DrawSettingLabel(dl, ImVec2(x, y), width, "Entity render distance", value);
+    y += Px(16.0f);
+    if (PillSliderInt("##fps_boost_distance", ImVec2(x, y), width, &distance, 16, 192, 8)) {
+        sdk::SetFpsBoostDistance(distance);
+    }
+    y += Px(32.0f);
+
+    const int fpsCap = sdk::GetFpsBoostFpsCap();
+    std::snprintf(value, sizeof(value), fpsCap <= 0 ? "Unlimited" : "%d FPS", fpsCap);
+    DrawSettingLabel(dl, ImVec2(x, y), width, "FPS limit", value);
+    y += Px(16.0f);
+    int fpsSliderValue = fpsCap > 0 ? fpsCap : 120;
+    const float chipGap = Px(8.0f);
+    const float chipWidth = Px(88.0f);
+    const float sliderWidth = width - chipWidth - chipGap;
+    if (PillSliderInt("##fps_boost_cap", ImVec2(x, y), sliderWidth, &fpsSliderValue, 60, 360, 10)) {
+        sdk::SetFpsBoostFpsCap(fpsSliderValue);
+    }
+    ImGui::SetCursorScreenPos(ImVec2(x + sliderWidth + chipGap, y - Px(1.0f)));
+    if (OptionChip("##fps_boost_unlimited", "Unlimited", fpsCap <= 0, ImVec2(chipWidth, Px(26.0f)))) {
+        sdk::SetFpsBoostFpsCap(0);
+    }
+    y += Px(34.0f);
+
+    DrawCrosshairToggleRow(dl, x, y, width, "##fps_boost_cull_players", "Cull players",
+                           sdk::IsFpsBoostCullPlayers(), &g_FpsBoostPlayersAnim,
+                           &sdk::SetFpsBoostCullPlayers);
+    y += Px(32.0f);
+    DrawCrosshairToggleRow(dl, x, y, width, "##fps_boost_cull_behind", "Cull behind camera",
+                           sdk::IsFpsBoostCullBehind(), &g_FpsBoostBehindAnim,
+                           &sdk::SetFpsBoostCullBehind);
+    y += Px(32.0f);
+    DrawCrosshairToggleRow(dl, x, y, width, "##fps_boost_unlock_vsync", "Unlock VSync",
+                           sdk::IsFpsBoostUnlockVsync(), &g_FpsBoostVsyncAnim,
+                           &sdk::SetFpsBoostUnlockVsync);
+}
+
 void DrawTntTimerSettings(const CardGeometry& geo) {
     if (!geo.settingsOpen) {
         return;
@@ -2924,7 +2986,6 @@ void DrawHudTab() {
                                     statusColor);
         }
 
-        ImGui::EndChild();
     }
 }
 
@@ -2932,31 +2993,40 @@ void DrawPerformanceTab() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const float width = ImGui::GetContentRegionAvail().x;
+    const bool inWorld = input::IsInWorld();
 
     DrawEyebrowAndHeading(origin, "PERFORMANCE  /  FPS BOOSTER", "Performance",
                           "Entity culling and frame pacing controls.");
 
-    const float cardW = width;
-    const float cardsY = origin.y + Px(92.0f);
     const char* key = "fps_booster";
-    const ImVec2 cardMin(origin.x, cardsY);
-    const ImVec2 cardSize(cardW, CardHeightForSettings(key, kScalePanelH));
+    const ImVec2 cardMin(origin.x, origin.y + Px(92.0f));
+    const ImVec2 cardSize(width, CardHeightForSettings(key, kFpsBoostPanelH));
     CardGeometry geo = DrawModuleCardShell(dl, cardMin, cardSize, key, "FPS Booster",
-                                           "Distance culling, VSync unlock and FPS limiter", kScalePanelH);
+                                           "Distance culling, VSync unlock and FPS limiter", kFpsBoostPanelH);
+
+    const bool enabled = sdk::IsFpsBoostEnabled();
+    const char* status = !enabled ? "Disabled" : (inWorld ? "Active" : "World only");
+    const ImVec4 statusColor = !enabled ? ImVec4(0.84f, 0.88f, 0.94f, 0.42f)
+                                        : (inWorld ? Accent() : ImVec4(0.96f, 0.72f, 0.38f, 0.92f));
+    DrawApiCardToggleRow(cardMin, cardSize, "##fps_booster_toggle", &sdk::IsFpsBoostEnabled,
+                         &sdk::SetFpsBoostEnabled, &g_FpsBoostAnim, status, statusColor);
 
     if (geo.settingsOpen) {
-        DrawApiCardToggleRow(cardMin, cardSize, "##fps_booster_toggle",
-                             &sdk::IsFpsBoostEnabled, &sdk::SetFpsBoostEnabled,
-                             &g_FpsAnim, sdk::IsFpsBoostEnabled() ? "Enabled" : "Disabled",
-                             sdk::IsFpsBoostEnabled() ? Accent() : kMuted);
-
-        ImGui::SetCursorScreenPos(ImVec2(cardMin.x + Px(18.0f), geo.previewMax.y + Px(12.0f)));
-        ImGui::TextUnformatted("FPS Booster settings");
+        DrawFpsBoostSettings(geo);
     }
 
-    ImFont* previewFont = SmallFont();
+    char previewText[64] = {};
+    const int fpsCap = sdk::GetFpsBoostFpsCap();
+    if (!enabled) {
+        std::snprintf(previewText, sizeof(previewText), "FPS Booster Off");
+    } else if (fpsCap <= 0) {
+        std::snprintf(previewText, sizeof(previewText), "FPS cap: Unlimited");
+    } else {
+        std::snprintf(previewText, sizeof(previewText), "FPS cap: %d", fpsCap);
+    }
+    ImFont* previewFont = PreviewTitleFont();
     DrawCenteredText(dl, previewFont, previewFont->FontSize, geo.previewMin, geo.previewMax,
-                     sdk::IsFpsBoostEnabled() ? Col(Accent()) : Col(kMuted), "FPS Boost Ready");
+                     enabled ? Col(Accent()) : Col(kMuted), previewText);
 }
 
 void DrawPvPTab() {

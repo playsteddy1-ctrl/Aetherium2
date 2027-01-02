@@ -164,12 +164,10 @@ SOFTWARE.
 
 ## Cascatelle/LLLayerRidge
 
-LLLayerRidge (3DR) terrain LOD engine, integrated as a standalone Windows x64
-DirectX 12 LOD terrain renderer. Original source: https://github.com/Cascatelle/LLLayerRidge
-(licensed under LGPL-3.0). The LOD octree (levels 0–9), 32³ voxel palettes, LMDB
-and Zstd persistent world cache, and runtime-compiled HLSL shaders via
-d3dcompiler.lib are used as-is from the original project. Aetherium provides the
-host integration hookup point; no 3LR source code is bundled or modified.
+LLLayerRidge (3DR) is a terrain LOD engine. It is listed here for reference and
+attribution only: its source is not bundled, built, or integrated into the current
+Aetherium DLL. Original source: https://github.com/Cascatelle/LLLayerRidge
+(licensed under LGPL-3.0).
 
 LGPL-3.0
 
