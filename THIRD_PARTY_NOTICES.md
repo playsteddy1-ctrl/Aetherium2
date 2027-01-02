@@ -162,4 +162,33 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## Cascatelle/LLLayerRidge
+
+LLLayerRidge (3DR) terrain LOD engine, integrated as a standalone Windows x64
+DirectX 12 LOD terrain renderer. Original source: https://github.com/Cascatelle/LLLayerRidge
+(licensed under LGPL-3.0). The LOD octree (levels 0–9), 32³ voxel palettes, LMDB
+and Zstd persistent world cache, and runtime-compiled HLSL shaders via
+d3dcompiler.lib are used as-is from the original project. Aetherium provides the
+host integration hookup point; no 3LR source code is bundled or modified.
+
+LGPL-3.0
+
+Copyright (c) 2024-Present Cascatelle and contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+The above copyright notice and this license document must be included
+in any redistribution of the Software.
+
 ```
