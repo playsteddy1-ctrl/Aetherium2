@@ -3,12 +3,11 @@
 // Ported from concepts: Rizkygamers/leviboost (MIT License)
 // https://github.com/Rizkygamers/leviboost
 //
-// Only the standalone culling logic is included:
+// The 26.71 DataDrivenRenderer hook provides:
 //   * Entity distance culling (16-192 blocks, default 64)
 //   * Behind-camera dot-product culling
 //   * Player protection (Actor::isPlayer equivalent)
-//   * Block-entity distance culling (chests, signs, banners, shulkers)
-//   * World-only pass guard (inventory paper dolls never culled)
+//   * UI-rendered actor guard (inventory paper dolls are never culled)
 //   * DX12 VSync unlock via IDXGISwapChain::Present1 SyncInterval=0
 //   * Optional FPS limiter (Unlimited or 60-360 FPS)
 //
@@ -60,10 +59,11 @@ void UpdateFpsBoostState();
 // Statistics.
 FpsBoostStats GetFpsBoostStats();
 
-// Render hook entry points.
-void __fastcall Hook_RenderLevel(void* levelRenderer, void* screenContext, void* view);
-void __fastcall Hook_ActorRender(void* self, void* renderContext, void* actor,
-                                  void* position, void* rotation, void* extra, int flag);
+// Queues the version-checked 26.71 DataDrivenRenderer::render detour before
+// MH_EnableHook(MH_ALL_HOOKS). Returns false when the signature is absent or
+// ambiguous; the game renderer is left untouched in that case.
+bool InstallFpsBoostRenderHooks();
+bool AreFpsBoostRenderHooksInstalled();
 
 // Culling decision. Returns true if the actor should be culled and sets
 // behind=true when the actor is behind the camera.

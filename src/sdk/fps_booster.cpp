@@ -28,6 +28,9 @@
 #include "mc/bedrock.h"
 #include "mc/sdk.h"
 
+#include <MinHook.h>
+#include <windows.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -184,6 +187,10 @@ std::atomic<std::uint64_t> g_Culled{0};
 std::atomic<std::uint64_t> g_CulledBehind{0};
 std::atomic<std::uint64_t> g_CulledBlockEntities{0};
 std::atomic<std::uint64_t> g_LastStatsMs{0};
+using DataDrivenRenderFn = void(__fastcall*)(void* self, void* renderContext, void* actorRenderData);
+DataDrivenRenderFn g_OriginalDataDrivenRender = nullptr;
+bool g_FpsBoostRenderHookInstalled = false;
+bool g_FpsBoostRenderHookAttempted = false;
 
 bool Finite(float v) {
     return std::isfinite(v) && std::fabs(v) < kWorldLimit;
@@ -453,34 +460,96 @@ bool ShouldCullActor(void* actor, bool& behind) {
 }
 
 // ---------------------------------------------------------------------------
-// Render hook entry points (no-ops; hooks installed separately via MinHook)
+// DataDrivenRenderer::render hook
 // ---------------------------------------------------------------------------
 
-void __fastcall Hook_RenderLevel(void* levelRenderer, void* screenContext, void* view) {
-    SetWorldRenderActive(true);
-    UpdateCameraPosition();
-}
+void __fastcall Hook_DataDrivenRender(void* self, void* renderContext, void* actorRenderData) {
+    if (g_OriginalDataDrivenRender == nullptr) {
+        return;
+    }
 
-void __fastcall Hook_ActorRender(void* self, void* renderContext, void* actor,
-                                  void* position, void* rotation, void* extra, int flag) {
-    // Hook originally targeted LevelRenderer::render and ActorRenderDispatcher::render
-    // via MinHook. Hook state (g_OrigRenderLevel/g_OrigActorRender) is populated
-    // by ResolveRenderHooks() when hooks are installed. When hooks are not installed,
-    // this function performs the full culling check and returns early if the
-    // actor should be culled.
     g_Calls.fetch_add(1, std::memory_order_relaxed);
-
     bool behind = false;
-    const bool cull = g_Enabled.load(std::memory_order_relaxed) &&
-                      g_WorldRenderActive.load(std::memory_order_relaxed) &&
-                      ShouldCullActor(actor, behind);
+    bool cull = false;
+
+    // 26.71 ActorRenderData starts with Actor* at +0x00 and mIsInUI at +0x2E.
+    // If either field cannot be read, fail open and call the original renderer.
+    constexpr std::size_t kActorRenderDataActorOffset = 0x00;
+    constexpr std::size_t kActorRenderDataIsUiOffset = 0x2E;
+    if (g_Enabled.load(std::memory_order_relaxed) &&
+        g_WorldRenderActive.load(std::memory_order_relaxed) && actorRenderData != nullptr &&
+        mc::IsReadableMemory(actorRenderData, kActorRenderDataIsUiOffset + sizeof(std::uint8_t))) {
+        void* actor = nullptr;
+        std::uint8_t isUiActor = 1;
+        const auto* data = static_cast<const std::uint8_t*>(actorRenderData);
+        if (mc::SafeReadBytes(data + kActorRenderDataActorOffset, &actor, sizeof(actor)) && actor != nullptr &&
+            mc::SafeReadBytes(data + kActorRenderDataIsUiOffset, &isUiActor, sizeof(isUiActor)) && !isUiActor) {
+            cull = ShouldCullActorImpl(actor, behind);
+        }
+    }
 
     if (cull) {
         g_Culled.fetch_add(1, std::memory_order_relaxed);
-        if (behind) g_CulledBehind.fetch_add(1, std::memory_order_relaxed);
-        return; // skip the original render call
+        if (behind) {
+            g_CulledBehind.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
     }
+
     g_Rendered.fetch_add(1, std::memory_order_relaxed);
+    g_OriginalDataDrivenRender(self, renderContext, actorRenderData);
+}
+
+bool InstallFpsBoostRenderHooks() {
+    if (g_FpsBoostRenderHookInstalled) {
+        return true;
+    }
+    if (g_FpsBoostRenderHookAttempted) {
+        return false;
+    }
+    g_FpsBoostRenderHookAttempted = true;
+
+    const mc::ModuleInfo& info = mc::GetModuleInfo();
+    if (!info.versionValid || info.base == 0 || info.versionParts[1] != 26 || info.versionParts[2] != 71) {
+        Log("FPS Booster: DataDrivenRenderer hook requires MCBE 26.71 (detected=%s); culling stays inactive",
+            info.version.empty() ? "unknown" : info.version.c_str());
+        return false;
+    }
+
+    // Unique 26.71 x64 DataDrivenRenderer::render prologue. RIP-relative global
+    // displacements are wildcarded; the signature was checked against both local
+    // Bedrock PE images. Require exactly one match at runtime.
+    static constexpr char kDataDrivenRenderPattern[] =
+        "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 48 01 00 00 48 8D AC 24 80 00 00 00 "
+        "44 0F 29 85 B0 00 00 00 0F 29 BD A0 00 00 00 0F 29 B5 90 00 00 00 "
+        "48 C7 85 88 00 00 00 FE FF FF FF 4C 89 C6 48 89 55 78 48 89 CF "
+        "8B 05 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? 65 48 8B 14 25 58 00 00 00 "
+        "48 8B 0C CA 3B 81 04 00 00 00 48 89 7D 58 0F 8F 34 0D 00 00 "
+        "48 8D 0D ?? ?? ?? ?? 48 89 4D D8 C6 45 E0 00 48 8D";
+    int matchCount = 0;
+    void* target = mc::FindPattern(kDataDrivenRenderPattern, &matchCount);
+    if (target == nullptr || matchCount != 1) {
+        Log("FPS Booster: DataDrivenRenderer::render signature not unique (target=%p matches=%d); culling stays inactive",
+            target, matchCount);
+        return false;
+    }
+
+    const MH_STATUS status = MH_CreateHook(target, reinterpret_cast<void*>(&Hook_DataDrivenRender),
+                                           reinterpret_cast<void**>(&g_OriginalDataDrivenRender));
+    if (status != MH_OK || g_OriginalDataDrivenRender == nullptr) {
+        Log("FPS Booster: MH_CreateHook(DataDrivenRenderer::render @ %p) failed: %d", target,
+            static_cast<int>(status));
+        g_OriginalDataDrivenRender = nullptr;
+        return false;
+    }
+
+    g_FpsBoostRenderHookInstalled = true;
+    Log("FPS Booster: DataDrivenRenderer::render hook queued @ %p (single 26.71 x64 signature)", target);
+    return true;
+}
+
+bool AreFpsBoostRenderHooksInstalled() {
+    return g_FpsBoostRenderHookInstalled;
 }
 
 // ---------------------------------------------------------------------------
@@ -489,6 +558,9 @@ void __fastcall Hook_ActorRender(void* self, void* renderContext, void* actor,
 
 unsigned int AdjustSyncInterval(unsigned int syncInterval) {
     LoadConfigOnce();
+    if (!g_Enabled.load(std::memory_order_relaxed)) {
+        return syncInterval;
+    }
     if (g_UnlockVsync.load(std::memory_order_relaxed)) {
         return 0; // SyncInterval = 0 -> no vsync cap
     }
@@ -509,6 +581,10 @@ void UpdatePacerInterval() {
 
 unsigned int FpsPacerShouldPresent() {
     LoadConfigOnce();
+    if (!g_Enabled.load(std::memory_order_relaxed)) {
+        g_PacerLastPresentMs.store(0, std::memory_order_relaxed);
+        return true;
+    }
     const int cap = g_FpsCap.load(std::memory_order_relaxed);
     if (cap <= 0) {
         g_PacerLastPresentMs.store(GetTickCount64());
